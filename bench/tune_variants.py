@@ -107,10 +107,10 @@ VARIANTS = {  # name -> (camera clip, stage factories, caption)
 def run(clip, factories, n):
     frames = C.read_frames(clip, START, n)
     stages = [f() for f in factories]
-    face = C.face_of(frames[0])
+    track, face = C.FaceTrack(), None
     for i, f in enumerate(frames):
-        if i % 15 == 0:
-            face = C.face_of(f) or face
+        if i % C.FACE_EVERY == 0:
+            face = track.update(C.face_of(f))
         x = f.astype(np.float32) / 255
         ctx = {"face": face}
         for s in stages:

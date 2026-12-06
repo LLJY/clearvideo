@@ -7,15 +7,16 @@
     python npu/tests/test_resnet18.py hw [--take T] [--frames N] [--tensors]   # the design through pyxrt
     $P npu/tests/test_resnet18.py shim DIR [--cadence S] [--idle S]            # the installed shim through ctypes
     $P npu/tests/test_resnet18.py parity              # SVDLUT with the NPU features vs fp32, >= 40 dB per frame
-    $P npu/tests/test_resnet18.py cadence DIR --via shim [--yunet]             # 30 Hz through the shim of DIR
-    python npu/tests/test_resnet18.py cadence DIR --via xrt [--priority default] [--yunet]   # per-entry times
+    $P npu/tests/test_resnet18.py cadence DIR --via shim [--yunet] [--yunet-every N]   # 30 Hz through the shim of DIR
+    python npu/tests/test_resnet18.py cadence DIR --via xrt [--priority default] [--yunet] [--yunet-every N]   # per-entry times
     $P npu/tests/test_resnet18.py fault DIR           # the shim's dispatch-failure path (CVV_NPU_FAULT)
 
 `ref` runs in the venv (torch makes the oracle fast); `hw` and `cadence --via xrt` in the IRON environment (pyxrt);
 the files in between live in ~/.cache/clearvideo/b3npu/. `hw` and `shim` compare the NPU's pooled int32 sums with
 the oracle's, all 512 of every frame, and exit non-zero on any difference; `--tensors` also compares every layer's
 output for the first frame (they stay in S), and any difference fails the run. `cadence --yunet` adds YuNet at
-10 Hz beside the backbone's 30 Hz, as the engine will, its heads checked against the oracle too (--via xrt: the
+10 Hz beside the backbone's 30 Hz, as the engine did, `--yunet-every N` on every Nth backbone frame instead (N = 2:
+the engine's 15 Hz, N = 1: every frame), its heads checked against the oracle too (--via xrt: the
 resident design's build in the IRON cache; --via shim: the shim of DIR).
 """
 from __future__ import annotations
@@ -283,8 +284,9 @@ def partitions() -> str:
 
 
 def cmd_cadence(a) -> None:
-    """The backbone at 30 Hz for a.seconds, every frame checked against the oracle, and with --yunet YuNet at 10 Hz
-    (its heads checked too). --via shim: the shim of a.dir (priority NORMAL), each whole call timed. --via xrt: pyxrt
+    """The backbone at 30 Hz for a.seconds, every frame checked against the oracle, and with --yunet YuNet on every
+    a.yunet_every-th frame (default 3, 10 Hz; its heads checked too). --via shim: the shim of a.dir (priority NORMAL),
+    each whole call timed. --via xrt: pyxrt
     on the artifacts of a.dir, each entry timed, at priority NORMAL or XRT's default (HIGH). Exits non-zero on any
     mismatch."""
     import resnet18 as R
@@ -295,6 +297,10 @@ def cmd_cadence(a) -> None:
     scale = np.float32(R.qnet().by_name()["avgpool"].out_scale)
     lat: dict[str, list[float]] = {}
     bad = {"backbone": 0, "yunet": 0}
+    every = 3 if a.yunet_every is None else a.yunet_every
+    if every < 1:
+        sys.exit("--yunet-every must be at least 1")
+    yn = a.yunet or a.yunet_every is not None
 
     def check_heads(out: np.ndarray, k: int) -> None:
         h = yunet_ref.heads_q(out)
@@ -307,8 +313,8 @@ def cmd_cadence(a) -> None:
             f, dt = shim.backbone(x[i % len(x)])
             lat.setdefault("cvv_backbone", []).append(dt)
             bad["backbone"] += int((f != sums[i % len(x)].astype(np.float32) * scale).any())
-            if a.yunet and i % 3 == 0:
-                k = (i // 3) % YN_FRAMES
+            if yn and i % every == 0:
+                k = (i // every) % YN_FRAMES
                 out, dt = shim.face(ref["yn_in"][k])
                 lat.setdefault("cvv_face", []).append(dt)
                 check_heads(out, k)
@@ -330,8 +336,8 @@ def cmd_cadence(a) -> None:
             got = R.features_from_feat(d.read(2, R.FEAT_LEN, feat_off))
             lat.setdefault("backbone (a+b+io)", []).append((time.perf_counter() - t0) * 1e3)
             bad["backbone"] += int((got != sums[i % len(x)]).any())
-            if a.yunet and i % 3 == 0:
-                k = (i // 3) % YN_FRAMES
+            if yn and i % every == 0:
+                k = (i // every) % YN_FRAMES
                 d.write(3, ref["yn_in"][k])
                 lat.setdefault("yunet", []).append(d.run("yunet"))
                 check_heads(d.read(4, yunet_ref.OUT_BYTES), k)
@@ -345,12 +351,12 @@ def cmd_cadence(a) -> None:
         if w > 0:
             time.sleep(w)
         frame(i)
-    label = ("shim, NORMAL" if a.via == "shim" else f"pyxrt, {a.priority.upper()}") + (", + YuNet 10 Hz" if a.yunet else "")
+    label = ("shim, NORMAL" if a.via == "shim" else f"pyxrt, {a.priority.upper()}") + (f", + YuNet {30 / every:g} Hz" if yn else "")
     for k, v in lat.items():
         print(f"{k} ({label}) x{len(v)}: p50 {pct(v, .5):.3f} p99 {pct(v, .99):.3f} p99.9 {pct(v, .999):.3f} "
               f"max {max(v):.3f} ms")
     print(f"frames differing from the oracle: backbone {bad['backbone']} of {n + 10}"
-          + (f", yunet {bad['yunet']} of {(n + 2) // 3 + 4}" if a.yunet else ""))
+          + (f", yunet {bad['yunet']} of {-(-n // every) - (-10 // every)}" if yn else ""))
     if a.counters:
         print(partitions())
     sys.exit(1 if any(bad.values()) else 0)
@@ -452,7 +458,9 @@ def main() -> None:
     p.add_argument("--seconds", type=float, default=65.0)
     p.add_argument("--via", choices=("shim", "xrt"), default="shim")
     p.add_argument("--priority", choices=("normal", "default"), default="normal", help="--via xrt")
-    p.add_argument("--yunet", action="store_true", help="YuNet at 10 Hz beside the backbone")
+    p.add_argument("--yunet", action="store_true", help="YuNet beside the backbone (every 3rd frame, 10 Hz, unless --yunet-every)")
+    p.add_argument("--yunet-every", type=int, metavar="N", help="YuNet with every Nth backbone frame (implies --yunet; "
+                   "default 3 = 10 Hz, 2 = 15 Hz, 1 = every frame)")
     p.add_argument("--counters", action="store_true", help="print xrt-smi's per-context counters at the end")
     p = sub.add_parser("fault")
     p.add_argument("dir", type=Path, help="the install or a staged version directory")

@@ -58,10 +58,10 @@ def main():
     stock = C.read_frames(a.take / "stock.mkv", START, a.frames)[-1]
     names = ["pre", "svdlut", "facetone", "toe", "sharpen"]
     stages = [C.AdaptiveDenoise(), C.SVDLUT_SHIPPED(), C.POST[0](), C.POST[1](), C.POST[2]()]
-    face = C.face_of(flat[0])
+    track, face = C.FaceTrack(), None
     for i, f in enumerate(flat):
-        if i % 15 == 0:
-            face = C.face_of(f) or face
+        if i % C.FACE_EVERY == 0:
+            face = track.update(C.face_of(f))
         x = f.astype(np.float32) / 255
         ctx = {"face": face}
         snaps = {"camera_tuned_flat": f}

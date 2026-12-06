@@ -106,10 +106,10 @@ def process(take, clip, n):
     noise = {name: [] for name in NAMES}
     face_noise = {name: [] for name in NAMES}
     images = {}
-    face = C.face_of(frames[0])
+    track, face = C.FaceTrack(), None
     for i, frame in enumerate(frames):
-        if i % 15 == 0:
-            face = C.face_of(frame) or face
+        if i % C.FACE_EVERY == 0:
+            face = track.update(C.face_of(frame))
         ctx = {'face': face}
         x = pre(frame.astype(np.float32)/255, ctx)
         x = model(x, ctx)

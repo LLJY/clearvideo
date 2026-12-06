@@ -260,11 +260,11 @@ def run_round1(n):
             stock = C.read_frames(ROOT/take/'stock.mkv', 5, n)[-1]
             raw = np.memmap(Path(tmp)/f'{take}.bin', mode='w+', dtype=np.float32, shape=(n,C.H,C.W,3))
             pre, model = C.AdaptiveDenoise(), C.Model('svdlut_ppr10k_c')
-            face = C.face_of(frames[0])
+            track, face = C.FaceTrack(), None
             contexts = []
             for i, frame in enumerate(frames):
-                if i % 15 == 0:
-                    face = C.face_of(frame) or face
+                if i % C.FACE_EVERY == 0:
+                    face = track.update(C.face_of(frame))
                 ctx = {'face': face}
                 x = pre(frame.astype(np.float32)/255, ctx)
                 t = model.torch.from_numpy(np.ascontiguousarray(x.transpose(2,0,1)))[None]

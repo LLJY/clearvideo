@@ -27,6 +27,23 @@ fn check_face(face: [u32; 4], w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
+/// Everything the mask depends on: the 1/8-resolution ellipse centre and axes (what cv2.ellipse rasterizes) and the
+/// box width, which gives the blur's sigma (0.35 fw / 8) and so its kernel size. Two boxes with the same key give
+/// bit-identical masks, so the mask is rebuilt only when the key changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MaskKey {
+    centre: (i64, i64),
+    axes: (i64, i64),
+    fw: i64,
+}
+
+/// A staged mask rebuild: the key it builds and the blur kernel size the GPU half uses.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MaskBuild {
+    key: MaskKey,
+    ksize: u32,
+}
+
 /// Anchor exposure and face-only gain in linear light under a knee-0.55 shoulder, followed by chroma scaling.
 pub struct FaceTone {
     pipe: Pipeline,
@@ -39,8 +56,8 @@ pub struct FaceTone {
     tmp: Buffer,
     /// The blurred, normalized mask the tone shader samples.
     mask: Buffer,
-    /// The box `mask` was built for.
-    mask_face: Option<[u32; 4]>,
+    /// What `mask` was built from.
+    mask_key: Option<MaskKey>,
     out: Image,
     w: u32,
     h: u32,
@@ -76,7 +93,7 @@ impl FaceTone {
             kernel: gpu.buffer(max_ksize * 4, Mem::Upload)?,
             tmp: gpu.buffer(n, Mem::Device)?,
             mask: gpu.buffer(n, Mem::Device)?,
-            mask_face: None,
+            mask_key: None,
             out: gpu.image(w, h, Fmt::Rgba16f)?,
             w,
             h,
@@ -98,58 +115,63 @@ impl FaceTone {
         self.warmth = gains;
     }
 
-    /// Build the mask for `face` unless it is the last one built: the ellipse ((fx + fw/2)/8, (fy + fh/2)/8),
-    /// axes (int(0.9 fw)/8, int(0.9 fh)/8) rasterized as cv2.ellipse, then on the GPU the Gaussian blur
-    /// (sigma = 0.35 fw / 8) and the normalization by its max. Its own small submission; returns its GPU ms (0 when
-    /// the mask is reused).
-    pub(crate) fn set_face(&mut self, gpu: &Gpu, face: [u32; 4]) -> Result<f32> {
+    /// The CPU half of a mask rebuild for `face`: None when the mask built last is the one this box gives, else the
+    /// ellipse is rasterized (cv2.ellipse) and the blur kernel written, and the GPU half is returned for
+    /// `record_mask`. Until `mask_built` confirms it, no mask counts as built.
+    pub(crate) fn stage_mask(&mut self, face: [u32; 4]) -> Result<Option<MaskBuild>> {
         check_face(face, self.w, self.h)?;
-        if self.mask_face == Some(face) {
-            return Ok(0.0);
-        }
-        self.mask_face = None;
         let [fx, fy, fw, fh] = face.map(i64::from);
         let s = S as i64;
+        let key = MaskKey {
+            centre: ((fx + fw / 2) / s, (fy + fh / 2) / s),
+            axes: ((fw as f64 * 0.9) as i64 / s, (fh as f64 * 0.9) as i64 / s),
+            fw,
+        };
+        if self.mask_key == Some(key) {
+            return Ok(None);
+        }
+        self.mask_key = None;
         let (mw, mh) = (self.mw as usize, self.mh as usize);
         let raster = self.raster.mapped_mut();
         raster.fill(0);
-        fill_ellipse(
-            mw as i64,
-            mh as i64,
-            ((fx + fw / 2) / s, (fy + fh / 2) / s),
-            ((fw as f64 * 0.9) as i64 / s, (fh as f64 * 0.9) as i64 / s),
-            |y, x0, x1| (x0..=x1).for_each(|x| put_f32(raster, y * mw + x, 1.0)),
-        );
+        fill_ellipse(mw as i64, mh as i64, key.centre, key.axes, |y, x0, x1| {
+            (x0..=x1).for_each(|x| put_f32(raster, y * mw + x, 1.0))
+        });
         let sigma = fw as f64 * 0.35 / S as f64;
         let ksize = gaussian_ksize(sigma);
         ensure!(ksize <= self.max_ksize, "face mask kernel of {ksize} taps exceeds {}", self.max_ksize);
         let k = self.kernel.mapped_mut();
         gaussian_kernel(ksize, sigma, |i, v| put_f32(k, i, v));
+        Ok(Some(MaskBuild { key, ksize: ksize as u32 }))
+    }
 
-        let n = (mw * mh) as u32;
+    /// The GPU half of a mask rebuild: the Gaussian blur (sigma = 0.35 fw / 8) of the rasterized ellipse and the
+    /// normalization by its max, three dispatches.
+    pub(crate) fn record_mask<'a>(&'a self, cmd: &mut Cmd<'a>, build: &MaskBuild) {
+        let n = self.mw * self.mh;
         let blur_groups = [groups(n, 64), 1, 1];
-        let mut cmd = gpu.begin()?;
-        cmd.timestamp("start");
+        let ksize = build.ksize;
         cmd.dispatch(
             &self.blur,
             &[Res::Buffer(&self.raster), Res::Buffer(&self.tmp), Res::Buffer(&self.kernel)],
-            push_u32(&[self.mw, self.mh, ksize as u32, 0]),
+            push_u32(&[self.mw, self.mh, ksize, 0]),
             blur_groups,
         );
         cmd.dispatch(
             &self.blur,
             &[Res::Buffer(&self.tmp), Res::Buffer(&self.mask), Res::Buffer(&self.kernel)],
-            push_u32(&[self.mw, self.mh, ksize as u32, 1]),
+            push_u32(&[self.mw, self.mh, ksize, 1]),
             blur_groups,
         );
         cmd.dispatch(&self.norm, &[Res::Buffer(&self.mask)], push_u32(&[n]), [1, 1, 1]);
-        cmd.timestamp("face_mask");
-        let t = cmd.submit_wait()?;
-        self.mask_face = Some(face);
-        Ok(t[1].1)
     }
 
-    /// Tone `input` with the mask of the last `set_face`.
+    /// The submission that recorded `build` completed: its mask is the one built.
+    pub(crate) fn mask_built(&mut self, build: MaskBuild) {
+        self.mask_key = Some(build.key);
+    }
+
+    /// Tone `input` with the mask of the last `mask_built`.
     pub(crate) fn record<'a>(
         &'a self,
         cmd: &mut Cmd<'a>,
@@ -194,12 +216,19 @@ impl FaceTone {
         exposure: f32,
     ) -> Result<&Image> {
         check_size(input, self.w, self.h)?;
-        if let Some(face) = face {
-            self.set_face(gpu, face)?;
-        }
+        let build = match face {
+            Some(face) => self.stage_mask(face)?,
+            None => None,
+        };
         let mut cmd = gpu.begin()?;
+        if let Some(b) = &build {
+            self.record_mask(&mut cmd, b);
+        }
         self.record(&mut cmd, input, log_gain, exposure, face.is_some());
         cmd.submit_wait()?;
+        if let Some(b) = build {
+            self.mask_built(b);
+        }
         Ok(&self.out)
     }
 

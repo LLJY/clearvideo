@@ -2,7 +2,8 @@
 //! ShadowToe and AdaptiveSharpen.
 //!
 //! `PostChain` owns the three CPU EMAs and processes a frame in three submissions:
-//! 1. SVDLUT, face-core median and linear-luma p95 -> anchor exposure and face log gain.
+//! 1. The face mask rebuild (only when the box changed the mask), SVDLUT, face-core median and linear-luma p95 ->
+//!    anchor exposure and face log gain.
 //! 2. Fused anchor, face lift and saturation, followed by the toe's stride-8 luma histogram.
 //! 3. ShadowToe (when active), Sharpen.
 //!
@@ -151,7 +152,7 @@ impl PostState {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PostTimings {
     pub svdlut: f32,
-    /// The face mask rebuild (only when the face box changed).
+    /// The face mask rebuild, recorded into the first submission (0 when the mask did not change).
     pub face_mask: f32,
     pub face_stat: f32,
     pub anchor_pct: f32,
@@ -231,12 +232,17 @@ impl PostChain {
         check_size(input, WIDTH, HEIGHT)?;
         self.svdlut.set_tables(p.gtab, p.ltab, p.bias)?;
         self.timings = PostTimings::default();
-        if let Some(face) = p.face {
-            self.timings.face_mask = self.facetone.set_face(gpu, face)?;
-        }
+        let mask = match p.face {
+            Some(face) => self.facetone.stage_mask(face)?,
+            None => None,
+        };
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
+        if let Some(build) = &mask {
+            self.facetone.record_mask(&mut cmd, build);
+        }
+        cmd.timestamp("face_mask");
         self.svdlut.record(&mut cmd, input);
         cmd.timestamp("svdlut");
         if let Some(face) = p.face {
@@ -246,9 +252,13 @@ impl PostChain {
         self.anchor_pct.record(&mut cmd, self.svdlut.output());
         cmd.timestamp("anchor_pct");
         let t = cmd.submit_wait()?;
-        self.timings.svdlut = t[1].1 - t[0].1;
-        self.timings.face_stat = t[2].1 - t[1].1;
-        self.timings.anchor_pct = t[3].1 - t[2].1;
+        if let Some(build) = mask {
+            self.facetone.mask_built(build);
+        }
+        self.timings.face_mask = t[1].1 - t[0].1;
+        self.timings.svdlut = t[2].1 - t[1].1;
+        self.timings.face_stat = t[3].1 - t[2].1;
+        self.timings.anchor_pct = t[4].1 - t[3].1;
         let exposure = self.state.exposure_step_with(&self.look, self.anchor_pct.percentile_at(0.95)?);
         let median = match p.face {
             Some(_) => Some(self.face_stat.median()?),

@@ -16,6 +16,7 @@ and ghosting), <chain>.json metrics, summary.json. Shipped chain: SHIPPED_CHAIN 
 import argparse
 import importlib
 import json
+import math
 import subprocess
 import sys
 import time
@@ -53,6 +54,71 @@ def to_srgb(x):
 def face_of(rgb_u8):
     small = cv2.resize(cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY), (640, 360), interpolation=cv2.INTER_AREA)
     return cp.detect_face(small)[0]
+
+
+FACE_EVERY = 2  # YuNet runs on every FACE_EVERY-th processed frame (15 Hz at the camera's 30 fps), first frame included
+
+# The face box in use is a One Euro filter (Casiez, Roussel, Vogel, CHI 2012) of the detections, so the lit ellipse
+# does not shimmer with the detector's jitter. Per coordinate: cutoff = fc_min + beta * |speed|, the speed in face
+# widths per second (the filtered width is the unit, so nothing depends on the distance to the camera), fc_min in Hz.
+# Centre (cx, cy) and size (w, h) are filtered separately; the size follows far more slowly. It updates on detection
+# frames only, with the fixed period of FACE_EVERY frames at 30 fps (not the frame timestamps: golden renders and
+# offline runs have none); between detections the box is held.
+BOX_DT = FACE_EVERY / 30
+BOX_D_CUTOFF = 1.0  # Hz, low-pass of the speed estimate
+BOX_CENTRE = (0.5, 15.0)  # (fc_min Hz, beta s per face width)
+BOX_SIZE = (0.2, 2.0)
+BOX_JUMP = 1.0  # a detection farther than this many face widths from the filtered centre restarts the filter
+
+
+class FaceTrack:
+    """The face box in use: `update(detection)` once per detection, then the box `(x, y, w, h)` in 1080p pixels.
+
+    The detection (a `face_of` box, or None for a miss) is filtered in float64 as (cx, cy, w, h); the speed is the
+    low-passed difference of consecutive detections. A miss holds the last box. The filter restarts at the
+    detection on the first one, on the first one after a miss, and when a detection is more than BOX_JUMP face
+    widths from the filtered centre (another face, or a jump). The box is the filtered size rounded half up to
+    pixels at the filtered top-left corner (rounded half up), clipped to the frame. Only + - * / and comparisons are
+    used, so the engine's f64 port (`face.rs`) gives the same boxes."""
+
+    def __init__(self, centre=BOX_CENTRE, size=BOX_SIZE):
+        self.params = (centre, centre, size, size)
+        self.x = None  # filtered (cx, cy, w, h)
+        self.z = None  # the previous detection, same layout
+        self.speed = [0.0] * 4  # filtered speed of each, face widths per second
+        self.missed = False
+        self.box = None
+
+    @staticmethod
+    def _alpha(cutoff):
+        return 1.0 / (1.0 + 1.0 / (2.0 * math.pi * cutoff) / BOX_DT)
+
+    def update(self, det):
+        if det is None:
+            self.missed = True
+            return self.box
+        fx, fy, fw, fh = det
+        z = [fx + fw / 2, fy + fh / 2, float(fw), float(fh)]
+        x = self.x
+        restart = x is None or self.missed
+        if not restart:
+            unit = x[2]  # one face width
+            dx, dy = z[0] - x[0], z[1] - x[1]
+            restart = dx * dx + dy * dy > BOX_JUMP * unit * (BOX_JUMP * unit)
+        if restart:
+            self.x, self.speed = list(z), [0.0] * 4
+        else:
+            for k, (fc_min, beta) in enumerate(self.params):
+                raw = (z[k] - self.z[k]) / unit / BOX_DT
+                self.speed[k] += self._alpha(BOX_D_CUTOFF) * (raw - self.speed[k])
+                x[k] += self._alpha(fc_min + beta * abs(self.speed[k])) * (z[k] - x[k])
+        self.z, self.missed = z, False
+        cx, cy, w, h = self.x
+        x0, y0 = math.floor(cx - w / 2 + 0.5), math.floor(cy - h / 2 + 0.5)
+        x1, y1 = x0 + math.floor(w + 0.5), y0 + math.floor(h + 0.5)
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+        self.box = (x0, y0, x1 - x0, y1 - y0)
+        return self.box
 
 
 # --- stages: callable(x float32 HxWx3 sRGB [0,1], ctx) -> same --------------
@@ -530,11 +596,11 @@ def run_chain(name, take, start, n, clip_override=None):
         raise FileNotFoundError(src)
     frames = read_frames(src, start, n)
     stages = [f() for f in factories]
-    face = face_of(frames[0])
+    track, face = FaceTrack(), None
     tiles, noise, prev_y, t_cpu = [], [], None, 0.0
     for i, f in enumerate(frames):
-        if i % 15 == 0:
-            face = face_of(f) or face
+        if i % FACE_EVERY == 0:
+            face = track.update(face_of(f))
         x = f.astype(np.float32) / 255
         ctx = {"face": face}  # one per frame, shared by the stages (denoise publishes sigma)
         c0 = time.process_time()

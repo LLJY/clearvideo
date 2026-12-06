@@ -1,8 +1,9 @@
 //! The per-frame image path shared by `run` and `offline`: camera JPEG in, final working image out.
 //!
-//! decode → `PreChain` → NPU face detection on the 640×360 luma (every 15th frame, the box holds through misses) and
-//! backbone on the 224² input → `Svdlut` (heads, EMA 0.8, tables) → `PostChain` with the tables, the face box in use
-//! and the pre-chain's sigma. One frame at a time; every buffer is created in `new`.
+//! decode → `PreChain` → NPU face detection on the 640×360 luma (every 2nd frame, 15 Hz; the smoothed box holds
+//! between detections and through misses) and backbone on the 224² input → `Svdlut` (heads, EMA 0.8, tables) →
+//! `PostChain` with the tables, the face box in use and the pre-chain's sigma. One frame at a time; every buffer is
+//! created in `new`.
 
 use crate::face::FaceTrack;
 use crate::signals;
@@ -213,7 +214,7 @@ impl Enhance {
 
     fn frame(&mut self, gpu: &Gpu, input: &Image) -> Result<&Image> {
         let pre = self.pre.run(gpu, input)?;
-        // The prototype's `face = face_of(f) or face` before the stages run: this frame already uses a new box.
+        // The prototype's `face = track.update(face_of(f))` before the stages run: this frame already uses a new box.
         (self.detection, self.face_ms) = (None, None);
         if self.face.due()
             && let Some((found, ms)) = self.npu.dispatch(self.tables, |npu| npu.face(pre.face_luma))?

@@ -25,7 +25,7 @@ flowchart LR
   cam[Webcam MJPEG 1080p30] --> dec[VA-API decode on VCN]
   dec --> pre[Vulkan: deblock, optical flow, temporal denoise, guided filter]
   pre -->|224x224 thumbnail| npu1[NPU: ResNet-18, int8]
-  dec -->|640x360 gray, 2 Hz| npu2[NPU: YuNet face detection, int8]
+  dec -->|640x360 gray, 15 Hz| npu2[NPU: YuNet face detection, int8]
   npu1 --> cpu[CPU: SVDLUT heads, smoothing]
   cpu -->|colour tables| post[Vulkan: SVDLUT apply, highlight anchor, face lift, saturation, shadow toe, sharpen]
   npu2 -->|face box| post
@@ -46,8 +46,8 @@ flowchart LR
    retouching dataset (retoucher "c"), looks at a thumbnail on the NPU and predicts compact colour lookup tables,
    which the GPU applies to the full frame.
 5. **Finish (Vulkan).** A darken-only highlight anchor keeps the brightest 5 % of the frame below a target, a face
-   lift brightens only the detected face (up to 2×), then saturation, a hue-preserving shadow toe for real blacks,
-   and sharpening that skips anything at the measured noise level.
+   lift brightens only the detected face (up to 2×, following a smoothed box), then saturation, a hue-preserving
+   shadow toe for real blacks, and sharpening that skips anything at the measured noise level.
 6. **Output** as YUYV to `/dev/video42`.
 
 The models stay loaded while the service runs. When no app is reading the virtual camera, the physical camera is
@@ -63,7 +63,7 @@ Measured on a Framework Laptop 13 (Ryzen AI 9 HX 370, Radeon 890M, power profile
 | Frame rate | 30.0 fps, 0 dropped frames (134 s call) |
 | Processing per frame, p50 / p99 | 22.3 / 28.3 ms |
 | Capture-to-output latency, p50 / p99 | 47 / 55 ms |
-| NPU per frame | ResNet-18 ≈ 2 ms (two dispatches); YuNet 1.6 ms every 15th frame |
+| NPU per frame | ResNet-18 ≈ 2 ms (two dispatches); YuNet 1.6 ms every 2nd frame (15 Hz) |
 | Temporal noise (lower is better) | 0.34–0.45 vs 1.43 for the stock camera |
 | Face brightness, lights-off room (0–255) | 99 vs 31 for the stock camera |
 | CPU while streaming | ≈ 6 % of one core (24-thread laptop: ≈ 0.25 % of the machine) |

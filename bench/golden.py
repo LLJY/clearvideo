@@ -15,7 +15,8 @@ state of the shipped chain (bench/chains.py) on the recorded takes. The engine's
     golden.psnr(a, b), golden.max_abs(a, b), golden.metrics(frames_u8, face)
 
 Setup (every take): clip `tuned_flat`, source frames START=5 .. 5+N-1, fresh state, shipped chain,
-face detection on processed frames 0, 15, 30, 45 (the prototype's rate; `face` holds in between).
+face detection on processed frames 0, 2, 4, ... (chains.FACE_EVERY, 15 Hz; the face box is `chains.FaceTrack`'s
+smoothed box and holds in between).
 **N = min(60, frames available after frame 5)**: the recordings hold 60 / 74 / 61 frames, so N is 55 for
 `20261206-143831`, 60 for `20261206-145214` and 56 for `empty-window`. Always read N from index.json.
 
@@ -73,8 +74,9 @@ Backbone (enhance_lut.SVDLUT, PPR10K retoucher enhance_lut.SHIPPED_RETOUCHER, Re
                     the chain's SVDLUT output bit-exactly on every frame.
 
 Post-chain scalars:
-    face_present    (N,)  u1    a face box is in use (the prototype's `face`: detected on frames 0, 15, 30, 45)
-    face_box        (N,4) i4    x, y, w, h in 1080p; 0 when absent
+    face_present    (N,)  u1    a face box is in use (the prototype's `face`: `chains.FaceTrack` fed with the detection of
+                                frames 0, 2, 4, ...: a One Euro filter, held between detections and through misses)
+    face_box        (N,4) i4    x, y, w, h in 1080p, the filtered box rounded and clipped; 0 when absent
     face_core_median (N,) f8    median of the linear-light luma of the face core (inner 60%); NaN without a face
     anchor_p95, anchor_k_raw, anchor_k_before, anchor_k_after  (N,) f8  linear-luma p95 and exposure EMA
     log_gain_before, log_gain_after   (N,) f8   FaceTone's EMA'd log gain; NaN = uninitialised (no face yet)
@@ -85,7 +87,8 @@ Post-chain scalars:
     toe_active      (N,)  u1
     sharp_thr       (N,)  f8    AdaptiveSharpen threshold max(1.5 * sigma, 1e-3)
 
-Face detection (runs on the *decoded input*, every frame here, not only at 10 Hz):
+Face detection (runs on the *decoded input*, every frame here, not only at 15 Hz; the `det_*` arrays are the raw
+detections, the face box in use is `face_box`):
     det_gray        (N,360,640) u1  cv2 RGB2GRAY, INTER_AREA to 640x360
     det_stretch     (N,)        f4  255 / max(p99.5 of det_gray, 16), the stretch factor (float32 multiply)
     det_luma        (N,360,640) u1  min(det_gray * det_stretch, 255) rounded half up: B1's FaceLuma reference
@@ -137,7 +140,7 @@ Frame 0 has none of the [frame >= 1] arrays; the temporal-stage tests skip it.
 `--look room=R,face=F,color=C,sharpness=S,warmth=W` (steps -2..2, missing = 0; chains.LOOK) renders the same chain
 with `MafTone(look)` and `AdaptiveSharpen(look=look)` into `~/.cache/clearvideo/golden-look/<take>/` (default take
 `20261206-145214`, 10 frames: the frames are the take's first ones, so everything above holds with N = 10, face
-detection on frame 0). Layout and arrays are the same, except that only frames 0, 1 and N-1 have spatial fixtures and
+detection on frames 0, 2, ... and the box filter as above). Layout and arrays are the same, except that only frames 0, 1 and N-1 have spatial fixtures and
 only the post-chain's: `pre`, `svdlut`, `facetone`, `toe`, `final`; there is no `motion_frame`. index.json adds
 `look`: {"steps": {room, face, color, sharpness, warmth}, "params": chains.look_params(steps)}: the anchor target and
 floor, the face target and its largest gain, the saturation, the sharpen amount and the linear white-balance gains
@@ -418,12 +421,13 @@ def run_pass(frames, capture=(), out=None, recompose=False, label="", look=None)
     den, model, tone, toe, sharp = stages
     e = model.e
     seq, face, prev_y, prev_pre_y, prev_after, finals = defaultdict(list), None, None, None, None, []
+    track = chains.FaceTrack()
     t0 = time.time()
     for i, f in enumerate(frames):
         small = cv2.resize(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY), (640, 360), interpolation=cv2.INTER_AREA)
         det, box = detect(small)
-        if i % 15 == 0:
-            face = box or face
+        if i % chains.FACE_EVERY == 0:
+            face = track.update(box)
         taps = {}
         ctx = {"face": face, "taps": taps}
         inp = f.astype(np.float32) / 255
