@@ -6,6 +6,7 @@
 //! created in `new`.
 
 use crate::face::FaceTrack;
+use crate::look::Look;
 use crate::signals;
 use anyhow::{Context, Result};
 use cv_gpu::{DecodeTimings, Decoder, Gpu, Image, Timestamps};
@@ -104,11 +105,12 @@ impl Pipeline {
         }
     }
 
-    /// Switches the post-chain to `look` from the next frame (no state is reset; the EMAs ramp). The bypass has no
-    /// look to apply.
-    pub fn set_look(&mut self, look: &LookParams) {
+    /// Switches the pre-chain's noise reduction and the post-chain to `look` from the next frame (no state is reset;
+    /// the EMAs ramp, the MCTF history carries over). The bypass has no look to apply.
+    pub fn set_look(&mut self, look: &Look) {
         if let Some(e) = &mut self.enhance {
-            e.post.set_look(look);
+            e.pre.set_denoise(look.denoise_params());
+            e.post.set_look(&look.params());
         }
     }
 

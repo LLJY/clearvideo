@@ -1,5 +1,5 @@
 //! `~/.config/clearvideo/look.toml`: the user's live tunables, written by clearvideo-tray, and their mapping to the
-//! post-chain's parameters.
+//! post-chain's and the pre-chain's parameters.
 //!
 //! ```toml
 //! room = 0        # each value is a step from -2 to 2; 0 is the tuned default
@@ -7,6 +7,7 @@
 //! color = 0
 //! sharpness = 0
 //! warmth = 0
+//! denoise = 0
 //! ```
 //!
 //! A missing file or key means 0. An unknown key, a non-integer or a step outside -2..2 makes the file invalid:
@@ -16,6 +17,7 @@
 use crate::config::xdg_dir;
 use anyhow::{Context, Result};
 use cv_post::{LookParams, srgb_to_linear};
+use cv_pre::DenoiseParams;
 use serde::{Deserialize, Deserializer, de::Error};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -35,10 +37,16 @@ const FACE_GAIN_CAP: f64 = 4.0;
 /// Tilt of the linear white-balance gains per `warmth` step: (1 + t, 1, 1 - t) with t = step * WARMTH_STEP, then
 /// normalised by LUMA . gains so a neutral grey keeps its luma.
 const WARMTH_STEP: f64 = 0.035;
+/// MCTF history cap a_max (`w = a_max exp(-(d / (4 scale))^2)`) by `denoise` step: more = more of the history stays.
+const DENOISE_A_MAX: [f32; 5] = [0.70, 0.78, 0.85, 0.90, 0.93];
+/// Luma guided-filter eps factor k (eps = (k sigma)^2) by `denoise` step.
+const DENOISE_EPS_K: [f32; 5] = [2.0, 2.5, 3.0, 3.5, 4.0];
+/// Luma guided-filter blend base b (beta = min(1, b + 0.4 (1 - w / a_max))) by `denoise` step.
+const DENOISE_BLEND: [f32; 5] = [0.25, 0.35, 0.45, 0.55, 0.60];
 /// chains.LUMA (BT.709, float32 as the prototype holds it).
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
-/// The five steps, each -2..=2.
+/// The six steps, each -2..=2.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Look {
@@ -57,6 +65,9 @@ pub struct Look {
     /// White balance: warmer (more red, less blue) above 0, cooler below.
     #[serde(deserialize_with = "step")]
     pub warmth: i8,
+    /// Noise reduction: more = cleaner and softer, less = crisper and grainier.
+    #[serde(deserialize_with = "step")]
+    pub denoise: i8,
 }
 
 fn step<'de, D: Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
@@ -121,14 +132,23 @@ impl Look {
             warmth: warmth_gains(self.warmth),
         }
     }
+
+    /// The pre-chain parameters of these steps. The default look gives `DenoiseParams::default()` exactly.
+    pub fn denoise_params(&self) -> DenoiseParams {
+        DenoiseParams {
+            a_max: at(&DENOISE_A_MAX, self.denoise),
+            eps_k: at(&DENOISE_EPS_K, self.denoise),
+            blend: at(&DENOISE_BLEND, self.denoise),
+        }
+    }
 }
 
 impl fmt::Display for Look {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "room {} face {} color {} sharpness {} warmth {}",
-            self.room, self.face, self.color, self.sharpness, self.warmth
+            "room {} face {} color {} sharpness {} warmth {} denoise {}",
+            self.room, self.face, self.color, self.sharpness, self.warmth, self.denoise
         )
     }
 }
@@ -185,9 +205,22 @@ mod tests {
 
     #[test]
     fn a_full_file_parses() {
-        let l = parse("# Written by clearvideo-tray.\nroom = -2\nface = 1\ncolor = 2\nsharpness = -1\nwarmth = 2\n")
-            .unwrap();
-        assert_eq!(l, Look { room: -2, face: 1, color: 2, sharpness: -1, warmth: 2 });
+        let text =
+            "# Written by clearvideo-tray.\nroom = -2\nface = 1\ncolor = 2\nsharpness = -1\nwarmth = 2\ndenoise = -1\n";
+        let l = parse(text).unwrap();
+        assert_eq!(l, Look { room: -2, face: 1, color: 2, sharpness: -1, warmth: 2, denoise: -1 });
+    }
+
+    #[test]
+    fn a_file_from_before_denoise_or_warmth_is_still_valid() {
+        let before_denoise =
+            "# Written by clearvideo-tray.\nroom = -1\nface = 0\ncolor = 2\nsharpness = 1\nwarmth = -2\n";
+        assert_eq!(
+            parse(before_denoise).unwrap(),
+            Look { room: -1, color: 2, sharpness: 1, warmth: -2, denoise: 0, face: 0 }
+        );
+        let before_warmth = "# Written by clearvideo-tray.\nroom = -1\nface = 0\ncolor = 2\nsharpness = 1\n";
+        assert_eq!(parse(before_warmth).unwrap(), Look { room: -1, color: 2, sharpness: 1, ..Look::default() });
     }
 
     #[test]
@@ -208,7 +241,8 @@ mod tests {
 
     #[test]
     fn out_of_range_steps_are_invalid() {
-        for text in ["room = 3\n", "face = -3\n", "color = 128\n", "sharpness = 99999999999\n", "warmth = -3\n"] {
+        let bad = ["room = 3\n", "face = -3\n", "color = 128\n", "sharpness = 99999999999\n", "warmth = -3\n"];
+        for text in bad.into_iter().chain(["denoise = 3\n", "denoise = -128\n"]) {
             assert!(err(text).contains("outside -2..2"), "{text}: {}", err(text));
         }
     }
@@ -220,8 +254,16 @@ mod tests {
 
     #[test]
     fn non_integers_are_invalid() {
-        let bad =
-            ["room = 1.0\n", "room = 0.5\n", "face = \"1\"\n", "color = true\n", "sharpness = [1]\n", "warmth = 0.5\n"];
+        let bad = [
+            "room = 1.0\n",
+            "room = 0.5\n",
+            "face = \"1\"\n",
+            "color = true\n",
+            "sharpness = [1]\n",
+            "warmth = 0.5\n",
+            "denoise = -1.5\n",
+            "denoise = false\n",
+        ];
         for text in bad {
             assert!(parse(text).is_err(), "{text} parsed");
         }
@@ -251,8 +293,30 @@ mod tests {
     }
 
     #[test]
+    fn denoise_steps_map_to_the_contract_table() {
+        let p = |denoise| Look { denoise, ..Look::default() }.denoise_params();
+        assert_eq!(Look::default().denoise_params(), DenoiseParams::default());
+        assert_eq!((p(0).a_max, p(0).eps_k, p(0).blend), (0.85, 3.0, 0.45));
+        let table: Vec<(f32, f32, f32)> = (-2..=2).map(|s| (p(s).a_max, p(s).eps_k, p(s).blend)).collect();
+        let want = [(0.70, 2.0, 0.25), (0.78, 2.5, 0.35), (0.85, 3.0, 0.45), (0.90, 3.5, 0.55), (0.93, 4.0, 0.60)];
+        assert_eq!(table, want);
+        // The look moves nothing else: the post-chain parameters of every step are the default's.
+        assert!((-2..=2).all(|denoise| Look { denoise, ..Look::default() }.params() == LookParams::default()));
+        // And the other steps do not move the denoise.
+        let others = Look { room: -2, face: 2, color: 1, sharpness: -1, warmth: 2, denoise: 0 };
+        assert_eq!(others.denoise_params(), DenoiseParams::default());
+    }
+
+    #[test]
+    fn the_log_line_lists_denoise_last() {
+        let l = Look { room: -2, face: 1, color: 2, sharpness: -1, warmth: 2, denoise: -1 };
+        assert_eq!(l.to_string(), "room -2 face 1 color 2 sharpness -1 warmth 2 denoise -1");
+        assert_eq!(Look::default().to_string(), "room 0 face 0 color 0 sharpness 0 warmth 0 denoise 0");
+    }
+
+    #[test]
     fn steps_map_to_the_contract_table() {
-        let p = |room, face, color, sharpness| Look { room, face, color, sharpness, warmth: 0 }.params();
+        let p = |room, face, color, sharpness| Look { room, face, color, sharpness, ..Look::default() }.params();
         let room: Vec<f64> = (-2..=2).map(|s| p(s, 0, 0, 0).anchor_target).collect();
         assert_eq!(room, [0.45, 0.55, 0.669, 0.80, 1.0]);
         let face: Vec<f32> = (-2..=2).map(|s| p(0, s, 0, 0).face_target).collect();

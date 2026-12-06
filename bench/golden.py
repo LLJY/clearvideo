@@ -8,6 +8,7 @@ state of the shipped chain (bench/chains.py) on the recorded takes. The engine's
     $P bench/golden.py --check [--take X]     frame-30 metrics per take, from the stored arrays
     $P bench/golden.py --look room=-2,face=1,color=2,sharpness=1,warmth=2 [--take X] [--frames N] [--out DIR] [--force]
                                               one small non-default-look fixture (see "Look fixture")
+    $P bench/golden.py --look denoise=-2 --frames 20      the pre-chain look fixtures (also denoise=2), same options
 
     import golden; g = golden.load("20261206-143831")      # numpy only; no cv2/torch import
     g.seq("feat")                 (N, 512) float32 memmap        g.spatial(10, "flow")  (H, W, 2) memmap
@@ -137,15 +138,22 @@ unless stated; full resolution.
 Frame 0 has none of the [frame >= 1] arrays; the temporal-stage tests skip it.
 
 == Look fixture ===================================================================================
-`--look room=R,face=F,color=C,sharpness=S,warmth=W` (steps -2..2, missing = 0; chains.LOOK) renders the same chain
-with `MafTone(look)` and `AdaptiveSharpen(look=look)` into `~/.cache/clearvideo/golden-look/<take>/` (default take
-`20261206-145214`, 10 frames: the frames are the take's first ones, so everything above holds with N = 10, face
-detection on frames 0, 2, ... and the box filter as above). Layout and arrays are the same, except that only frames 0, 1 and N-1 have spatial fixtures and
-only the post-chain's: `pre`, `svdlut`, `facetone`, `toe`, `final`; there is no `motion_frame`. index.json adds
-`look`: {"steps": {room, face, color, sharpness, warmth}, "params": chains.look_params(steps)}: the anchor target and
-floor, the face target and its largest gain, the saturation, the sharpen amount and the linear white-balance gains
-the engine has to derive from the steps.
-The anchor, face-gain and toe EMAs start fresh at frame 0 and run under that look throughout.
+`--look room=R,face=F,color=C,sharpness=S,warmth=W,denoise=D` (steps -2..2, missing = 0; chains.LOOK) renders the
+same chain with `AdaptiveDenoise(look=look)`, `MafTone(look)` and `AdaptiveSharpen(look=look)` into
+`~/.cache/clearvideo/golden-look/<take>/` (default take `20261206-145214`, 10 frames: the frames are the take's first
+ones, so everything above holds with N = 10, face detection on frames 0, 2, ... and the box filter as above). Layout
+and arrays are the same, except that only frames 0, 1 and N-1 have spatial fixtures, there is no `motion_frame`, and
+the spatial arrays are those of the chain the look moves: for the post-chain steps (all but `denoise`) `pre`, `svdlut`,
+`facetone`, `toe`, `final`; for a non-zero `denoise` the pre-chain's `in`, `x`, `prev_out`, `warped`, `mctf`, `pre`,
+`y`, `prev_y`, `warped_y`, `d`, `w`, `y8`, `prev_y8`, `flow` (as above). index.json adds
+`look`: {"steps": {room, face, color, sharpness, warmth, denoise}, "params": chains.look_params(steps), "denoise":
+chains.denoise_params(steps)}: the anchor target and floor, the face target and its largest gain, the saturation, the
+sharpen amount and the linear white-balance gains, and the MCTF history cap a_max, the luma eps factor k (eps = (k
+sigma)^2) and the blend base b the engine has to derive from the steps.
+The anchor, face-gain and toe EMAs and the pre-chain's calibration start fresh at frame 0 and run under that look
+throughout. A look that moves only `denoise` goes to `~/.cache/clearvideo/golden-denoise/<m|p><|step|>/<take>/` by
+default (m2 = -2, p2 = +2): the engine's cv-pre tests read those two, rendered with `--frames 20` so that the
+calibration after frame 10 is compared too.
 """
 import argparse
 import functools
@@ -162,6 +170,8 @@ GOLDEN = Path.home() / ".cache/clearvideo/golden"
 GOLDEN_LOOK = Path.home() / ".cache/clearvideo/golden-look"
 LOOK_TAKE, LOOK_FRAMES = "20261206-145214", 10
 LOOK_SPATIAL = ("pre", "svdlut", "facetone", "toe", "final")
+PRE_SPATIAL = ("in", "x", "prev_out", "warped", "mctf", "pre", "y", "prev_y", "warped_y", "d", "w", "y8", "prev_y8", "flow")
+GOLDEN_DENOISE = Path.home() / ".cache/clearvideo/golden-denoise"
 CLIPS = Path.home() / ".local/share/clearvideo/clips"
 TAKES = ("20261206-143831", "20261206-145214", "empty-window")
 CLIP, START, FRAMES = "tuned_flat", 5, 60
@@ -411,13 +421,11 @@ def _nan(v):
 
 def run_pass(frames, capture=(), out=None, recompose=False, label="", look=None):
     """One run of the chain over `frames` (N, H, W, 3 u8). Returns (sequence arrays, final u8 frames or None).
-    Frames in `capture` write their spatial fixtures to `out` (a Writer). `look`: steps for MafTone and
-    AdaptiveSharpen (None: the default look, the chain exactly as `chains.CHAINS` builds it)."""
+    Frames in `capture` write their spatial fixtures to `out` (a Writer). `look`: steps for AdaptiveDenoise, MafTone
+    and AdaptiveSharpen (None: the default look, the chain exactly as `chains.CHAINS` builds it)."""
     cv2, cp, chains, el, torch = _proto()
-    stages = [f() for f in chains.CHAINS[chains.SHIPPED_CHAIN][1]]
+    stages = chains.build_stages(chains.SHIPPED_CHAIN, look)
     assert [type(s).__name__ for s in stages] == ["AdaptiveDenoise", "Model", "MafTone", "ShadowToe", "AdaptiveSharpen"]
-    if look is not None:
-        stages[2], stages[4] = chains.MafTone(look), chains.AdaptiveSharpen(look=look)
     den, model, tone, toe, sharp = stages
     e = model.e
     seq, face, prev_y, prev_pre_y, prev_after, finals = defaultdict(list), None, None, None, None, []
@@ -579,7 +587,7 @@ def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
     meta = {"take": take, "chain": chains.SHIPPED_CHAIN, "clip": CLIP, "start": START, "frames": n, "width": W, "height": H,
             "mjpeg": mjpeg.name, "packet_sizes": sizes, "complete": False}
     if look is not None:
-        meta["look"] = {"steps": look, "params": chains.look_params(look)}
+        meta["look"] = {"steps": look, "params": chains.look_params(look), "denoise": chains.denoise_params(look)}
 
     # pass 1: sequence data and the motion of every frame -> which frames get spatial fixtures
     t0 = time.time()
@@ -591,7 +599,7 @@ def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
         meta.update(motion_frame=motion)
         note = f"motion frame {motion} (|flow| {mag[motion - 1]:.2f} px)"
     else:
-        spatial, names, note = sorted({0, 1, n - 1}), LOOK_SPATIAL, f"look {look}"
+        spatial, names, note = sorted({0, 1, n - 1}), look_spatial(look), f"look {look}"
     meta.update(spatial_frames=spatial, arrays=_planned(n, spatial, names))
     (d / "index.json").write_text(json.dumps(meta, indent=1))  # schema is readable while pass 2 renders
     print(f"{take}: pass 1 {time.time() - t0:.0f}s, {note}, spatial {spatial}", file=sys.stderr, flush=True)
@@ -628,12 +636,28 @@ def check(take, root=GOLDEN):
     return ok
 
 
+def look_spatial(look):
+    """The spatial arrays of a look fixture: the post-chain's for any step but `denoise` (and for a look that moves
+    nothing), the pre-chain's for a non-zero `denoise`."""
+    pre = look.get("denoise", 0) != 0
+    post = any(v != 0 for k, v in look.items() if k != "denoise") or not pre
+    return tuple(n for n, *_ in SPATIAL if (post and n in LOOK_SPATIAL) or (pre and n in PRE_SPATIAL))
+
+
+def look_root(look):
+    """Where a look fixture goes by default: golden-denoise/<m|p><|step|> for a look that moves only `denoise`."""
+    step = look.get("denoise", 0)
+    if step and all(v == 0 for k, v in look.items() if k != "denoise"):
+        return GOLDEN_DENOISE / f"{'m' if step < 0 else 'p'}{abs(step)}"
+    return GOLDEN_LOOK
+
+
 def parse_look(text):
     """'room=-2,face=1' -> {'room': -2, 'face': 1} (validated by chains.look_params at render time)."""
     try:
         return {k: int(v) for k, v in (kv.split("=") for kv in text.split(",") if kv)}
     except ValueError:
-        raise SystemExit(f"--look {text!r}: expected key=step pairs, e.g. room=-2,face=1,color=2,sharpness=1")
+        raise SystemExit(f"--look {text!r}: expected key=step pairs, e.g. room=-2,face=1,color=2,sharpness=1,denoise=1")
 
 
 def main():
@@ -642,14 +666,15 @@ def main():
     ap.add_argument("--check", action="store_true", help="print the frame-30 metrics per take from the stored arrays")
     ap.add_argument("--force", action="store_true", help="re-render a complete take")
     ap.add_argument("--frames", type=int, help=f"processed frames per take (default {FRAMES}; with --look {LOOK_FRAMES})")
-    ap.add_argument("--out", type=Path, help=f"fixture root (default {GOLDEN}; with --look {GOLDEN_LOOK})")
+    ap.add_argument("--out", type=Path, help=f"fixture root (default {GOLDEN}; with --look {GOLDEN_LOOK}, "
+                    f"or {GOLDEN_DENOISE}/<m|p><step> when only denoise moves)")
     ap.add_argument("--look", type=parse_look, metavar="STEPS",
-                    help="render the look fixture: room=R,face=F,color=C,sharpness=S,warmth=W, steps -2..2")
+                    help="render the look fixture: room=R,face=F,color=C,sharpness=S,warmth=W,denoise=D, steps -2..2")
     a = ap.parse_args()
     look = a.look
     take = a.take or (LOOK_TAKE if look is not None else None)
     takes = [take] if take else list(TAKES)
-    out = a.out or (GOLDEN_LOOK if look is not None else GOLDEN)
+    out = a.out or (look_root(look) if look is not None else GOLDEN)
     frames = a.frames or (LOOK_FRAMES if look is not None else FRAMES)
     if a.check:
         sys.exit(0 if all([check(t, out) for t in takes]) else 1)

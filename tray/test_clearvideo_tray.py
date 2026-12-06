@@ -55,13 +55,13 @@ class LookFileTest(TempDirCase):
             self.assertEqual(tray.parse_look(tray.format_look(look)), look)
 
     def test_written_file_is_the_contract_format(self):
-        tray.write_look(self.file, Look(room=-1, face=2, color=0, sharpness=-2, warmth=1))
+        tray.write_look(self.file, Look(room=-1, face=2, color=0, sharpness=-2, warmth=1, denoise=-1))
         self.assertEqual(
             self.file.read_text(),
             "# Written by clearvideo-tray. Each value is a step from -2 to 2; 0 is the tuned default.\n"
-            "room = -1\nface = 2\ncolor = 0\nsharpness = -2\nwarmth = 1\n",
+            "room = -1\nface = 2\ncolor = 0\nsharpness = -2\nwarmth = 1\ndenoise = -1\n",
         )
-        self.assertEqual(tray.load_look(self.file), Look(-1, 2, 0, -2, 1))
+        self.assertEqual(tray.load_look(self.file), Look(-1, 2, 0, -2, 1, -1))
 
     def test_missing_key_is_zero(self):
         self.assertEqual(tray.parse_look("# only one\nface = 1\n"), Look(face=1))
@@ -69,7 +69,7 @@ class LookFileTest(TempDirCase):
 
     def test_file_from_before_warmth_is_still_valid(self):
         old = "# Written by clearvideo-tray.\nroom = -1\nface = 0\ncolor = 2\nsharpness = 1\n"
-        self.assertEqual(tray.parse_look(old), Look(room=-1, color=2, sharpness=1, warmth=0))
+        self.assertEqual(tray.parse_look(old), Look(room=-1, color=2, sharpness=1, warmth=0, denoise=0))
 
     def test_missing_file_gives_defaults_and_writes_nothing(self):
         self.assertEqual(tray.load_look(self.file), Look())
@@ -86,6 +86,8 @@ class LookFileTest(TempDirCase):
             "warmth too low": "warmth = -3\n",
             "warmth float": "warmth = 0.5\n",
             "warmth bool": "warmth = false\n",
+            "denoise too high": "denoise = 3\n",
+            "denoise float": "denoise = -1.5\n",
             "too low": "room = -3\n",
             "table": "[room]\nx = 1\n",
             "not toml": "room 1\n",
@@ -152,6 +154,7 @@ class LookFileTest(TempDirCase):
     def test_menu_table_matches_the_look_fields(self):
         self.assertEqual(sorted(key for key, _, _ in tray.CONTROLS), sorted(Look._fields))
         self.assertEqual([key for key, _, _ in tray.CONTROLS][3], "warmth")  # right after Colour
+        self.assertEqual([key for key, _, _ in tray.CONTROLS][-1], "denoise")  # last: Noise reduction
         for _, _, labels in tray.CONTROLS:
             self.assertEqual(len(labels), 5)
 

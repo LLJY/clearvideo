@@ -70,6 +70,7 @@ CONTROLS = (
     ("color", "Colour", ("Camera colour", "Subtle", "Default", "Rich", "Vivid")),
     ("warmth", "Warmth", ("Much cooler", "Cooler", "Default", "Warmer", "Much warmer")),
     ("sharpness", "Sharpness", ("Off", "Soft", "Default", "Crisp", "Maximum")),
+    ("denoise", "Noise reduction", ("Minimum", "Less", "Default", "More", "Maximum")),
 )
 
 # First installed name wins; the last is the fallback when none is in the theme.
@@ -92,6 +93,7 @@ class Look(NamedTuple):
     color: int = 0
     sharpness: int = 0
     warmth: int = 0
+    denoise: int = 0
 
 
 DEFAULT_LOOK = Look()

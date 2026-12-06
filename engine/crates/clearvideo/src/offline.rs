@@ -28,7 +28,7 @@ pub fn offline(enhance: bool, look: &Look, input: &Path, output: &Path) -> Resul
     let jpegs = split_mjpeg(&data).with_context(|| format!("splitting {}", input.display()))?;
     let gpu = Gpu::new()?;
     let mut off = Offline::new(&gpu, enhance)?;
-    off.pipe.set_look(&look.params());
+    off.pipe.set_look(look);
     eprintln!("clearvideo: look {look}");
     let create = |p: &Path| File::create(p).with_context(|| format!("creating {}", p.display()));
     let json_path = scalars_path(output);

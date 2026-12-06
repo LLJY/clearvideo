@@ -14,7 +14,7 @@ background blur or replacement.
 - **Temporal denoising:** motion-compensated, adapts to the measured camera noise, no ghosting on movement.
 - **Learned tone and colour:** SVDLUT, a portrait-retouching model, predicts a colour transform every frame.
 - **On the NPU:** ResNet-18 (tone) and YuNet (face detection), int8, sharing the NPU with other apps.
-- **Tray app** with live controls for room brightness, face brightness, colour, warmth and sharpness.
+- **Tray app** with live controls for room brightness, face brightness, colour, warmth, sharpness and noise reduction.
 - **Private and local:** nothing leaves the machine. The camera (and its LED) is on only while an app uses ClearVideo.
 - **0 % CPU when idle:** event-driven, no polling.
 
@@ -117,9 +117,11 @@ turns the service on and off, and changes the look live, without reopening the c
 | Colour | Camera colour · Subtle · **Default** · Rich · Vivid |
 | Warmth | Much cooler · Cooler · **Default** · Warmer · Much warmer |
 | Sharpness | Off · Soft · **Default** · Crisp · Maximum |
+| Noise reduction | Minimum · Less · **Default** · More · Maximum |
 
-Darkening the room raises the face lift's limit by the same amount, so the background gets darker and your face
-doesn't. The tray saves your choices in `~/.config/clearvideo/look.toml`:
+More noise reduction is cleaner and softer, less is crisper and grainier. Darkening the room raises the face lift's
+limit by the same amount, so the background gets darker and your face doesn't. The tray saves your choices in
+`~/.config/clearvideo/look.toml`:
 
 ```toml
 room = 0       # each value is a step from -2 to 2; 0 is the default
@@ -127,6 +129,7 @@ face = 0
 color = 0
 sharpness = 0
 warmth = 0
+denoise = 0    # Noise reduction
 ```
 
 After editing it by hand, apply it with `systemctl --user reload clearvideo`.

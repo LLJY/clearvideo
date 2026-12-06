@@ -380,15 +380,34 @@ impl BandStats {
     }
 }
 
+/// The look's noise reduction (`bench/chains.py` `denoise_params`), the three numbers of the MCTF and the luma clean
+/// that move with it. `Default` is the shipped look, the engine's output before the `denoise` step existed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DenoiseParams {
+    /// The MCTF history cap: w = a_max exp(-(d / (4 scale))^2).
+    pub a_max: f32,
+    /// The luma self-guided filter's eps = (eps_k sigma)^2.
+    pub eps_k: f32,
+    /// The luma blend's base: beta = min(1, blend + 0.4 (1 - w / a_max)).
+    pub blend: f32,
+}
+
+impl Default for DenoiseParams {
+    fn default() -> DenoiseParams {
+        DenoiseParams { a_max: 0.85, eps_k: 3.0, blend: 0.45 }
+    }
+}
+
 /// The motion-compensated temporal blend and the guided-filter clean, in two passes:
 ///   1. MCTF, warped = the history `prev_out` remapped by the flow (as `FlowWarp`),
-///      w = 0.85 exp(-(d / (4 interp(y, BINS, rej)))^2), blend = x + w (warped - x), fused with the chroma
+///      w = a_max exp(-(d / (4 interp(y, BINS, rej)))^2), blend = x + w (warped - x), fused with the chroma
 ///      guided-filter coefficients of the blend (each tile recomputes the blend on its 8-pixel halo); writes blend
 ///      (Rgba16f, the history) and w (R16f)
 ///   2. the clean with sigma = `scal[sigma_index]`: chroma guided by Y (r 8, eps (6 sigma)^2), luma self-guided
-///      (r 2, eps (3 sigma)^2) blended by 0.45 + 0.4 (1 - w / 0.85) → dst (Rgba16f)
+///      (r 2, eps (k sigma)^2) blended by min(1, b + 0.4 (1 - w / a_max)) → dst (Rgba16f)
 ///
-/// A timestamp labelled `mctf_ab` marks the end of the first pass.
+/// a_max, k and b are the look's `DenoiseParams` (push constants, 0.85, 3 and 0.45 by default). A timestamp
+/// labelled `mctf_ab` marks the end of the first pass.
 pub struct MctfClean {
     ab: Pipeline,
     out: Pipeline,
@@ -401,8 +420,8 @@ impl MctfClean {
     pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<MctfClean> {
         ensure!(w > 8 && h > 8, "MctfClean needs more than 8 pixels per side");
         Ok(MctfClean {
-            ab: pipe(gpu, shaders::MCTF_AB, &[SI, SI, TX, TX, SI, SB, SI, SI, SI], 44)?,
-            out: pipe(gpu, shaders::GUIDED_OUT, &[SI, SI, SI, SB, SI], 12)?,
+            ab: pipe(gpu, shaders::MCTF_AB, &[SI, SI, TX, TX, SI, SB, SI, SI, SI], 48)?,
+            out: pipe(gpu, shaders::GUIDED_OUT, &[SI, SI, SI, SB, SI], 24)?,
             ab_c: gpu.image(w, h, Fmt::Rgba16f)?,
             w,
             h,
@@ -419,6 +438,7 @@ impl MctfClean {
         flow: &'a Image,
         d: &'a Image,
         rej: &[f32; 8],
+        look: &DenoiseParams,
         scal: &'a Buffer,
         sigma_index: u32,
         blend: &'a Image,
@@ -438,11 +458,11 @@ impl MctfClean {
             scal.size() >= 4 * (sigma_index as usize + 1),
             "MctfClean: sigma index {sigma_index} beyond the buffer"
         );
-        let mut push = [0u32; 11];
+        let mut push = [0u32; 12];
         for (p, v) in push.iter_mut().zip(rej) {
             *p = v.to_bits();
         }
-        push[8..].copy_from_slice(&[w, h, sigma_index]);
+        push[8..].copy_from_slice(&[w, h, sigma_index, look.a_max.to_bits()]);
         cmd.dispatch(
             &self.ab,
             &[
@@ -463,7 +483,7 @@ impl MctfClean {
         cmd.dispatch(
             &self.out,
             &[Res::Image(blend), Res::Image(w_out), Res::Image(&self.ab_c), Res::Buffer(scal), Res::Image(dst)],
-            push_u32(&[w, h, sigma_index]),
+            push_u32(&[w, h, sigma_index, look.eps_k.to_bits(), look.blend.to_bits(), look.a_max.to_bits()]),
             [groups(w, 16), groups(h, 16), 1],
         );
         Ok(())

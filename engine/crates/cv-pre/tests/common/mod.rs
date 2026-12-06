@@ -2,6 +2,7 @@
 #![allow(dead_code)] // each test binary uses a subset
 
 use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem};
+use cv_pre::DenoiseParams;
 use half::f16;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -10,6 +11,9 @@ use std::path::PathBuf;
 pub const TAKES: [&str; 3] = ["20261206-143831", "20261206-145214", "empty-window"];
 pub const W: u32 = 1920;
 pub const H: u32 = 1080;
+/// The denoise look fixtures (`bench/golden.py --look denoise=-2 --frames 20`, and `denoise=2`): one take each.
+pub const DENOISE_FIXTURES: [&str; 2] = ["golden-denoise/m2", "golden-denoise/p2"];
+pub const DENOISE_TAKE: &str = "20261206-145214";
 
 pub struct Golden {
     pub take: String,
@@ -23,7 +27,12 @@ pub struct Golden {
 /// The take's fixtures. Every take is required: panics, naming bench/golden.py, when they are not rendered on this
 /// machine, incomplete or without spatial frames.
 pub fn golden(take: &str) -> Golden {
-    let root = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/clearvideo/golden").join(take);
+    golden_in("golden", take)
+}
+
+/// The take's fixtures under `~/.cache/clearvideo/<dir>` (`golden`, or a look fixture such as `golden-denoise/m2`).
+pub fn golden_in(dir: &str, take: &str) -> Golden {
+    let root = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/clearvideo").join(dir).join(take);
     let text = std::fs::read_to_string(root.join("index.json")).unwrap_or_else(|e| {
         panic!("{take}: no golden fixtures at {} ({e}); render them with bench/golden.py", root.display())
     });
@@ -49,6 +58,16 @@ pub fn golden(take: &str) -> Golden {
 }
 
 impl Golden {
+    /// The denoise a look fixture (`bench/golden.py --look denoise=N`) was rendered under: the prototype's
+    /// `chains.denoise_params` of its steps.
+    pub fn denoise(&self) -> DenoiseParams {
+        let p = &self.meta["look"]["denoise"];
+        let f = |k: &str| {
+            p[k].as_f64().unwrap_or_else(|| panic!("{}: not a look fixture (look.denoise.{k})", self.take)) as f32
+        };
+        DenoiseParams { a_max: f("a_max"), eps_k: f("eps_k"), blend: f("blend") }
+    }
+
     fn raw(&self, name: &str) -> (String, Vec<u8>) {
         let (dtype, file) = self.entries.get(name).unwrap_or_else(|| {
             panic!("{}: no golden array {name}; re-render the fixtures with bench/golden.py", self.take)

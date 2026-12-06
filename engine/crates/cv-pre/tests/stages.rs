@@ -1,19 +1,34 @@
-//! Each stage on the spatial golden fixtures of all three takes, fed golden inputs and scalars.
-//! Run with `--nocapture` for the per-frame numbers.
+//! Each stage on the spatial golden fixtures of all three takes (and the denoise look fixtures for the MCTF and the
+//! guided clean), fed golden inputs and scalars. Run with `--nocapture` for the per-frame numbers.
 
 mod common;
 
-use common::{Golden, H, TAKES, W, download, golden, max_abs_u8, psnr, scalars, upload};
+use common::{
+    DENOISE_FIXTURES, DENOISE_TAKE, Golden, H, TAKES, W, download, golden, golden_in, max_abs_u8, psnr, scalars, upload,
+};
 use cv_gpu::{Fmt, Gpu, Image, Mem};
 use cv_pre::{
-    Analysis224, BandResult, BandStats, Calib, Deblock, FACE_BYTES, FaceLuma, Flow, FlowWarp, HIST_BYTES, MIN_FLAT,
-    MctfClean, RGB224_BYTES, Sigma, band_results,
+    Analysis224, BandResult, BandStats, Calib, Deblock, DenoiseParams, FACE_BYTES, FaceLuma, Flow, FlowWarp,
+    HIST_BYTES, MIN_FLAT, MctfClean, RGB224_BYTES, Sigma, band_results,
 };
 
 const MIN_DB: f64 = 45.0;
 
 fn takes() -> impl Iterator<Item = Golden> {
     TAKES.iter().map(|t| golden(t))
+}
+
+/// The three takes under the shipped denoise, then the denoise look fixtures (`bench/golden.py --look denoise=-2` and
+/// `denoise=2`, 20 frames of the take `DENOISE_TAKE`) under the numbers they were rendered with.
+fn mctf_cases() -> Vec<(Golden, DenoiseParams)> {
+    let mut cases: Vec<_> = takes().map(|g| (g, DenoiseParams::default())).collect();
+    for dir in DENOISE_FIXTURES {
+        let g = golden_in(dir, DENOISE_TAKE);
+        let look = g.denoise();
+        assert_ne!(look, DenoiseParams::default(), "{dir}: the fixture holds the shipped denoise");
+        cases.push((g, look));
+    }
+    cases
 }
 
 fn img(gpu: &Gpu, f: Fmt) -> Image {
@@ -77,7 +92,7 @@ fn flow_warp_mctf_guided() {
     let gpu = Gpu::new().unwrap();
     let warp = FlowWarp::new(&gpu, W, H).unwrap();
     let mctf = MctfClean::new(&gpu, W, H).unwrap();
-    for g in takes() {
+    for (g, look) in mctf_cases() {
         let (rej_a, sigma) = (g.f32s("rej_after"), g.f64s("sigma"));
         for f in g.later_spatial() {
             let rgb = |n: &str| upload(&gpu, &g.sp(f, n), W, H, Fmt::Rgba16f);
@@ -98,14 +113,14 @@ fn flow_warp_mctf_guided() {
             let scal = scalars(&gpu, &[sigma[f] as f32]);
             let rej = Golden::band8(&rej_a, f);
             let mut cmd = gpu.begin().unwrap();
-            mctf.record(&mut cmd, &x, &y, &prev_out, &flow, &gd, &rej, &scal, 0, &out, &w, &pre).unwrap();
+            mctf.record(&mut cmd, &x, &y, &prev_out, &flow, &gd, &rej, &look, &scal, 0, &out, &w, &pre).unwrap();
             cmd.submit_wait().unwrap();
             let pm = psnr(&download(&gpu, &out), &g.sp(f, "mctf"));
             let pwt = psnr(&download(&gpu, &w), &g.sp(f, "w"));
             let pp = psnr(&download(&gpu, &pre), &g.sp(f, "pre"));
             println!(
-                "{} f{f:02} FlowWarp: warped_y {pwy:.1}, d {pd:.1} dB | MctfClean: mctf {pm:.1}, w {pwt:.1}, pre {pp:.1} dB",
-                g.take
+                "{} f{f:02} (a_max {}, k {}, b {}) FlowWarp: warped_y {pwy:.1}, d {pd:.1} dB | MctfClean: mctf {pm:.1}, w {pwt:.1}, pre {pp:.1} dB",
+                g.take, look.a_max, look.eps_k, look.blend
             );
             for v in [pwy, pd, pm, pwt, pp] {
                 assert!(v >= MIN_DB, "stage below {MIN_DB} dB");
@@ -367,8 +382,23 @@ fn flow_quality() {
                 let (out, w, pre) = (img(&gpu, Fmt::Rgba16f), img(&gpu, Fmt::R16f), img(&gpu, Fmt::Rgba16f));
                 let mut cmd = gpu.begin().unwrap();
                 warp.record(&mut cmd, &prev_out, &prev_y, &y, fl, &warped_y, &d).unwrap();
-                mctf.record(&mut cmd, &x, &y, &prev_out, fl, &d, &Golden::band8(&rej_a, f), &scal, 0, &out, &w, &pre)
-                    .unwrap();
+                let look = DenoiseParams::default();
+                mctf.record(
+                    &mut cmd,
+                    &x,
+                    &y,
+                    &prev_out,
+                    fl,
+                    &d,
+                    &Golden::band8(&rej_a, f),
+                    &look,
+                    &scal,
+                    0,
+                    &out,
+                    &w,
+                    &pre,
+                )
+                .unwrap();
                 cmd.submit_wait().unwrap();
                 let wy = download(&gpu, &warped_y);
                 let wv = download(&gpu, &w);

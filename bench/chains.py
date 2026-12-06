@@ -205,13 +205,16 @@ class FaceTone:
 
 
 # The look: the user's live tunables, one step -2..2 each (0 = the tuned default). The engine's look.rs mirrors this
-# table; `MafTone` and `AdaptiveSharpen` take a `look` dict of steps ({"room": -2, "face": 1, ...}, missing = 0).
+# table; `MafTone`, `AdaptiveSharpen` and `AdaptiveDenoise` take a `look` dict of steps ({"room": -2, "face": 1, ...},
+# missing = 0).
 LOOK = {
     "room": (0.45, 0.55, 0.669, 0.80, 1.0),  # highlight anchor target: linear-luma p95, darken only (1.0 = off)
     "face": (0.40, 0.425, 0.45, 0.50, 0.55),  # FaceTone target, sRGB
     "color": (1.0, 1.1, 1.2, 1.3, 1.4),  # saturation
     "sharpness": (0.0, 0.3, 0.6, 0.8, 1.0),  # unsharp amount
     "warmth": (-0.07, -0.035, 0.0, 0.035, 0.07),  # white-balance tilt t: linear gains (1 + t, 1, 1 - t), see look_params
+    # noise reduction, (a_max, k, b) per step, see denoise_params; the shipped step is the middle one
+    "denoise": ((0.70, 2.0, 0.25), (0.78, 2.5, 0.35), (0.85, 3.0, 0.45), (0.90, 3.5, 0.55), (0.93, 4.0, 0.60)),
 }
 ANCHOR_FLOOR = 0.4  # the anchor never darkens by more than this factor (cannot bind at the default target)
 
@@ -242,6 +245,16 @@ def look_params(look=None):
         gains = [r / norm, 1 / norm, b / norm]
     return dict(anchor_target=room, anchor_floor=ANCHOR_FLOOR, face_target=face, face_max_gain=max_gain,
                 saturation=look_value(look, "color"), sharpen_amount=look_value(look, "sharpness"), warmth_gains=gains)
+
+
+def denoise_params(look=None):
+    """The pre-chain's resolved parameters of a look (what the engine hands cv-pre), `AdaptiveDenoise`'s: the MCTF
+    history cap `a_max` (w = a_max exp(-(d / (4 scale))^2)), the luma self-guided filter's eps factor `eps_k` (eps =
+    (eps_k sigma)^2) and its blend base `blend` (beta = min(1, blend + 0.4 (1 - w / a_max))). The chroma guided filter
+    ((6 sigma)^2) and the noise-level and rejection-scale updates do not depend on the look (the rejection statistic
+    reads the history, which does)."""
+    a_max, eps_k, blend = look_value(look, "denoise")
+    return dict(a_max=a_max, eps_k=eps_k, blend=blend)
 
 
 class MafTone:
@@ -347,8 +360,10 @@ class AdaptiveDenoise:
 
     BINS = (np.arange(8, dtype=np.float32) + 0.5) / 8
 
-    def __init__(self, a_max=0.85, c=4.0, ema=0.9):
-        self.a_max, self.c, self.ema = a_max, c, ema
+    def __init__(self, a_max=None, c=4.0, ema=0.9, look=None):
+        p = denoise_params(look)
+        self.a_max = p["a_max"] if a_max is None else a_max
+        self.eps_k, self.blend, self.c, self.ema = p["eps_k"], p["blend"], c, ema
         self.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
         self.grid = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
         self.nlf = np.full(8, 0.006, np.float32)   # sigma of one frame, per luma band
@@ -438,8 +453,9 @@ class AdaptiveDenoise:
         o = cv2.cvtColor(out, cv2.COLOR_RGB2YCrCb)
         yo = o[..., :1].copy()
         o[..., 1:] = cv2.ximgproc.guidedFilter(yo, o[..., 1:], 8, (6 * s_med) ** 2)
-        smooth = cv2.ximgproc.guidedFilter(yo, yo, 2, (3 * s_med) ** 2)[..., None]
-        o[..., :1] = yo + (0.45 + 0.4 * (1 - w / self.a_max))[..., None] * (smooth - yo)
+        smooth = cv2.ximgproc.guidedFilter(yo, yo, 2, (self.eps_k * s_med) ** 2)[..., None]
+        beta = np.minimum(self.blend + 0.4 * (1 - w / self.a_max), 1)
+        o[..., :1] = yo + beta[..., None] * (smooth - yo)
         return cv2.cvtColor(o, cv2.COLOR_YCrCb2RGB)
 
 class Unflatten:
@@ -579,6 +595,14 @@ CHAINS = {  # name -> (camera configuration clip, stage factories, caption)
 }
 
 
+LOOK_STAGES = (AdaptiveDenoise, MafTone, AdaptiveSharpen)  # the stages that take the look
+
+
+def build_stages(name, look=None):
+    """The stages of chain `name`, the look-aware ones (`LOOK_STAGES`) under `look` (None: the default look)."""
+    return [f(look=look) if f in LOOK_STAGES else f() for f in CHAINS[name][1]]
+
+
 def frame_noise(prev_y, y):
     """Temporal noise/flicker between two consecutive outputs (DN), estimator as in camera_probe."""
     d = np.abs(y - prev_y).ravel()
@@ -586,8 +610,9 @@ def frame_noise(prev_y, y):
     return float(d.mean() * np.sqrt(np.pi / 2) / np.sqrt(2))
 
 
-def run_chain(name, take, start, n, clip_override=None):
-    """clip_override feeds a processing chain from another camera configuration."""
+def run_chain(name, take, start, n, clip_override=None, look=None):
+    """clip_override feeds a processing chain from another camera configuration; `look`: the steps its look-aware
+    stages run under (see LOOK)."""
     clip, factories, caption = CHAINS[name]
     if clip_override and factories:
         clip = clip_override
@@ -595,7 +620,7 @@ def run_chain(name, take, start, n, clip_override=None):
     if not src.exists():
         raise FileNotFoundError(src)
     frames = read_frames(src, start, n)
-    stages = [f() for f in factories]
+    stages = build_stages(name, look)
     track, face = FaceTrack(), None
     tiles, noise, prev_y, t_cpu = [], [], None, 0.0
     for i, f in enumerate(frames):

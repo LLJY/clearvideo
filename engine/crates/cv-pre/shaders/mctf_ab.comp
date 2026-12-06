@@ -1,7 +1,7 @@
 #version 450
 // MctfClean pass 1: the MCTF fused with the guided clean's chroma coefficients, one TW x TH tile per workgroup:
 //   MCTF on the tile plus an 8-pixel halo (BORDER_REFLECT): warped = the history remapped by the flow (remap.glsl,
-//   as FlowWarp), scale = np.interp(y, BINS, rej), w = 0.85 exp(-(d / (4 scale))^2), blend = x + w (warped - x),
+//   as FlowWarp), scale = np.interp(y, BINS, rej), w = a_max exp(-(d / (4 scale))^2), blend = x + w (warped - x),
 //   rounded to fp16 as stored; the tile's blend and w are written out (the history and pass 2's inputs)
 //   then the chroma coefficients of cv2.ximgproc.guidedFilter (box means) on the YCrCb of the blend, guide I = its
 //   Y, r 8, eps (6 sigma)^2, for p = Cr and Cb: a = cov(I, p) / (var(I) + eps), b = mean(p) - a mean(I).
@@ -9,7 +9,7 @@
 // workgroups fit per CU (32x32 at 38 KB, 2.25 blends per output, measured slower). The dispatch in stages.rs
 // matches TW x TH. Box sums are sliding windows over runs of RUN_R / RUN_C; the row sums overwrite the YCrCb tile
 // in shared memory (each lane holds its row segment in registers across the barrier). Odd pitches against bank
-// conflicts. sigma is scal[sigma_index].
+// conflicts. sigma is scal[sigma_index]; a_max (the look's history cap, 0.85 shipped) is a push constant.
 
 #include "common.glsl"
 
@@ -43,6 +43,7 @@ layout(push_constant) uniform P {
     uint w;
     uint h;
     uint sigma_index;
+    float a_max;
 } pc;
 
 #include "remap.glsl"
@@ -61,7 +62,7 @@ void main() {
         ivec2 t = ivec2(i % SX, i / SX) - R;
         ivec2 q = ivec2(reflect1(o.x + t.x, w), reflect1(o.y + t.y, h));
         float e = imageLoad(d, q).r / (4.0 * interp8(imageLoad(y, q).r, pc.rej));
-        float wt = 0.85 * exp(-(e * e));
+        float wt = pc.a_max * exp(-(e * e));
         vec3 xv = imageLoad(x, q).rgb;
         vec4 b = rn16(vec4(xv + wt * (textureLod(prev_out, remap_uv(q), 0.0).rgb - xv), 1.0));
         if (all(greaterThanEqual(t, ivec2(0))) && all(lessThan(t, ivec2(TW, TH))) && q == o + t) {

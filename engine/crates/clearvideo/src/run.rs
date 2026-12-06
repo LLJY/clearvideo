@@ -63,7 +63,7 @@ impl Control {
     /// If SIGHUP arrived since the last check: re-reads look.toml (one log line) and switches the pipeline to it.
     fn apply_hup(&mut self, signals: &Signals, pipe: &mut Pipeline) {
         if signals.take_hup() {
-            pipe.set_look(&self.looks.reload().params());
+            pipe.set_look(&self.looks.reload());
         }
     }
 }
@@ -92,7 +92,7 @@ fn serve(
 ) -> Result<()> {
     let gpu = Gpu::new()?;
     let mut pipe = Pipeline::new(&gpu, cfg.enhance)?;
-    pipe.set_look(&ctl.looks.reload().params());
+    pipe.set_look(&ctl.looks.reload());
     let yuyv = YuyvOut::new(&gpu, WIDTH, HEIGHT)?;
     let sink = Loopback::open(&cfg.loopback_label, WIDTH, HEIGHT, FPS)
         .with_context(|| format!("opening the loopback device \"{}\"", cfg.loopback_label))?;

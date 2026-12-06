@@ -17,6 +17,6 @@ mod shaders {
 pub use calib::{BandResult, Calib, D_BINS, DY_BINS, HIST_BYTES, HIST_E, HIST_RANGE, MIN_FLAT, band_results};
 pub use chain::{PreChain, PreOut};
 pub use stages::{
-    Analysis224, BandStats, Deblock, FACE_BYTES, FACE_H, FACE_W, FaceLuma, Flow, FlowWarp, MctfClean, RGB224_BYTES,
-    Sigma,
+    Analysis224, BandStats, Deblock, DenoiseParams, FACE_BYTES, FACE_H, FACE_W, FaceLuma, Flow, FlowWarp, MctfClean,
+    RGB224_BYTES, Sigma,
 };

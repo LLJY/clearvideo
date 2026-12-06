@@ -1,13 +1,15 @@
-//! The whole `PreChain` over every frame of each take, fed from `<take>.mjpeg` through cv-gpu's `Decoder`:
-//! pre-output temporal noise vs golden, nlf/rej after frame 10, PSNR vs the golden pre output at the spatial
+//! The whole `PreChain` over every frame of each take (and of the denoise look fixtures), fed from `<take>.mjpeg`
+//! through cv-gpu's `Decoder`: pre-output temporal noise vs golden, nlf/rej after frame 10, PSNR vs the golden pre output at the spatial
 //! frames, GPU ms per stage. Writes the fan take's pre outputs of frames 50-59 (rgb24) to ~/.cache/clearvideo/b1/
 //! for `tools/ghost_sheet.py`. Run with `--nocapture` for the numbers.
 
 mod common;
 
-use common::{Golden, H, TAKES, W, frame_noise, golden, max_abs_u8, out_dir, psnr};
+use common::{
+    DENOISE_FIXTURES, DENOISE_TAKE, Golden, H, TAKES, W, frame_noise, golden, golden_in, max_abs_u8, out_dir, psnr,
+};
 use cv_gpu::{Decoder, Gpu, Rgb8Out, download_rgb};
-use cv_pre::{FACE_BYTES, PreChain, RGB224_BYTES};
+use cv_pre::{DenoiseParams, FACE_BYTES, PreChain, RGB224_BYTES};
 
 const WARMUP: usize = 5;
 const GHOST_TAKE: &str = "20261206-145214";
@@ -24,9 +26,19 @@ fn pre_chain_on_takes() {
     let mut chain = PreChain::new(&gpu).unwrap();
     let mut rgb8 = Rgb8Out::new(&gpu, W, H).unwrap();
     let mut failures = Vec::new();
-    for take in TAKES {
-        let g = golden(take);
+    // The three takes under the shipped denoise, then the denoise look fixtures under the numbers they were rendered
+    // with (20 frames, so the calibration after frame 10 is compared too).
+    let mut cases: Vec<(String, Golden, DenoiseParams)> =
+        TAKES.iter().map(|t| (t.to_string(), golden(t), DenoiseParams::default())).collect();
+    for dir in DENOISE_FIXTURES {
+        let g = golden_in(dir, DENOISE_TAKE);
+        let look = g.denoise();
+        assert_ne!(look, DenoiseParams::default(), "{dir}: the fixture holds the shipped denoise");
+        cases.push((format!("{DENOISE_TAKE} a_max {}", look.a_max), g, look));
+    }
+    for (take, g, look) in cases {
         chain.reset();
+        chain.set_denoise(look);
         let (nlf_a, rej_a, sigma) = (g.f32s("nlf_after"), g.f32s("rej_after"), g.f64s("sigma"));
         let (an_u8, det) = (g.u8s("an224_u8"), g.u8s("det_luma"));
         let golden_noise = g.f64s("pre_noise");

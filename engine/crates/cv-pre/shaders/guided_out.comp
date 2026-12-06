@@ -1,10 +1,12 @@
 #version 450
 // MctfClean pass 2 (the guided clean), one 16x16 tile per workgroup:
 //   chroma: q = mean(a) I + mean(b) with the pass-1 coefficients (r 8 box means, BORDER_REFLECT; sliding sums)
-//   luma: the self-guided filter of I (r 2, eps (3 sigma)^2) computed here from I in shared memory (separable box
+//   luma: the self-guided filter of I (r 2, eps (k sigma)^2) computed here from I in shared memory (separable box
 //         sums; the coefficients beyond the image are those of the reflected pixels), blended into I by
-//         0.45 + 0.4 (1 - w / 0.85)
-// then back to RGB. sigma is scal[sigma_index].
+//         min(1, b + 0.4 (1 - w / a_max))
+// then back to RGB. sigma is scal[sigma_index]; k, b and a_max (the look's denoise step; 3, 0.45 and 0.85 shipped)
+// are push constants. eps is ((k k) sigma) sigma, the order the compiler gave (3 sigma)^2 with the constant 3: the
+// default look stays bit for bit what it was.
 // Shared memory is one array whose regions are reused across the phases (25 KB, two workgroups per CU); the
 // coefficient tile stays packed as the fp16 pairs the image holds. Pitches are chosen against bank conflicts.
 
@@ -22,6 +24,9 @@ layout(push_constant) uniform P {
     uint w;
     uint h;
     uint sigma_index;
+    float eps_k;
+    float blend;
+    float a_max;
 } pc;
 
 #define R 8
@@ -104,7 +109,7 @@ void main() {
     }
     barrier();
     float sigma = scal.s[pc.sigma_index];
-    float eps = (3.0 * sigma) * (3.0 * sigma);
+    float eps = ((pc.eps_k * pc.eps_k) * sigma) * sigma;
     for (uint i = li; i < A * A; i += 256u) {
         // tile position v (-2 .. 17), reflected into the image, in TI_ coordinates (2 .. 21)
         ivec2 v = ivec2(i % A, i / A) - R2;
@@ -164,7 +169,7 @@ void main() {
 
     vec3 ycc = rgb2ycc(imageLoad(src, p).rgb);
     float i0 = ycc.x;
-    float beta = 0.45 + 0.4 * (1.0 - imageLoad(wimg, p).r / 0.85);
+    float beta = min(pc.blend + 0.4 * (1.0 - imageLoad(wimg, p).r / pc.a_max), 1.0);
     float yn = i0 + beta * (my.x * i0 + my.y - i0);
     imageStore(dst, p, rn16(vec4(ycc2rgb(yn, mc.x * i0 + mc.y, mc.z * i0 + mc.w), 1.0)));
 }

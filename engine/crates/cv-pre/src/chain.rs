@@ -2,7 +2,8 @@
 
 use crate::calib::{Calib, HIST_BYTES, band_results};
 use crate::stages::{
-    Analysis224, BandStats, Deblock, FACE_BYTES, FaceLuma, Flow, FlowWarp, MctfClean, RGB224_BYTES, Sigma,
+    Analysis224, BandStats, Deblock, DenoiseParams, FACE_BYTES, FaceLuma, Flow, FlowWarp, MctfClean, RGB224_BYTES,
+    Sigma,
 };
 use anyhow::{Result, ensure};
 use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, Timestamps};
@@ -42,6 +43,7 @@ pub struct PreChain {
     face: FaceLuma,
 
     calib: Calib,
+    denoise: DenoiseParams,
     first: bool,
     /// Index of this frame's slot in the double-buffered history images; the other one is the history.
     cur: usize,
@@ -86,6 +88,7 @@ impl PreChain {
             an224: Analysis224::new(gpu)?,
             face: FaceLuma::new(gpu)?,
             calib: Calib::default(),
+            denoise: DenoiseParams::default(),
             first: true,
             cur: 0,
             y: [img(Fmt::R32f)?, img(Fmt::R32f)?],
@@ -105,6 +108,12 @@ impl PreChain {
             deblock_t: 0.0,
             ts: [None, None],
         })
+    }
+
+    /// Switches the denoise to `look` from the next frame (the state is kept, `reset` does not undo it). The default
+    /// is `DenoiseParams::default()`, the shipped look.
+    pub fn set_denoise(&mut self, look: DenoiseParams) {
+        self.denoise = look;
     }
 
     /// Back to the initial state: the next frame is a first frame, the calibration starts over.
@@ -175,6 +184,7 @@ impl PreChain {
             &self.flow_img,
             &self.d,
             &self.calib.rej,
+            &self.denoise,
             &self.scal,
             SIGMA_PUBLISHED,
             &self.blend[c],
