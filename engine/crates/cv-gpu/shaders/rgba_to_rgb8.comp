@@ -1,0 +1,32 @@
+#version 450
+// Rgba16f working image -> packed rgb24 bytes, the final u8 conversion: trunc(clip(x, 0, 1) * 255 + 0.5).
+// One invocation packs 4 pixels (12 bytes = 3 words); the width must be a multiple of 4.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1) buffer Out { uint words[]; } dst;
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+} pc;
+
+uvec3 px(uint x, uint y) {
+    return uvec3(floor(clamp(imageLoad(src, ivec2(x, y)).rgb, 0.0, 1.0) * 255.0 + 0.5));
+}
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;   // x indexes groups of 4 pixels
+    if (p.x * 4u >= pc.w || p.y >= pc.h) return;
+
+    uvec3 a = px(p.x * 4u, p.y);
+    uvec3 b = px(p.x * 4u + 1u, p.y);
+    uvec3 c = px(p.x * 4u + 2u, p.y);
+    uvec3 d = px(p.x * 4u + 3u, p.y);
+
+    uint o = p.y * (pc.w * 3u / 4u) + p.x * 3u;
+    dst.words[o + 0u] = a.r | (a.g << 8) | (a.b << 16) | (b.r << 24);
+    dst.words[o + 1u] = b.g | (b.b << 8) | (c.r << 16) | (c.g << 24);
+    dst.words[o + 2u] = c.b | (d.r << 8) | (d.g << 16) | (d.b << 24);
+}

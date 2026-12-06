@@ -1,0 +1,53 @@
+#version 450
+// FaceLuma, step 1: cv2.cvtColor(rgb_u8, RGB2GRAY) (OpenCV's 15-bit fixed point, rounded) and INTER_AREA by
+// exactly 3 (rounded mean of the 3x3 block) of the decoded input, packed 4 pixels per word, plus the 256-bin
+// histogram of the result. One 16x16 output tile per workgroup: the 48x48 input tile is converted to gray in
+// shared memory with coalesced loads first.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1) writeonly buffer Gray { uint words[]; } gray;
+layout(binding = 2) buffer Hist { uint h[256]; } hist;
+
+layout(push_constant) uniform P {
+    uint ow;   // output size, a multiple of 16 wide; the source is 3x larger
+    uint oh;
+} pc;
+
+#define T 48
+#define COPIES 8u
+
+shared uint g8[T * T];
+shared uint px[16 * 16];
+shared uint lh[COPIES * 256u];
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    for (uint i = li; i < COPIES * 256u; i += 256u) lh[i] = 0u;
+    ivec2 o = ivec2(gl_WorkGroupID.xy) * T;
+    ivec2 hi = 3 * ivec2(pc.ow, pc.oh) - 1;
+    for (uint i = li; i < T * T; i += 256u) {
+        uvec3 c = uvec3(round(imageLoad(src, min(o + ivec2(i % T, i / T), hi)).rgb * 255.0));
+        g8[i] = (c.r * 9798u + c.g * 19235u + c.b * 3735u + 16384u) >> 15;
+    }
+    barrier();
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    uint sum = 0u;
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 3; i++) sum += g8[(3 * l.y + j) * T + 3 * l.x + i];
+    }
+    uint v = (2u * sum + 9u) / 18u;   // round(sum / 9); never a tie
+    px[li] = v;
+    ivec2 q = ivec2(gl_WorkGroupID.xy) * 16 + l;
+    bool inside = q.y < int(pc.oh);
+    if (inside) atomicAdd(lh[(li % COPIES) * 256u + v], 1u);
+    barrier();
+    if (inside && (l.x & 3) == 0) {
+        uint b = li;
+        gray.words[(q.y * int(pc.ow) + q.x) / 4] = px[b] | (px[b + 1u] << 8) | (px[b + 2u] << 16) | (px[b + 3u] << 24);
+    }
+    uint n = 0u;
+    for (uint c = 0u; c < COPIES; c++) n += lh[c * 256u + li];
+    if (n != 0u) atomicAdd(hist.h[li], n);
+}

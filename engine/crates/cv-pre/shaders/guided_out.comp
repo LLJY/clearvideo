@@ -1,0 +1,170 @@
+#version 450
+// MctfClean pass 2 (the guided clean), one 16x16 tile per workgroup:
+//   chroma: q = mean(a) I + mean(b) with the pass-1 coefficients (r 8 box means, BORDER_REFLECT; sliding sums)
+//   luma: the self-guided filter of I (r 2, eps (3 sigma)^2) computed here from I in shared memory (separable box
+//         sums; the coefficients beyond the image are those of the reflected pixels), blended into I by
+//         0.45 + 0.4 (1 - w / 0.85)
+// then back to RGB. sigma is scal[sigma_index].
+// Shared memory is one array whose regions are reused across the phases (25 KB, two workgroups per CU); the
+// coefficient tile stays packed as the fp16 pairs the image holds. Pitches are chosen against bank conflicts.
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;   // MCTF output
+layout(binding = 1, r16f) uniform readonly image2D wimg;
+layout(binding = 2, rgba16f) uniform readonly image2D ab_c;
+layout(binding = 3) readonly buffer Scal { float s[]; } scal;
+layout(binding = 4, rgba16f) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+    uint sigma_index;
+} pc;
+
+#define R 8
+#define K (2 * R + 1)
+#define T (16 + 2 * R)
+#define TP (T + 1)
+#define HP 20
+#define R2 2
+#define K2 (2 * R2 + 1)
+#define A (16 + 2 * R2)    // luma coefficients needed: the tile plus 2
+#define TI (16 + 4 * R2)   // luma I needed: the tile plus 4
+
+// regions (u32 words); phases 1-2: CT, TI_, then 2-3: RS, HS; 3-5: AB, MCS over CT; 4-5: HA over TI_/RS
+#define CT 0u                        // 2 x T*TP: (a_cr, b_cr), (a_cb, b_cb) as packed halves
+#define TI_ (2u * T * TP)            // TI*TI: I
+#define RS (TI_ + TI * TI)           // 4 x T*HP: row sums of the coefficients
+#define HS (RS + 4u * T * HP)        // 2 x TI*A: row sums of I, I*I over 5, centred on columns 2 .. 21 of TI_
+#define WORDS (HS + 2u * TI * A)
+#define AB 0u                        // 2 x A*A: luma a, b
+#define MCS (2u * A * A)             // 4 x 256: chroma box sums at the outputs
+#define HA TI_                       // 2 x A*16: row sums of luma a, b over 5
+
+shared uint lds[WORDS];
+
+float f(uint i) {
+    return uintBitsToFloat(lds[i]);
+}
+
+void put(uint i, float v) {
+    lds[i] = floatBitsToUint(v);
+}
+
+vec4 ct(uint i) {
+    return vec4(unpackHalf2x16(lds[CT + i]), unpackHalf2x16(lds[CT + T * TP + i]));
+}
+
+void main() {
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    ivec2 o = ivec2(gl_WorkGroupID.xy) * 16;
+    uint li = gl_LocalInvocationIndex;
+    int w = int(pc.w);
+    int h = int(pc.h);
+    for (uint i = li; i < T * T; i += 256u) {
+        ivec2 q = ivec2(i % T, i / T) + o - R;
+        vec4 v = imageLoad(ab_c, ivec2(reflect1(q.x, w), reflect1(q.y, h)));
+        uint j = (i / T) * TP + i % T;
+        lds[CT + j] = packHalf2x16(v.xy);
+        lds[CT + T * TP + j] = packHalf2x16(v.zw);
+    }
+    for (uint i = li; i < TI * TI; i += 256u) {
+        ivec2 q = ivec2(i % TI, i / TI) + o - 2 * R2;
+        put(TI_ + i, luma601(imageLoad(src, ivec2(reflect1(q.x, w), reflect1(q.y, h))).rgb));
+    }
+    barrier();
+    if (li < T * 4u) {   // chroma row sums: row r, output columns cs .. cs + 3; lanes take consecutive rows
+        uint r = li % T;
+        uint cs = (li / T) * 4u;
+        uint b = r * TP + cs;
+        vec4 s = vec4(0.0);
+        for (uint k = 0u; k < K; k++) s += ct(b + k);
+        for (uint j = 0u; j < 4u; j++) {
+            if (j > 0u) s += ct(b + j + K - 1u) - ct(b + j - 1u);
+            uint d = RS + r * HP + cs + j;
+            put(d, s.x);
+            put(d + T * HP, s.y);
+            put(d + 2u * T * HP, s.z);
+            put(d + 3u * T * HP, s.w);
+        }
+    }
+    for (uint i = li; i < TI * A; i += 256u) {
+        uint r = i / A;
+        uint c = i % A;
+        vec2 s = vec2(0.0);
+        for (uint k = 0u; k < K2; k++) {
+            float x = f(TI_ + r * TI + c + k);
+            s += vec2(x, x * x);
+        }
+        put(HS + i, s.x);
+        put(HS + TI * A + i, s.y);
+    }
+    barrier();
+    float sigma = scal.s[pc.sigma_index];
+    float eps = (3.0 * sigma) * (3.0 * sigma);
+    for (uint i = li; i < A * A; i += 256u) {
+        // tile position v (-2 .. 17), reflected into the image, in TI_ coordinates (2 .. 21)
+        ivec2 v = ivec2(i % A, i / A) - R2;
+        ivec2 g = ivec2(reflect1(o.x + v.x, w), reflect1(o.y + v.y, h)) - (o - 2 * R2);
+        vec2 m = vec2(0.0);
+        for (int j = -R2; j <= R2; j++) {
+            uint k = uint((g.y + j) * A + g.x - R2);
+            m += vec2(f(HS + k), f(HS + TI * A + k));
+        }
+        m /= float(K2 * K2);
+        float var = m.y - m.x * m.x;
+        float a = var / (var + eps);
+        put(AB + i, a);
+        put(AB + A * A + i, m.x - a * m.x);
+    }
+    if (li < 64u) {   // chroma column sums: column c, output rows rs .. rs + 3
+        uint c = li % 16u;
+        uint rs = (li / 16u) * 4u;
+        vec4 m = vec4(0.0);
+        for (uint k = 0u; k < K; k++) {
+            uint d = RS + (rs + k) * HP + c;
+            m += vec4(f(d), f(d + T * HP), f(d + 2u * T * HP), f(d + 3u * T * HP));
+        }
+        for (uint j = 0u; j < 4u; j++) {
+            if (j > 0u) {
+                uint n = RS + (rs + j + K - 1u) * HP + c;
+                uint e = RS + (rs + j - 1u) * HP + c;
+                m += vec4(f(n), f(n + T * HP), f(n + 2u * T * HP), f(n + 3u * T * HP))
+                   - vec4(f(e), f(e + T * HP), f(e + 2u * T * HP), f(e + 3u * T * HP));
+            }
+            uint d = MCS + (rs + j) * 16u + c;
+            put(d, m.x);
+            put(d + 256u, m.y);
+            put(d + 512u, m.z);
+            put(d + 768u, m.w);
+        }
+    }
+    barrier();
+    for (uint i = li; i < A * 16u; i += 256u) {
+        uint r = i / 16u;
+        uint c = i % 16u;
+        vec2 s = vec2(0.0);
+        for (uint k = 0u; k < K2; k++) s += vec2(f(AB + r * A + c + k), f(AB + A * A + r * A + c + k));
+        put(HA + i, s.x);
+        put(HA + A * 16u + i, s.y);
+    }
+    barrier();
+    ivec2 p = o + l;
+    if (p.x >= w || p.y >= h) return;
+    vec4 mc = vec4(f(MCS + li), f(MCS + 256u + li), f(MCS + 512u + li), f(MCS + 768u + li)) / float(K * K);
+    vec2 my = vec2(0.0);
+    for (int j = 0; j < K2; j++) {
+        uint k = uint((l.y + j) * 16 + l.x);
+        my += vec2(f(HA + k), f(HA + A * 16u + k));
+    }
+    my /= float(K2 * K2);
+
+    vec3 ycc = rgb2ycc(imageLoad(src, p).rgb);
+    float i0 = ycc.x;
+    float beta = 0.45 + 0.4 * (1.0 - imageLoad(wimg, p).r / 0.85);
+    float yn = i0 + beta * (my.x * i0 + my.y - i0);
+    imageStore(dst, p, rn16(vec4(ycc2rgb(yn, mc.x * i0 + mc.y, mc.z * i0 + mc.w), 1.0)));
+}

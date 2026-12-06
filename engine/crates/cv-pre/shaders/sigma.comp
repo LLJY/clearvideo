@@ -1,0 +1,12 @@
+#version 450
+// sigma_med on a luma image (R32f): the published sigma, on the deblocked y.
+
+#include "common.glsl"
+
+layout(binding = 0, r32f) uniform readonly image2D y;
+
+float luma_at(ivec2 p) {
+    return imageLoad(y, p).r;
+}
+
+#include "sigma_body.glsl"

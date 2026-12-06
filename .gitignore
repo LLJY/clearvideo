@@ -1,0 +1,8 @@
+/engine/target/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+# Recordings, golden fixtures, weights and builds live outside the tree (~/.local/share/clearvideo, ~/.cache/clearvideo).
+*.mjpeg
+*.mkv

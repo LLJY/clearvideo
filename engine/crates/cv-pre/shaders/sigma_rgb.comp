@@ -1,0 +1,12 @@
+#version 450
+// sigma_med on the decoded input's OpenCV YCrCb Y (before deblocking): the deblock sigma.
+
+#include "common.glsl"
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+
+float luma_at(ivec2 p) {
+    return luma601(snap8(imageLoad(src, p).rgb));
+}
+
+#include "sigma_body.glsl"

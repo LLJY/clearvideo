@@ -1,0 +1,26 @@
+#version 450
+// FaceTone's mask normalization, m / max(m.max(), 1e-6), in place. One workgroup: reduce the max, then divide.
+
+layout(local_size_x = 1024) in;
+
+layout(binding = 0, std430) buffer Mask { float m[]; };
+
+layout(push_constant) uniform P {
+    uint n;
+} pc;
+
+shared float red[1024];
+
+void main() {
+    uint i0 = gl_LocalInvocationIndex;
+    float v = 0.0;   // the mask is non-negative
+    for (uint i = i0; i < pc.n; i += 1024u) v = max(v, m[i]);
+    red[i0] = v;
+    barrier();
+    for (uint s = 512u; s > 0u; s >>= 1) {
+        if (i0 < s) red[i0] = max(red[i0], red[i0 + s]);
+        barrier();
+    }
+    float mx = max(red[0], 1e-6);
+    for (uint i = i0; i < pc.n; i += 1024u) m[i] = m[i] / mx;
+}

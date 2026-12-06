@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Tests of the IRON ResNet-18 backbone and the resident design against the integer oracle.
+
+    P=~/.cache/clearvideo/venv/bin/python
+    $P npu/tests/test_resnet18.py ref                 # oracle pooled sums of every sequence frame (+ one frame's tensors)
+    . ~/.cache/clearvoice/npu/iron_env.sh
+    python npu/tests/test_resnet18.py hw [--take T] [--frames N] [--tensors]   # the design through pyxrt
+    $P npu/tests/test_resnet18.py shim DIR [--cadence S] [--idle S]            # the installed shim through ctypes
+    $P npu/tests/test_resnet18.py parity              # SVDLUT with the NPU features vs fp32, >= 40 dB per frame
+    $P npu/tests/test_resnet18.py cadence DIR --via shim [--yunet]             # 30 Hz through the shim of DIR
+    python npu/tests/test_resnet18.py cadence DIR --via xrt [--priority default] [--yunet]   # per-entry times
+    $P npu/tests/test_resnet18.py fault DIR           # the shim's dispatch-failure path (CVV_NPU_FAULT)
+
+`ref` runs in the venv (torch makes the oracle fast); `hw` and `cadence --via xrt` in the IRON environment (pyxrt);
+the files in between live in ~/.cache/clearvideo/b3npu/. `hw` and `shim` compare the NPU's pooled int32 sums with
+the oracle's, all 512 of every frame, and exit non-zero on any difference; `--tensors` also compares every layer's
+output for the first frame (they stay in S), and any difference fails the run. `cadence --yunet` adds YuNet at
+10 Hz beside the backbone's 30 Hz, as the engine will, its heads checked against the oracle too (--via xrt: the
+resident design's build in the IRON cache; --via shim: the shim of DIR).
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+import hw  # noqa: E402
+import install  # noqa: E402
+import oracle as O  # noqa: E402
+
+OUT = Path.home() / ".cache/clearvideo/b3npu"
+TAKES = O.TAKES
+
+
+def ref_path(take: str) -> Path:
+    return OUT / f"ref_{take}.npz"
+
+
+YN_FRAMES = 30   # YuNet reference frames (the first take's evaluation clip)
+
+
+def cmd_ref(a) -> None:
+    OUT.mkdir(parents=True, exist_ok=True)
+    q = O.load_qnet("resnet18")
+    for take in a.take or TAKES:
+        inp = O.load_inputs(take, O.EVAL_CONFIG)
+        rgb = inp["rgb224"]
+        sums = np.stack([q.forward(x.transpose(2, 0, 1))["avgpool"].reshape(512) for x in rgb])
+        tensors = {k: v for k, v in q.forward(rgb[0].transpose(2, 0, 1)).items() if k not in ("x", "avgpool")}
+        extra = {}
+        if take == TAKES[0]:  # the oracle's YuNet head tensors (int16 [6, g, g] per stride) for the coexistence check
+            yq = O.load_qnet("yunet640x640")
+            gray = np.stack([O.stretch_u8(g) for g in inp["gray_small"][:YN_FRAMES]])
+            heads = {s: [] for s in (8, 16, 32)}
+            for g in gray:
+                xx = np.zeros((1, 640, 640), np.int64)
+                xx[0, :360] = g
+                t = yq.forward(xx)
+                for s in heads:
+                    heads[s].append(t[f"head{s}.dw"].astype(np.int16))
+            extra = {"yn_in": gray, **{f"yn{s}": np.stack(v) for s, v in heads.items()}}
+        np.savez(ref_path(take), rgb224=rgb, sums=sums, **extra, **{f"t/{k}": v for k, v in tensors.items()})
+        print(f"{take}: {len(rgb)} frames")
+
+
+def load_ref(take: str) -> dict:
+    z = np.load(ref_path(take))
+    return {k: z[k] for k in z.files}
+
+
+PRIORITY_NORMAL = 0x200
+
+
+class Xrt:
+    """One hardware context on an xclbin, its argument BOs, and one pre-built run per entry (pyxrt)."""
+
+    def __init__(self, xclbin: Path, insts: dict[str, Path], sizes: list[int], priority: int | None = None):
+        import pyxrt
+
+        self.pyxrt = pyxrt
+        self.device = pyxrt.device(0)
+        xb = pyxrt.xclbin(str(xclbin))
+        self.device.register_xclbin(xb)
+        self.ctx = (pyxrt.hw_context(self.device, xb.get_uuid(), {"priority": priority}) if priority
+                    else pyxrt.hw_context(self.device, xb.get_uuid()))
+        self.kernel = pyxrt.kernel(self.ctx, xb.get_kernels()[0].get_name())
+        self.bos = [pyxrt.bo(self.device, n, pyxrt.bo.host_only, self.kernel.group_id(3 + i)) for i, n in enumerate(sizes)]
+        self.runs, self.insts = {}, []
+        for name, path in insts.items():
+            words = np.fromfile(path, np.uint32)
+            ib = pyxrt.bo(self.device, words.nbytes, pyxrt.bo.cacheable, self.kernel.group_id(1))
+            ib.write(words.tobytes(), 0)
+            ib.sync(pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE)
+            r = pyxrt.run(self.kernel)
+            r.set_arg(0, 3)
+            r.set_arg(1, ib)
+            r.set_arg(2, words.size)
+            for i, bo in enumerate(self.bos):
+                r.set_arg(3 + i, bo)
+            self.runs[name] = r
+            self.insts.append(ib)
+
+    def write(self, i: int, data: np.ndarray) -> None:
+        raw = np.ascontiguousarray(data).view(np.uint8).reshape(-1)
+        self.bos[i].write(raw.tobytes(), 0)
+        self.bos[i].sync(self.pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_TO_DEVICE, raw.size, 0)
+
+    def read(self, i: int, nbytes: int, offset: int = 0) -> np.ndarray:
+        self.bos[i].sync(self.pyxrt.xclBOSyncDirection.XCL_BO_SYNC_BO_FROM_DEVICE, nbytes, offset)
+        return np.frombuffer(self.bos[i].read(nbytes, offset), np.uint8).copy()
+
+    def run(self, name: str, timeout_ms: int = 100) -> float:
+        """One dispatch of entry `name`; wall ms (hw.dispatch: any failure after submission raises only once the run
+        has stopped, and the process ends if it never does). Drop this Xrt after a failure."""
+        return hw.dispatch(self.runs[name], self.pyxrt.ert_cmd_state, timeout_ms, name)
+
+
+def backbone_xrt(xclbin: Path, insts_dir: Path, pattern: str, extra: list[int] = (), priority=None):
+    """An Xrt on a backbone build: entries backbone_a, backbone_b (pattern formats the insts file name)."""
+    import resnet18 as R
+
+    _, _, s_bytes, w_bytes = R.plan()
+    names = ("backbone_a", "backbone_b")
+    return Xrt(xclbin, {e: insts_dir / pattern.format(e) for e in names}, [R.X_BYTES, w_bytes, s_bytes, *extra], priority)
+
+
+def cmd_hw(a) -> None:
+    import design
+    import resnet18 as R
+
+    built = design.compile_parts([R.build()], "backbone")
+    d = backbone_xrt(built / "final.xclbin", built, "insts_{}.bin")
+    d.write(1, R.weights_blob())
+    feat_off = R.plan()[1]["feat"].off
+    bad_frames = bad_tensors = 0
+    for take in a.take or TAKES:
+        ref = load_ref(take)
+        n = min(a.frames or len(ref["sums"]), len(ref["sums"]))
+        got = np.zeros((n, 512), np.int64)
+        for i in range(n):
+            d.write(0, R.x_input(ref["rgb224"][i]))
+            d.run("backbone_a")
+            d.run("backbone_b")
+            if a.tensors and i == 0:
+                s = d.read(2, d.bos[2].size())
+                for name in [L.name for L in R.plan()[0] if not L.avg]:
+                    want, have = ref[f"t/{name}"], R.tensor_from_s(s, name).astype(np.int64)
+                    nd = int((want != have).sum())
+                    bad_tensors += nd
+                    print(f"  {name:16s} {'ok' if nd == 0 else f'{nd} of {want.size} differ'}")
+                    if nd and a.stop:
+                        idx = np.argwhere(want != have)[:5]
+                        print("   first:", [(tuple(ix), int(want[tuple(ix)]), int(have[tuple(ix)])) for ix in idx])
+                        sys.exit(1)
+                got[i] = R.features_from_feat(s[feat_off:feat_off + R.FEAT_LEN])
+            else:
+                got[i] = R.features_from_feat(d.read(2, R.FEAT_LEN, feat_off))
+        diff = (got != ref["sums"][:n]).any(1)
+        bad_frames += int(diff.sum())
+        np.save(OUT / f"npu_sums_{take}.npy", got)
+        print(f"{take}: {n} frames, {int(diff.sum())} differ (bit-exact: {not diff.any()})")
+    ta, tb = [], []
+    for _ in range(200):
+        ta.append(d.run("backbone_a"))
+        tb.append(d.run("backbone_b"))
+    print(f"back to back x200 (pyxrt): a p50 {pct(ta, .5):.3f} p99 {pct(ta, .99):.3f}, "
+          f"b p50 {pct(tb, .5):.3f} p99 {pct(tb, .99):.3f} ms")
+    if bad_tensors:
+        print(f"intermediate tensors of the first frame: {bad_tensors} values differ")
+    sys.exit(1 if bad_frames or bad_tensors else 0)
+
+
+CVV_FACE_HEADS = 67200   # cv_video_npu.h: int16 values of cvv_face's output
+
+
+def load_shim(d: Path) -> ctypes.CDLL:
+    """The shim of `d` (pinned: install.pin), loaded from the version directory `d` resolves to."""
+    lib = ctypes.CDLL(str(install.pin(d) / "libcv_video_npu.so"))
+    lib.cvv_npu_open.restype = ctypes.c_void_p
+    lib.cvv_npu_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.cvv_backbone.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_float)]
+    lib.cvv_face.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int16), ctypes.c_size_t]
+    lib.cvv_npu_close.argtypes = [ctypes.c_void_p]
+    lib.cvv_npu_error.argtypes = [ctypes.c_void_p]
+    lib.cvv_npu_error.restype = ctypes.c_char_p
+    return lib
+
+
+class Shim:
+    """A shim build's libcv_video_npu.so through its C ABI."""
+
+    def __init__(self, d: Path, lib: ctypes.CDLL | None = None):
+        d = install.pin(d)
+        self.lib = lib or load_shim(d)
+        err = ctypes.create_string_buffer(512)
+        self.h = self.lib.cvv_npu_open(str(d).encode(), err, len(err))
+        if not self.h:
+            raise RuntimeError(err.value.decode())
+        self.feat = (ctypes.c_float * 512)()
+        self.heads = (ctypes.c_int16 * CVV_FACE_HEADS)()
+
+    def error(self) -> str:
+        return self.lib.cvv_npu_error(self.h).decode()
+
+    def backbone(self, rgb: np.ndarray) -> tuple[np.ndarray, float]:
+        buf = np.ascontiguousarray(rgb, np.uint8).tobytes()
+        t0 = time.perf_counter()
+        rc = self.lib.cvv_backbone(self.h, buf, self.feat)
+        dt = (time.perf_counter() - t0) * 1e3
+        if rc != 0:
+            raise RuntimeError(f"cvv_backbone returned {rc}: {self.error()}")
+        return np.frombuffer(self.feat, np.float32).copy(), dt
+
+    def face(self, luma: np.ndarray) -> tuple[np.ndarray, float]:
+        """The heads as the raw output bytes (yunet_ref's layout) and the call's wall ms."""
+        buf = np.ascontiguousarray(luma, np.uint8).tobytes()
+        assert len(buf) == 640 * 360
+        t0 = time.perf_counter()
+        rc = self.lib.cvv_face(self.h, buf, self.heads, CVV_FACE_HEADS)
+        dt = (time.perf_counter() - t0) * 1e3
+        if rc != 0:
+            raise RuntimeError(f"cvv_face returned {rc}: {self.error()}")
+        return np.frombuffer(self.heads, np.int16).view(np.uint8).copy(), dt
+
+    def close(self) -> None:
+        self.lib.cvv_npu_close(self.h)
+
+
+def pct(v: list[float], p: float) -> float:
+    s = sorted(v)
+    return s[min(len(s) - 1, int(len(s) * p))]
+
+
+def cmd_shim(a) -> None:
+    scale = np.float32(O.load_qnet("resnet18").by_name()["avgpool"].out_scale)
+    shim = Shim(a.dir)
+    bad = 0
+    for take in a.take or TAKES:
+        ref = load_ref(take)
+        feats = np.stack([shim.backbone(x)[0] for x in ref["rgb224"]])
+        np.save(OUT / f"npu_feat_{take}.npy", feats)
+        nd = int((feats != ref["sums"].astype(np.float32) * scale).any(1).sum())
+        bad += nd
+        print(f"{take}: {len(feats)} frames, {nd} differ from the oracle's features (bit-exact: {nd == 0})")
+    x = load_ref(TAKES[0])["rgb224"]
+    lat = [shim.backbone(x[i % len(x)])[1] for i in range(300)]
+    print(f"back to back x300: p50 {pct(lat, .5):.3f} p99 {pct(lat, .99):.3f} max {max(lat):.3f} ms")
+    if a.cadence:
+        n, period, lat = int(30 * a.cadence), 1 / 30, []
+        t0 = time.perf_counter()
+        for i in range(n):
+            w = t0 + i * period - time.perf_counter()
+            if w > 0:
+                time.sleep(w)
+            lat.append(shim.backbone(x[i % len(x)])[1])
+        print(f"30 Hz x{n}: p50 {pct(lat, .5):.3f} p99 {pct(lat, .99):.3f} p99.9 {pct(lat, .999):.3f} max {max(lat):.3f} ms")
+    if a.idle:
+        f0, _ = shim.backbone(x[3])
+        time.sleep(a.idle)
+        f1, dt = shim.backbone(x[3])
+        same = bool((f0 == f1).all())
+        print(f"after {a.idle:g} s idle: identical features {same} (dispatch {dt:.3f} ms)")
+        bad += 0 if same else 1
+    shim.close()
+    sys.exit(1 if bad else 0)
+
+
+def partitions() -> str:
+    """The NPU's hardware contexts as xrt-smi reports them (submissions, migrations, suspensions per context)."""
+    import os
+    import subprocess
+
+    env = dict(os.environ, LD_LIBRARY_PATH=str(Path.home() / ".cache/clearvoice/npu/prefix/lib"))
+    out = subprocess.run(["xrt-smi", "examine", "-r", "aie-partitions"], capture_output=True, text=True, env=env).stdout
+    return out[out.find("AIE Partitions"):].rstrip()
+
+
+def cmd_cadence(a) -> None:
+    """The backbone at 30 Hz for a.seconds, every frame checked against the oracle, and with --yunet YuNet at 10 Hz
+    (its heads checked too). --via shim: the shim of a.dir (priority NORMAL), each whole call timed. --via xrt: pyxrt
+    on the artifacts of a.dir, each entry timed, at priority NORMAL or XRT's default (HIGH). Exits non-zero on any
+    mismatch."""
+    import resnet18 as R
+    import yunet_ref
+
+    ref = load_ref(TAKES[0])
+    x, sums = ref["rgb224"], ref["sums"]
+    scale = np.float32(R.qnet().by_name()["avgpool"].out_scale)
+    lat: dict[str, list[float]] = {}
+    bad = {"backbone": 0, "yunet": 0}
+
+    def check_heads(out: np.ndarray, k: int) -> None:
+        h = yunet_ref.heads_q(out)
+        bad["yunet"] += int(any((h[s] != ref[f"yn{s}"][k]).any() for s in yunet_ref.STRIDES))
+
+    if a.via == "shim":
+        shim = Shim(a.dir)
+
+        def frame(i):
+            f, dt = shim.backbone(x[i % len(x)])
+            lat.setdefault("cvv_backbone", []).append(dt)
+            bad["backbone"] += int((f != sums[i % len(x)].astype(np.float32) * scale).any())
+            if a.yunet and i % 3 == 0:
+                k = (i // 3) % YN_FRAMES
+                out, dt = shim.face(ref["yn_in"][k])
+                lat.setdefault("cvv_face", []).append(dt)
+                check_heads(out, k)
+    else:
+        prio = PRIORITY_NORMAL if a.priority == "normal" else None
+        feat_off = R.plan()[1]["feat"].off
+        names = ("backbone_a", "backbone_b", "yunet")
+        _, _, s_bytes, w_bytes = R.plan()
+        src = install.pin(a.dir)
+        d = Xrt(src / "clearvideo.xclbin", {e: src / f"{e}.insts" for e in names},
+                [R.X_BYTES, w_bytes, s_bytes, 640 * 360, yunet_ref.OUT_BYTES], prio)
+        d.write(1, np.fromfile(src / "backbone.weights", np.uint8))
+
+        def frame(i):
+            t0 = time.perf_counter()
+            d.write(0, R.x_input(x[i % len(x)]))
+            lat.setdefault("backbone_a", []).append(d.run("backbone_a"))
+            lat.setdefault("backbone_b", []).append(d.run("backbone_b"))
+            got = R.features_from_feat(d.read(2, R.FEAT_LEN, feat_off))
+            lat.setdefault("backbone (a+b+io)", []).append((time.perf_counter() - t0) * 1e3)
+            bad["backbone"] += int((got != sums[i % len(x)]).any())
+            if a.yunet and i % 3 == 0:
+                k = (i // 3) % YN_FRAMES
+                d.write(3, ref["yn_in"][k])
+                lat.setdefault("yunet", []).append(d.run("yunet"))
+                check_heads(d.read(4, yunet_ref.OUT_BYTES), k)
+    for i in range(10):
+        frame(i)
+    lat.clear()
+    n = int(30 * a.seconds)
+    t0 = time.perf_counter()
+    for i in range(n):
+        w = t0 + i / 30 - time.perf_counter()
+        if w > 0:
+            time.sleep(w)
+        frame(i)
+    label = ("shim, NORMAL" if a.via == "shim" else f"pyxrt, {a.priority.upper()}") + (", + YuNet 10 Hz" if a.yunet else "")
+    for k, v in lat.items():
+        print(f"{k} ({label}) x{len(v)}: p50 {pct(v, .5):.3f} p99 {pct(v, .99):.3f} p99.9 {pct(v, .999):.3f} "
+              f"max {max(v):.3f} ms")
+    print(f"frames differing from the oracle: backbone {bad['backbone']} of {n + 10}"
+          + (f", yunet {bad['yunet']} of {(n + 2) // 3 + 4}" if a.yunet else ""))
+    if a.counters:
+        print(partitions())
+    sys.exit(1 if any(bad.values()) else 0)
+
+
+def cmd_parity(a) -> None:
+    q = O.load_qnet("resnet18")
+    net = O.make_net("resnet18")
+    scale = np.float32(q.by_name()["avgpool"].out_scale)
+    worst = 99.0
+    for take in a.take or TAKES:
+        src = OUT / f"npu_feat_{take}.npy"
+        feats = np.load(src) if src.exists() else np.load(OUT / f"npu_sums_{take}.npy").astype(np.float32) * scale
+        inp = O.load_inputs(take, O.EVAL_CONFIG)
+        if len(feats) != len(inp["an224"]):
+            print(f"{take}: {src.name} holds {len(feats)} frames, the take has {len(inp['an224'])}; rerun `shim`")
+            sys.exit(1)
+        pre = np.load(O.CALIB / take / O.EVAL_CONFIG / "pre.npy", mmap_mode="r")
+        sref, snpu = O.Svdlut(), O.Svdlut()
+        ps = []
+        for i in range(len(feats)):
+            fr = O.resnet_features_fp32(net, inp["an224"][i])
+            x = np.asarray(pre[i], np.float32)
+            ps.append(O.psnr(sref.apply(x, sref.params(fr)), snpu.apply(x, snpu.params(feats[i]))))
+        worst = min(worst, min(ps))
+        print(f"{take}: {len(ps)} frames, SVDLUT with NPU features vs fp32: min {min(ps):.2f} dB, mean {np.mean(ps):.2f} dB")
+    sys.exit(0 if worst >= 40 else 1)
+
+
+def cmd_fault(a) -> None:
+    """The shim's dispatch-failure path, without hanging the device: CVV_NPU_FAULT=timeout makes each dispatch's
+    bounded wait report a timeout right after submission, so the call must poison the handle, wait for the run to
+    stop, and leave a handle that cvv_npu_close destroys (an unfinished run there would abort the process);
+    CVV_NPU_FAULT=stuck skips that wait, so the handle must be leaked. A fresh handle must then work."""
+    import os
+
+    import yunet_ref
+
+    ref = load_ref(TAKES[0])
+    lib = load_shim(a.dir)
+    scale = np.float32(O.load_qnet("resnet18").by_name()["avgpool"].out_scale)
+    ok = True
+
+    def expect(cond: bool, what: str) -> None:
+        nonlocal ok
+        ok &= cond
+        print(f"  {'ok  ' if cond else 'FAIL'} {what}")
+
+    for fault, call in [("timeout", "backbone"), ("timeout", "face"), ("stuck", "backbone")]:
+        print(f"CVV_NPU_FAULT={fault}, {call}:")
+        os.environ["CVV_NPU_FAULT"] = fault
+        shim = Shim(a.dir, lib)
+        del os.environ["CVV_NPU_FAULT"]
+        go = (lambda: shim.backbone(ref["rgb224"][0])) if call == "backbone" else (lambda: shim.face(ref["yn_in"][0]))
+        try:
+            go()
+            expect(False, "the call fails")
+        except RuntimeError as e:
+            print(f"  {e}")
+            expect("did not complete" in str(e), "the call fails as a timeout")
+            expect(("leaked" in str(e)) == (fault == "stuck"),
+                   "the handle is leaked" if fault == "stuck" else "the run stopped before the call returned")
+        try:
+            shim.backbone(ref["rgb224"][1])
+            expect(False, "the handle is poisoned")
+        except RuntimeError:
+            expect(True, "the handle is poisoned (a later call fails)")
+        shim.close()
+        expect(True, "cvv_npu_close returned")
+    shim = Shim(a.dir, lib)
+    f, _ = shim.backbone(ref["rgb224"][0])
+    expect(bool((f == ref["sums"][0].astype(np.float32) * scale).all()), "a fresh handle gives the oracle's features")
+    out, _ = shim.face(ref["yn_in"][0])
+    h = yunet_ref.heads_q(out)
+    expect(all((h[s] == ref[f"yn{s}"][0]).all() for s in (8, 16, 32)), "a fresh handle gives the oracle's heads")
+    shim.close()
+    sys.exit(0 if ok else 1)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("ref")
+    p.add_argument("--take", action="append", choices=TAKES)
+    p = sub.add_parser("hw")
+    p.add_argument("--take", action="append", choices=TAKES)
+    p.add_argument("--frames", type=int, default=0)
+    p.add_argument("--tensors", action="store_true", help="also compare every layer's output on the first frame")
+    p.add_argument("--stop", action="store_true", help="with --tensors: stop at the first differing layer")
+    p = sub.add_parser("shim")
+    p.add_argument("dir", type=Path)
+    p.add_argument("--take", action="append", choices=TAKES)
+    p.add_argument("--cadence", type=float, default=0.0, help="seconds of 30 Hz dispatches")
+    p.add_argument("--idle", type=float, default=0.0, help="idle seconds before a repeated dispatch")
+    p = sub.add_parser("parity")
+    p.add_argument("--take", action="append", choices=TAKES)
+    p = sub.add_parser("cadence")
+    p.add_argument("dir", type=Path, help="the install or a staged version directory")
+    p.add_argument("--seconds", type=float, default=65.0)
+    p.add_argument("--via", choices=("shim", "xrt"), default="shim")
+    p.add_argument("--priority", choices=("normal", "default"), default="normal", help="--via xrt")
+    p.add_argument("--yunet", action="store_true", help="YuNet at 10 Hz beside the backbone")
+    p.add_argument("--counters", action="store_true", help="print xrt-smi's per-context counters at the end")
+    p = sub.add_parser("fault")
+    p.add_argument("dir", type=Path, help="the install or a staged version directory")
+    a = ap.parse_args()
+    {"ref": cmd_ref, "hw": cmd_hw, "shim": cmd_shim, "parity": cmd_parity, "cadence": cmd_cadence,
+     "fault": cmd_fault}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,52 @@
+#version 450
+// FaceLuma, step 2: p99.5 of the gray image from its histogram (np.percentile, linear), stretch =
+// 255 / max(p99.5, 16), and floor(min(g * stretch, 255) + 0.5) as u8, written straight into a host-readable
+// buffer. Every workgroup derives the percentile itself from a shared-memory copy of the histogram.
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) readonly buffer Gray { uint words[]; } gray;
+layout(binding = 1) readonly buffer Hist { uint h[256]; } hist;
+layout(binding = 2) writeonly buffer Out { uint words[]; } dst;
+
+layout(push_constant) uniform P {
+    uint n;   // pixels (a multiple of 4)
+} pc;
+
+shared uint lh[256];
+shared float stretch;
+
+// The value at 0-based sorted position k.
+uint at(uint k) {
+    uint cum = 0u;
+    for (uint v = 0u; v < 256u; v++) {
+        cum += lh[v];
+        if (cum > k) return v;
+    }
+    return 255u;
+}
+
+void main() {
+    uint li = gl_LocalInvocationIndex;
+    lh[li] = hist.h[li];
+    barrier();
+    if (li == 0u) {
+        // Position (n - 1) * 0.995 = lo + rem / 1000, exactly.
+        uint pos = (pc.n - 1u) * 995u;
+        uint lo = pos / 1000u;
+        float frac = float(pos % 1000u) / 1000.0;
+        float a = float(at(lo));
+        float b = float(at(min(lo + 1u, pc.n - 1u)));
+        stretch = 255.0 / max(a + (b - a) * frac, 16.0);
+    }
+    barrier();
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n / 4u) return;
+    uint word = gray.words[i];
+    uint out_word = 0u;
+    for (uint k = 0u; k < 4u; k++) {
+        float v = min(float((word >> (8u * k)) & 255u) * stretch, 255.0);
+        out_word |= uint(floor(v + 0.5)) << (8u * k);
+    }
+    dst.words[i] = out_word;
+}

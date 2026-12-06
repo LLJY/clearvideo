@@ -1,0 +1,38 @@
+#version 450
+// One pass of FaceTone's mask blur, cv2.GaussianBlur(m, (0, 0), sigma) on the 1/8-resolution float mask: the
+// separable float kernel (src/tone.rs builds it as getGaussianKernel does) with BORDER_REFLECT_101. Run along x,
+// then along y.
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0, std430) readonly buffer Src { float s[]; };
+layout(binding = 1, std430) writeonly buffer Dst { float d[]; };
+layout(binding = 2, std430) readonly buffer Kernel { float k[]; };
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+    uint ksize;
+    uint vertical;
+} pc;
+
+// cv::borderInterpolate for BORDER_REFLECT_101, including kernels wider than the image.
+int reflect101(int i, int n) {
+    if (n == 1) return 0;
+    while (i < 0 || i >= n) i = i < 0 ? -i : 2 * n - 2 - i;
+    return i;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.w * pc.h) return;
+    int x = int(idx % pc.w), y = int(idx / pc.w);
+    int r = int(pc.ksize / 2u);
+    float acc = 0.0;
+    if (pc.vertical != 0u) {
+        for (int i = 0; i < int(pc.ksize); i++) acc += k[i] * s[reflect101(y + i - r, int(pc.h)) * int(pc.w) + x];
+    } else {
+        for (int i = 0; i < int(pc.ksize); i++) acc += k[i] * s[y * int(pc.w) + reflect101(x + i - r, int(pc.w))];
+    }
+    d[idx] = acc;
+}

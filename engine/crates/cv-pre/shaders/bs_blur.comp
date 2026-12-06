@@ -1,0 +1,56 @@
+#version 450
+// BandStats, step 1: cv2.GaussianBlur(y[::2, ::2], (0, 0), 2), the base of the flat-pixel mask: 17 taps
+// (OpenCV's ksize for sigma 2 on float images), separable, BORDER_REFLECT_101 on the subsampled image. A 16x16
+// tile with an 8-pixel halo in shared memory.
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, r32f) uniform readonly image2D y;
+layout(binding = 1, r32f) uniform writeonly image2D dst;   // ceil(w / 2) x ceil(h / 2)
+
+layout(push_constant) uniform P {
+    uint w;   // subsampled size
+    uint h;
+} pc;
+
+#define R 8
+#define T (16 + 2 * R)
+
+shared float k[2 * R + 1];
+shared float tile[T * T];
+shared float rows[T * 16];
+
+void main() {
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    ivec2 o = ivec2(gl_WorkGroupID.xy) * 16 - R;
+    uint li = gl_LocalInvocationIndex;
+    if (li == 0u) {   // getGaussianKernel(17, 2): exp(-x^2 / 8), normalized
+        float s = 0.0;
+        for (int i = 0; i <= 2 * R; i++) {
+            float x = float(i - R);
+            k[i] = exp(-x * x / 8.0);
+            s += k[i];
+        }
+        for (int i = 0; i <= 2 * R; i++) k[i] /= s;
+    }
+    for (uint i = li; i < T * T; i += 256u) {
+        ivec2 q = ivec2(i % T, i / T) + o;
+        tile[i] = imageLoad(y, 2 * ivec2(reflect101(q.x, int(pc.w)), reflect101(q.y, int(pc.h)))).r;
+    }
+    barrier();
+    for (uint i = li; i < T * 16; i += 256u) {
+        uint r = i / 16u;
+        uint c = i % 16u;
+        float s = 0.0;
+        for (uint j = 0u; j <= 2u * R; j++) s += k[j] * tile[r * T + c + j];
+        rows[i] = s;
+    }
+    barrier();
+    ivec2 p = o + R + l;
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    float s = 0.0;
+    for (int j = 0; j <= 2 * R; j++) s += k[j] * rows[(l.y + j) * 16 + l.x];
+    imageStore(dst, p, vec4(s));
+}

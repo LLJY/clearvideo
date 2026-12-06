@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// FaceStat: histogram of the linear-light luma (to_lin(x) @ LUMA) over the face core, for its median.
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1, std430) buffer Hist { uint hist[HIST_BINS]; };
+
+layout(push_constant) uniform P {
+    uint x0;
+    uint y0;
+    uint x1;   // exclusive
+    uint y1;
+} pc;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy + uvec2(pc.x0, pc.y0);
+    if (p.x >= pc.x1 || p.y >= pc.y1) return;
+    atomicAdd(hist[hist_bin(dot(to_lin(imageLoad(src, ivec2(p)).rgb), LUMA))], 1u);
+}

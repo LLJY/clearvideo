@@ -1,0 +1,30 @@
+ClearVideo
+Copyright (C) 2026 Lucas Lee Jing Yi
+
+ClearVideo is free software, licensed under the GNU General Public License version 3 or (at your option) any later
+version; see LICENSE.
+
+Third-party code and models
+---------------------------
+
+SVDLUT (https://github.com/WontaeaeKim/SVDLUT), Apache License 2.0
+  - bench/enhance_lut.py re-implements its network and its CPU slicing/LUT-transform kernel in PyTorch.
+  - bench/parity/svd/ holds a copy of its CPU kernel and an adapted binding (parity tests only).
+  - The engine runs the PPR10K retoucher "c" checkpoint (pretrained/ppr10K_c.pth). bench/setup.sh downloads it;
+    build-npu.sh exports its ResNet-18 as int8 weights and its heads, both derived from that checkpoint.
+
+Image-Adaptive-3DLUT (https://github.com/HuiZeng/Image-Adaptive-3DLUT), Apache License 2.0
+  - bench/enhance_lut.py re-implements its network and trilinear kernel; bench/parity/tri3d/ holds a copy and an
+    adapted version of its CPU kernel (parity tests only).
+
+LPTN (https://github.com/csjliang/LPTN) and MobileIE (https://github.com/AVC2-UESTC/MobileIE), Apache License 2.0
+  - bench/enhance_pix.py ports their networks for the prototype's comparisons. Not used by the engine.
+
+YuNet face detector (https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), MIT License,
+Copyright (c) 2020 Shiqi Yu
+  - bench/setup.sh downloads face_detection_yunet_2023mar.onnx; npu/ runs an int8 version derived from it.
+
+PPR10K (Liang et al., "PPR10K: A Large-Scale Portrait Photo Retouching Dataset with Human-Region Mask and
+Group-Level Consistency", CVPR 2021) is the dataset the SVDLUT checkpoints were trained on.
+
+The Apache License 2.0 text is in bench/parity/LICENSE-Apache-2.0.

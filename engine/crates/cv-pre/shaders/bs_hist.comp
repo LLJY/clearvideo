@@ -1,0 +1,51 @@
+#version 450
+// BandStats, step 2: on the calibration sample y[::2, ::2], flat pixels (|Sobel_x| + |Sobel_y| of the blurred
+// sample < 0.02, BORDER_REFLECT_101) in luma band b = min(int(8 y), 7) count into two histograms per band:
+//   dy_in = y - warped_y: nb bins uniform in asinh(v / e) over [-u_max, u_max]
+//   d:                    nd bins uniform in asinh(v / e) over [0, u_max]
+// (fine near zero, constant relative width further out; values beyond the range land in the end bins).
+// Layout: hist[b * nb + i] for dy, then hist[8 * nb + b * nd + i] for d.
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, r32f) uniform readonly image2D blur;   // subsampled
+layout(binding = 1, r32f) uniform readonly image2D y;
+layout(binding = 2, r32f) uniform readonly image2D warped_y;
+layout(binding = 3, r16f) uniform readonly image2D d;
+layout(binding = 4) buffer Hist { uint hist[]; } hb;
+
+layout(push_constant) uniform P {
+    uint w;   // subsampled size
+    uint h;
+    uint nb;
+    uint nd;
+    float e;
+    float u_max;
+} pc;
+
+float bl(ivec2 q) {
+    return imageLoad(blur, ivec2(reflect101(q.x, int(pc.w)), reflect101(q.y, int(pc.h)))).r;
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= int(pc.w) || q.y >= int(pc.h)) return;
+    float a = bl(q + ivec2(-1, -1)), b = bl(q + ivec2(0, -1)), c = bl(q + ivec2(1, -1));
+    float l = bl(q + ivec2(-1, 0)), r = bl(q + ivec2(1, 0));
+    float f = bl(q + ivec2(-1, 1)), g = bl(q + ivec2(0, 1)), k = bl(q + ivec2(1, 1));
+    float sx = (c - a) + 2.0 * (r - l) + (k - f);
+    float sy = (f - a) + 2.0 * (g - b) + (k - c);
+    if (!(abs(sx) + abs(sy) < 0.02)) return;
+
+    ivec2 p = 2 * q;
+    float yv = imageLoad(y, p).r;
+    uint band = uint(clamp(int(yv * 8.0), 0, 7));
+    float dy = yv - imageLoad(warped_y, p).r;
+    float dv = imageLoad(d, p).r;
+    int i = clamp(int(floor((asinh(dy / pc.e) + pc.u_max) * (float(pc.nb) / (2.0 * pc.u_max)))), 0, int(pc.nb) - 1);
+    int j = clamp(int(floor(asinh(dv / pc.e) * (float(pc.nd) / pc.u_max))), 0, int(pc.nd) - 1);
+    atomicAdd(hb.hist[band * pc.nb + uint(i)], 1u);
+    atomicAdd(hb.hist[8u * pc.nb + band * pc.nd + uint(j)], 1u);
+}

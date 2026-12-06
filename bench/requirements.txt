@@ -1,0 +1,10 @@
+# Prototyping venv for chains.py, enhance_*.py and parity/ (CPU only). bench/setup.sh installs it with
+# --extra-index-url https://download.pytorch.org/whl/cpu. Versions as measured on 2026-12-06.
+torch==2.15.0+cpu
+torchvision==0.29.2+cpu
+opencv-contrib-python-headless==5.1.0.95
+onnxruntime==1.32.0
+numpy==2.5.5
+pillow==13.0.0
+scipy==1.18.1
+gdown==6.5.2

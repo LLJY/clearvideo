@@ -1,0 +1,23 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// LumaPercentile: histogram of x @ LUMA at stride 8 (y[::8, ::8]), for ShadowToe's 0.5th percentile.
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1, std430) buffer Hist { uint hist[HIST_BINS]; };
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+    uint linear_mode;
+} pc;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy * 8u;
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    vec3 rgb = imageLoad(src, ivec2(p)).rgb;
+    atomicAdd(hist[hist_bin(dot(pc.linear_mode != 0u ? to_lin(rgb) : rgb, LUMA))], 1u);
+}

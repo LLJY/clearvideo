@@ -1,0 +1,72 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// SvdlutApply: enhance_lut.SVDLUT._transform with its _sample (grid_sample, bilinear, border, align_corners=True),
+// then relu and the clamp to [0, 1]. Per output colour c, with the input mapped to [-1, 1]:
+//   gtab[c][0](x, y) + gtab[c][1](x, ch_c) + gtab[c][2](y, ch_c) + ltab[c][rg] + ltab[c][rb] + ltab[c][gb] + bias[c]
+// where a table lookup (first, second) reads [second][first]. The grid coordinates keep upstream's integer division:
+// x is 1 on the last column and -1 elsewhere (y likewise), so the x/y axes of gtab are only read at index 0 or 16.
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+const int LV = 33;   // ltab vertices
+const int GV = 17;   // gtab vertices
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1, rgba16f) uniform writeonly image2D dst;
+// Written by SvdlutApply::set_tables (src/svdlut.rs).
+layout(binding = 2, std430) readonly buffer Tables {
+    vec4 bias;                      // (b0, b1, b2, 0)
+    vec4 lt[3 * LV * LV];           // ltab as [pair][v][u] -> (c0, c1, c2, 0)
+    float gt[3 * 3 * GV * GV];      // gtab as [c][k][v][u], torch's layout
+} t;
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+} pc;
+
+// grid_sample's unnormalize (align_corners=True) and border clip, then the lower tap and its weight. A position on
+// the last vertex gives i0 = n - 2 with weight 1 on the upper tap: the same value torch reads.
+void tap(float v, int n, out int i0, out float f) {
+    float p = clamp((v + 1.0) * 0.5 * float(n - 1), 0.0, float(n - 1));
+    i0 = min(int(p), n - 2);
+    f = p - float(i0);
+}
+
+vec3 lut_pair(int pair, float first, float second) {
+    int i, j;
+    float fx, fy;
+    tap(first, LV, i, fx);
+    tap(second, LV, j, fy);
+    int o = (pair * LV + j) * LV + i;
+    return (t.lt[o].xyz * (1.0 - fx) + t.lt[o + 1].xyz * fx) * (1.0 - fy)
+         + (t.lt[o + LV].xyz * (1.0 - fx) + t.lt[o + LV + 1].xyz * fx) * fy;
+}
+
+// gtab[c][k] at (first = the grid vertex u, second = the channel value v).
+float grid_line(int c, int k, int u, float v) {
+    int j;
+    float f;
+    tap(v, GV, j, f);
+    int o = ((c * 3 + k) * GV + j) * GV + u;
+    return t.gt[o] * (1.0 - f) + t.gt[o + GV] * f;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+
+    vec3 img = imageLoad(src, p).rgb * 2.0 - 1.0;
+    int xi = p.x == int(pc.w) - 1 ? GV - 1 : 0;
+    int yi = p.y == int(pc.h) - 1 ? GV - 1 : 0;
+
+    vec3 g0 = vec3(t.gt[(0 * GV + yi) * GV + xi], t.gt[(3 * GV + yi) * GV + xi], t.gt[(6 * GV + yi) * GV + xi]);
+    vec3 gx = vec3(grid_line(0, 1, xi, img.r), grid_line(1, 1, xi, img.g), grid_line(2, 1, xi, img.b));
+    vec3 gy = vec3(grid_line(0, 2, yi, img.r), grid_line(1, 2, yi, img.g), grid_line(2, 2, yi, img.b));
+    vec3 lut = lut_pair(0, img.r, img.g) + lut_pair(1, img.r, img.b) + lut_pair(2, img.g, img.b);
+
+    vec3 o = g0 + (gx + gy) + lut + t.bias.xyz;
+    imageStore(dst, p, px16(clamp(o, 0.0, 1.0)));
+}

@@ -1,0 +1,65 @@
+# Local package: builds this checkout (the repository root, three levels above this file).
+# Usually built by engine/setup/install.sh; by hand:
+#   cd engine/setup/arch && BUILDDIR=~/.cache/clearvideo/pkg/build PKGDEST=~/.cache/clearvideo/pkg makepkg -f
+# The NPU artifacts are not packaged: they stay user-local in ~/.local/lib/clearvideo/npu (./build-npu.sh).
+_root="$(realpath "$startdir/../../..")"
+
+pkgname=clearvideo
+# The Cargo workspace's version.
+pkgver="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' "$_root/engine/Cargo.toml")"
+pkgrel=1
+pkgdesc='Webcam enhancer: camera -> Vulkan + XDNA2 NPU enhancement -> v4l2loopback camera "ClearVideo"'
+arch=('x86_64')
+license=('GPL-3.0-or-later')
+# v4l2loopback: the module ships inside the linux-cachyos kernel package, so there is no package to depend on;
+# its one-time configuration is engine/setup/loopback/install.sh.
+depends=(
+  'glibc'
+  'gcc-libs'
+  'libcap'              # setcap, run by the install scriptlet
+  'libdrm'
+  'libva'               # VA-API JPEG decode (libva, libva-drm)
+  'mesa'                # radeonsi_drv_video.so, the VA driver for VCN
+  'vulkan-icd-loader'   # libvulkan, loaded at runtime
+  'vulkan-radeon'       # RADV
+  'python>=3.11'        # the tray (tomllib)
+  'python-gobject'      # the tray
+  'gtk3'                # the tray
+  'libayatana-appindicator'   # the tray icon (it falls back to Gtk.StatusIcon without a host)
+)
+makedepends=('cargo' 'shaderc')   # shaderc: glslc compiles the compute shaders at build time
+install=clearvideo.install
+# The workspace's release profile already does thin LTO; one package, no -debug split.
+options=('!lto' '!debug')
+
+prepare() {
+  cd "$_root/engine"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_root/engine"
+  export RUSTUP_TOOLCHAIN=stable
+  # Package-private target dir: the developers' engine/target is left alone.
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --release --frozen -p clearvideo
+}
+
+# No check(): the engine's tests need the GPU, the NPU install and the golden fixtures in ~/.cache/clearvideo.
+# The tray's tests are hermetic: python3 -m pytest tray/
+
+package() {
+  cd "$_root"
+  install -Dm755 "$srcdir/target/release/clearvideo" "$pkgdir/usr/bin/clearvideo"
+  install -Dm644 engine/setup/clearvideo.service "$pkgdir/usr/lib/systemd/user/clearvideo.service"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+
+  # The tray, as ClearVoice's: one entry in the application menu, one in the XDG autostart of every user's
+  # graphical session. The script's shebang is /usr/bin/python3 on purpose: a venv or pyenv python has no gi.
+  install -Dm755 tray/clearvideo-tray.py "$pkgdir/usr/bin/clearvideo-tray"
+  install -Dm644 tray/clearvideo-tray.desktop "$pkgdir/usr/share/applications/clearvideo-tray.desktop"
+  install -Dm644 tray/clearvideo-tray.desktop "$pkgdir/etc/xdg/autostart/clearvideo-tray.desktop"
+}

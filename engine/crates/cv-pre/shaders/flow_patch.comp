@@ -1,0 +1,107 @@
+#version 450
+// Flow, per pyramid level: patch inverse search (inverse-compositional Gauss-Newton on mean-normalized 8x8 patches
+// of the current frame, translation only), current -> previous. One workgroup per patch; patches on a stride-4
+// grid, the last row/column clamped to the image. The start is the better (lower SSD) of zero and the coarser
+// level's dense flow at the patch centre; a result that ends worse than its start, or more than a patch size away
+// from it, is dropped for the start. Intensities in DN (0..255).
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#define PS 8
+#define STRIDE 4
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D i0;   // current frame at this level
+layout(binding = 1) uniform sampler2D i1;   // previous frame at this level
+layout(binding = 2, rg32f) uniform readonly image2D coarse;   // dense flow of the level above (unused at the top)
+layout(binding = 3) writeonly buffer Patches { vec2 u[]; } pf;
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+    uint nx;
+    uint top;       // 1 at the coarsest level: no coarser flow
+    uint iters;
+    float lambda;   // Tikhonov term on the Hessian: keeps textureless patches at their start
+} pc;
+
+shared vec4 red[64];
+
+// Sum over the workgroup; called in uniform control flow.
+vec4 wsum(vec4 v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    vec4 s = red[0];
+    for (uint i = 1u; i < gl_NumSubgroups; i++) s += red[i];
+    barrier();
+    return s;
+}
+
+vec2 coarse_at(vec2 c) {   // bilinear, clamped, in coarse pixel coordinates
+    ivec2 lim = imageSize(coarse) - 1;
+    vec2 f = floor(c);
+    vec2 a = c - f;
+    ivec2 b = ivec2(f);
+    vec2 v00 = imageLoad(coarse, clamp(b, ivec2(0), lim)).xy;
+    vec2 v10 = imageLoad(coarse, clamp(b + ivec2(1, 0), ivec2(0), lim)).xy;
+    vec2 v01 = imageLoad(coarse, clamp(b + ivec2(0, 1), ivec2(0), lim)).xy;
+    vec2 v11 = imageLoad(coarse, clamp(b + ivec2(1, 1), ivec2(0), lim)).xy;
+    return mix(mix(v00, v10, a.x), mix(v01, v11, a.x), a.y);
+}
+
+void main() {
+    uvec2 pid = gl_WorkGroupID.xy;
+    ivec2 o = ivec2(min(pid.x * STRIDE, pc.w - PS), min(pid.y * STRIDE, pc.h - PS));
+    ivec2 p = o + ivec2(gl_LocalInvocationID.xy);
+    ivec2 lim = ivec2(pc.w, pc.h) - 1;
+    vec2 inv = 1.0 / vec2(pc.w, pc.h);
+    vec2 pos = vec2(p) + 0.5;
+
+    float c = texelFetch(i0, p, 0).r * 255.0;
+    float gx = 127.5 * (texelFetch(i0, ivec2(min(p.x + 1, lim.x), p.y), 0).r - texelFetch(i0, ivec2(max(p.x - 1, 0), p.y), 0).r);
+    float gy = 127.5 * (texelFetch(i0, ivec2(p.x, min(p.y + 1, lim.y)), 0).r - texelFetch(i0, ivec2(p.x, max(p.y - 1, 0)), 0).r);
+    vec4 m = wsum(vec4(c, gx, gy, 0.0)) / 64.0;
+    float t = c - m.x;
+    float tx = gx - m.y;
+    float ty = gy - m.z;
+    vec4 hs = wsum(vec4(tx * tx, tx * ty, ty * ty, t * t));
+    vec4 gt = wsum(vec4(tx * t, ty * t, 0.0, 0.0));
+    float ha = hs.x + pc.lambda;
+    float hb = hs.y;
+    float hd = hs.z + pc.lambda;
+    float det = ha * hd - hb * hb;
+
+    // Mean-normalized SSD of the patch at flow u.
+    vec2 best = vec2(0.0);
+    float v = texture(i1, pos * inv).r * 255.0;
+    vec4 r = wsum(vec4(v, v * v, v * t, 0.0));
+    float best_e = r.y - r.x * r.x / 64.0 - 2.0 * r.z + hs.w;
+    if (pc.top == 0u) {
+        vec2 uc = 2.0 * coarse_at(0.5 * vec2(o + PS / 2) - 0.5);
+        v = texture(i1, (pos + uc) * inv).r * 255.0;
+        r = wsum(vec4(v, v * v, v * t, 0.0));
+        float e = r.y - r.x * r.x / 64.0 - 2.0 * r.z + hs.w;
+        if (e < best_e) {
+            best = uc;
+            best_e = e;
+        }
+    }
+
+    vec2 u = best;
+    for (uint k = 0u; k < pc.iters; k++) {
+        v = texture(i1, (pos + u) * inv).r * 255.0;
+        r = wsum(vec4(tx * v, ty * v, 0.0, 0.0));
+        vec2 b = r.xy - gt.xy;
+        vec2 du = vec2(hd * b.x - hb * b.y, ha * b.y - hb * b.x) / det;
+        u -= du;
+        if (dot(du, du) < 1e-4) break;   // uniform: every invocation holds the same sums
+    }
+    v = texture(i1, (pos + u) * inv).r * 255.0;
+    r = wsum(vec4(v, v * v, v * t, 0.0));
+    float e = r.y - r.x * r.x / 64.0 - 2.0 * r.z + hs.w;
+    if (!(e <= best_e) || distance(u, best) > float(PS)) u = best;
+    if (gl_LocalInvocationIndex == 0u) pf.u[pid.y * pc.nx + pid.x] = u;
+}

@@ -1,0 +1,145 @@
+#version 450
+// MctfClean pass 1: the MCTF fused with the guided clean's chroma coefficients, one TW x TH tile per workgroup:
+//   MCTF on the tile plus an 8-pixel halo (BORDER_REFLECT): warped = the history remapped by the flow (remap.glsl,
+//   as FlowWarp), scale = np.interp(y, BINS, rej), w = 0.85 exp(-(d / (4 scale))^2), blend = x + w (warped - x),
+//   rounded to fp16 as stored; the tile's blend and w are written out (the history and pass 2's inputs)
+//   then the chroma coefficients of cv2.ximgproc.guidedFilter (box means) on the YCrCb of the blend, guide I = its
+//   Y, r 8, eps (6 sigma)^2, for p = Cr and Cb: a = cov(I, p) / (var(I) + eps), b = mean(p) - a mean(I).
+// Each tile recomputes the blend on its halo: 32x16 tiles (3 blends per output) with 25 KB of shared memory, so two
+// workgroups fit per CU (32x32 at 38 KB, 2.25 blends per output, measured slower). The dispatch in stages.rs
+// matches TW x TH. Box sums are sliding windows over runs of RUN_R / RUN_C; the row sums overwrite the YCrCb tile
+// in shared memory (each lane holds its row segment in registers across the barrier). Odd pitches against bank
+// conflicts. sigma is scal[sigma_index].
+
+#include "common.glsl"
+
+#define TW 32
+#define TH 16
+#define R 8
+#define K (2 * R + 1)
+#define SX (TW + 2 * R)
+#define SY (TH + 2 * R)
+#define RUN_R 4              // output columns per row-sum lane
+#define RUN_C 4              // output rows per column-sum lane
+#define AP (SX + 1)          // YCrCb tile pitch
+#define HP (TW + 1)          // row-sum pitch
+#define ROW_LANES (SY * (TW / RUN_R))
+#define COL_LANES (TW * (TH / RUN_C))
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D x;
+layout(binding = 1, r32f) uniform readonly image2D y;
+layout(binding = 2) uniform sampler2D prev_out;
+layout(binding = 3) uniform sampler2D flow;
+layout(binding = 4, r16f) uniform readonly image2D d;
+layout(binding = 5) readonly buffer Scal { float s[]; } scal;
+layout(binding = 6, rgba16f) uniform writeonly image2D blend;
+layout(binding = 7, r16f) uniform writeonly image2D wimg;
+layout(binding = 8, rgba16f) uniform writeonly image2D ab_c;   // a_cr, b_cr, a_cb, b_cb
+
+layout(push_constant) uniform P {
+    float rej[8];
+    uint w;
+    uint h;
+    uint sigma_index;
+} pc;
+
+#include "remap.glsl"
+
+// phase 1: I, Cr, Cb tiles (3 x SY * AP); phases 2-3: row sums of I, Cr, Cb, I*I, I*Cr, I*Cb (6 x SY * HP)
+#define LDS_A (3 * SY * AP)
+#define LDS_H (6 * SY * HP)
+shared float lds[LDS_A > LDS_H ? LDS_A : LDS_H];
+
+void main() {
+    ivec2 o = ivec2(gl_WorkGroupID.xy) * ivec2(TW, TH);
+    uint li = gl_LocalInvocationIndex;
+    int w = int(pc.w);
+    int h = int(pc.h);
+    for (uint i = li; i < SX * SY; i += 256u) {
+        ivec2 t = ivec2(i % SX, i / SX) - R;
+        ivec2 q = ivec2(reflect1(o.x + t.x, w), reflect1(o.y + t.y, h));
+        float e = imageLoad(d, q).r / (4.0 * interp8(imageLoad(y, q).r, pc.rej));
+        float wt = 0.85 * exp(-(e * e));
+        vec3 xv = imageLoad(x, q).rgb;
+        vec4 b = rn16(vec4(xv + wt * (textureLod(prev_out, remap_uv(q), 0.0).rgb - xv), 1.0));
+        if (all(greaterThanEqual(t, ivec2(0))) && all(lessThan(t, ivec2(TW, TH))) && q == o + t) {
+            imageStore(blend, q, b);
+            imageStore(wimg, q, rn16(vec4(wt)));
+        }
+        vec3 v = rgb2ycc(b.rgb);
+        uint j = (i / SX) * AP + i % SX;
+        lds[j] = v.x;
+        lds[SY * AP + j] = v.y;
+        lds[2 * SY * AP + j] = v.z;
+    }
+    barrier();
+    // row sums: row r, output columns c0 .. c0 + RUN_R - 1; consecutive lanes take consecutive rows
+    bool row_lane = li < ROW_LANES;
+    uint r = li % SY;
+    uint c0 = (li / SY) * RUN_R;
+    vec3 seg[K + RUN_R - 1];
+    if (row_lane) {
+        for (uint k = 0u; k < K + RUN_R - 1; k++) {
+            uint a = r * AP + c0 + k;
+            seg[k] = vec3(lds[a], lds[SY * AP + a], lds[2 * SY * AP + a]);
+        }
+    }
+    barrier();
+    if (row_lane) {
+        vec3 s1 = vec3(0.0);
+        vec3 s2 = vec3(0.0);
+        for (uint k = 0u; k < K; k++) {
+            s1 += seg[k];
+            s2 += seg[k].x * seg[k];
+        }
+        for (uint j = 0u; j < RUN_R; j++) {
+            if (j > 0u) {
+                vec3 vo = seg[j - 1u];
+                vec3 vn = seg[j + K - 1u];
+                s1 += vn - vo;
+                s2 += vn.x * vn - vo.x * vo;
+            }
+            uint a = r * HP + c0 + j;
+            lds[a] = s1.x;
+            lds[SY * HP + a] = s1.y;
+            lds[2 * SY * HP + a] = s1.z;
+            lds[3 * SY * HP + a] = s2.x;
+            lds[4 * SY * HP + a] = s2.y;
+            lds[5 * SY * HP + a] = s2.z;
+        }
+    }
+    barrier();
+    if (li >= COL_LANES) return;
+    // column c, output rows r0 .. r0 + RUN_C - 1
+    uint c = li % TW;
+    uint r0 = (li / TW) * RUN_C;
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    for (uint k = 0u; k < K; k++) {
+        uint a = (r0 + k) * HP + c;
+        m1 += vec3(lds[a], lds[SY * HP + a], lds[2 * SY * HP + a]);
+        m2 += vec3(lds[3 * SY * HP + a], lds[4 * SY * HP + a], lds[5 * SY * HP + a]);
+    }
+    float sigma = scal.s[pc.sigma_index];
+    float eps = (6.0 * sigma) * (6.0 * sigma);
+    const float n = float(K * K);
+    for (uint j = 0u; j < RUN_C; j++) {
+        if (j > 0u) {
+            uint an = (r0 + j + K - 1u) * HP + c;
+            uint al = (r0 + j - 1u) * HP + c;
+            m1 += vec3(lds[an], lds[SY * HP + an], lds[2 * SY * HP + an])
+                - vec3(lds[al], lds[SY * HP + al], lds[2 * SY * HP + al]);
+            m2 += vec3(lds[3 * SY * HP + an], lds[4 * SY * HP + an], lds[5 * SY * HP + an])
+                - vec3(lds[3 * SY * HP + al], lds[4 * SY * HP + al], lds[5 * SY * HP + al]);
+        }
+        ivec2 p = o + ivec2(c, r0 + j);
+        if (p.x >= w || p.y >= h) continue;
+        vec3 a1 = m1 / n;
+        vec3 a2 = m2 / n;
+        vec2 a = (a2.yz - a1.x * a1.yz) / (a2.x - a1.x * a1.x + eps);
+        vec2 b = a1.yz - a * a1.x;
+        imageStore(ab_c, p, rn16(vec4(a.x, b.x, a.y, b.y)));
+    }
+}

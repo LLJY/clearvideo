@@ -1,0 +1,11 @@
+[package]
+name = "cv-output"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "v4l2loopback sink: YUYV frames to the ClearVideo virtual camera, with consumer-demand events"
+
+[dependencies]
+libc.workspace = true

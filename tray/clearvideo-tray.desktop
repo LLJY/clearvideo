@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ClearVideo
+Comment=Webcam enhancer tray: status, on/off and look tunables
+Exec=clearvideo-tray
+Icon=camera-web
+Terminal=false
+Categories=AudioVideo;Video;
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel

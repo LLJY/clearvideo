@@ -1,0 +1,547 @@
+//! The pre-chain stages. Each records its dispatches into a caller's `Cmd` from explicit inputs, outputs and
+//! scalars, with no state between calls, so tests feed golden values directly. Scalars the GPU computes inside a
+//! frame (the deblock threshold, sigma_med) are read by the shaders from a small storage buffer at a given word
+//! index; tests put golden values there.
+
+use crate::calib::{D_BINS, DY_BINS, HIST_BYTES, HIST_E, u_max};
+use crate::shaders;
+use anyhow::{Result, ensure};
+use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Image, Mem, Pipeline, Res, push_u32, spirv_words};
+
+const SI: Bind = Bind::StorageImage;
+const TX: Bind = Bind::SampledImage;
+const SB: Bind = Bind::StorageBuffer;
+
+fn pipe(gpu: &Gpu, spv: &[u8], binds: &[Bind], push_bytes: u32) -> Result<Pipeline> {
+    gpu.pipeline(&spirv_words(spv), binds, push_bytes)
+}
+
+fn groups(n: u32, local: u32) -> u32 {
+    n.div_ceil(local)
+}
+
+fn check(img: &Image, w: u32, h: u32, f: Fmt, what: &str) -> Result<()> {
+    ensure!(
+        img.width() == w && img.height() == h && img.format() == f,
+        "{what}: {}x{} {:?}, expected {w}x{h} {f:?}",
+        img.width(),
+        img.height(),
+        img.format()
+    );
+    Ok(())
+}
+
+/// Zero `dst[0..n]` (u32 words).
+fn clear<'a>(clear_p: &'a Pipeline, cmd: &mut Cmd<'a>, dst: &'a Buffer, n: u32) {
+    cmd.dispatch(clear_p, &[Res::Buffer(dst)], push_u32(&[n]), [groups(n, 256), 1, 1]);
+}
+
+/// `chains.deblock_luma` on the OpenCV YCrCb Y of the decoded input, then back to RGB, plus the optical-flow input
+/// y8, in one pass over the input. Input: Rgba16f holding the decoder's k/255 values; threshold t =
+/// `scal[t_index]`. Outputs: y (R32f, deblocked), x (Rgba16f), y8 (R8u, half size: INTER_AREA of trunc(y * 255)).
+pub struct Deblock {
+    pipe: Pipeline,
+    w: u32,
+    h: u32,
+}
+
+impl Deblock {
+    pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<Deblock> {
+        ensure!(w.is_multiple_of(8) && h.is_multiple_of(8), "Deblock needs a multiple of 8 per side, got {w}x{h}");
+        Ok(Deblock { pipe: pipe(gpu, shaders::DEBLOCK, &[SI, SB, SI, SI, SI], 12)?, w, h })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        input: &'a Image,
+        scal: &'a Buffer,
+        t_index: u32,
+        y: &'a Image,
+        x: &'a Image,
+        y8: &'a Image,
+    ) -> Result<()> {
+        let (w, h) = (self.w, self.h);
+        check(input, w, h, Fmt::Rgba16f, "Deblock input")?;
+        check(y, w, h, Fmt::R32f, "Deblock y")?;
+        check(x, w, h, Fmt::Rgba16f, "Deblock x")?;
+        check(y8, w / 2, h / 2, Fmt::R8u, "Deblock y8")?;
+        ensure!(scal.size() >= 4 * (t_index as usize + 1), "Deblock: t index {t_index} beyond the scalar buffer");
+        cmd.dispatch(
+            &self.pipe,
+            &[Res::Image(input), Res::Buffer(scal), Res::Image(y), Res::Image(x), Res::Image(y8)],
+            push_u32(&[w, h, t_index]),
+            [groups(w, 32), groups(h, 32), 1],
+        );
+        Ok(())
+    }
+}
+
+/// sigma_med = median of np.interp(Y[::16, ::16], BINS, nlf), exact (sorted on the GPU), on the decoded input's
+/// YCrCb Y (`input`: the deblock sigma) or on a luma image (`luma`: the published sigma, on the deblocked y).
+/// Writes `out[slot] = sigma_med` and `out[slot + 1] = max(3 sigma_med, 0.01)` (the deblock threshold).
+pub struct Sigma {
+    on_y: Pipeline,
+    on_rgb: Pipeline,
+    w: u32,
+    h: u32,
+}
+
+impl Sigma {
+    pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<Sigma> {
+        ensure!(w.div_ceil(16) * h.div_ceil(16) <= 8192, "Sigma samples at most 8192 points, {w}x{h} has more");
+        Ok(Sigma {
+            on_y: pipe(gpu, shaders::SIGMA, &[SI, SB], 44)?,
+            on_rgb: pipe(gpu, shaders::SIGMA_RGB, &[SI, SB], 44)?,
+            w,
+            h,
+        })
+    }
+
+    /// On the decoded input (Rgba16f).
+    pub fn input<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        input: &'a Image,
+        nlf: &[f32; 8],
+        out: &'a Buffer,
+        slot: u32,
+    ) -> Result<()> {
+        check(input, self.w, self.h, Fmt::Rgba16f, "Sigma input")?;
+        self.record(cmd, &self.on_rgb, input, nlf, out, slot)
+    }
+
+    /// On a luma image (R32f).
+    pub fn luma<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        y: &'a Image,
+        nlf: &[f32; 8],
+        out: &'a Buffer,
+        slot: u32,
+    ) -> Result<()> {
+        check(y, self.w, self.h, Fmt::R32f, "Sigma y")?;
+        self.record(cmd, &self.on_y, y, nlf, out, slot)
+    }
+
+    fn record<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        pipe: &'a Pipeline,
+        img: &'a Image,
+        nlf: &[f32; 8],
+        out: &'a Buffer,
+        slot: u32,
+    ) -> Result<()> {
+        ensure!(out.size() >= 4 * (slot as usize + 2), "Sigma: slot {slot} beyond the output buffer");
+        let mut push = [0u32; 11];
+        for (p, v) in push.iter_mut().zip(nlf) {
+            *p = v.to_bits();
+        }
+        push[8..].copy_from_slice(&[self.w, self.h, slot]);
+        cmd.dispatch(pipe, &[Res::Image(img), Res::Buffer(out)], push_u32(&push), [1, 1, 1]);
+        Ok(())
+    }
+}
+
+/// Pyramid levels of the flow, by halving from the y8 size (960x540 for 1080p): level 0 is y8 itself.
+const FLOW_LEVELS: usize = 6;
+/// The finest level the patch search runs on; the result is bilinearly upsampled from there.
+const FLOW_FINEST: usize = 1;
+const FLOW_PATCH: u32 = 8;
+const FLOW_STRIDE: u32 = 4;
+const FLOW_ITERS: u32 = 8;
+/// Tikhonov term on the 8x8 patch Hessian (DN^2): a patch needs gradients of about 1 DN/px to move off its start.
+const FLOW_LAMBDA: f32 = 64.0;
+
+struct Level {
+    w: u32,
+    h: u32,
+    nx: u32,
+    ny: u32,
+    cur: Option<Image>,
+    prev: Option<Image>,
+}
+
+/// Coarse-to-fine optical flow, current -> previous, on half-resolution u8 luma: at each pyramid level a patch
+/// inverse search (8x8 mean-normalized patches, stride 4, Gauss-Newton started from the better of zero and the
+/// coarser level), then densification by photometric-error-weighted patch votes. Like DIS-medium, the finest
+/// searched level is the half of y8 (480x270 for 1080p): the output is the dense flow there (Rg32f,
+/// `Flow::output_size`), in that level's pixels; `FlowWarp` upsamples it bilinearly to full resolution. The sample
+/// position in the previous frame is p + flow.
+pub struct Flow {
+    pyr: Pipeline,
+    patch: Pipeline,
+    densify: Pipeline,
+    levels: Vec<Level>,
+    /// Dense flow of the searched levels above the finest, `dense[l - FLOW_FINEST - 1]`.
+    dense: Vec<Image>,
+    patches: Buffer,
+    w: u32,
+    h: u32,
+}
+
+impl Flow {
+    /// `w` x `h`: the full-resolution size (y8 is half of it).
+    pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<Flow> {
+        let mut levels = Vec::with_capacity(FLOW_LEVELS);
+        let mut dense = Vec::with_capacity(FLOW_LEVELS - FLOW_FINEST - 1);
+        let (mut lw, mut lh) = (w / 2, h / 2);
+        for l in 0..FLOW_LEVELS {
+            ensure!(lw >= FLOW_PATCH && lh >= FLOW_PATCH, "Flow: {w}x{h} is too small for {FLOW_LEVELS} levels");
+            let (cur, prev) = if l == 0 {
+                (None, None)
+            } else {
+                (Some(gpu.image(lw, lh, Fmt::R16f)?), Some(gpu.image(lw, lh, Fmt::R16f)?))
+            };
+            let n = |s: u32| (s - FLOW_PATCH).div_ceil(FLOW_STRIDE) + 1;
+            levels.push(Level { w: lw, h: lh, nx: n(lw), ny: n(lh), cur, prev });
+            if l > FLOW_FINEST {
+                dense.push(gpu.image(lw, lh, Fmt::Rg32f)?);
+            }
+            lw /= 2;
+            lh /= 2;
+        }
+        let max_patches = levels[FLOW_FINEST..].iter().map(|l| l.nx * l.ny).max().unwrap_or(1) as usize;
+        Ok(Flow {
+            pyr: pipe(gpu, shaders::FLOW_PYR, &[TX, SI], 8)?,
+            patch: pipe(gpu, shaders::FLOW_PATCH, &[TX, TX, SI, SB], 24)?,
+            densify: pipe(gpu, shaders::FLOW_DENSIFY, &[TX, TX, SB, SI], 16)?,
+            patches: gpu.buffer(max_patches * 8, Mem::Device)?,
+            levels,
+            dense,
+            w,
+            h,
+        })
+    }
+
+    /// The size of the flow output for a `w` x `h` frame.
+    pub fn output_size(w: u32, h: u32) -> (u32, u32) {
+        ((w / 2) >> FLOW_FINEST, (h / 2) >> FLOW_FINEST)
+    }
+
+    pub fn record<'a>(&'a self, cmd: &mut Cmd<'a>, y8: &'a Image, prev_y8: &'a Image, flow: &'a Image) -> Result<()> {
+        let (w, h) = (self.w, self.h);
+        let (fw, fh) = Flow::output_size(w, h);
+        check(y8, w / 2, h / 2, Fmt::R8u, "Flow y8")?;
+        check(prev_y8, w / 2, h / 2, Fmt::R8u, "Flow prev_y8")?;
+        check(flow, fw, fh, Fmt::Rg32f, "Flow output")?;
+        let cur = |l: usize| self.levels[l].cur.as_ref().unwrap_or(y8);
+        let prev = |l: usize| self.levels[l].prev.as_ref().unwrap_or(prev_y8);
+        let dense = |l: usize| if l == FLOW_FINEST { flow } else { &self.dense[l - FLOW_FINEST - 1] };
+        for l in 1..FLOW_LEVELS {
+            let lv = &self.levels[l];
+            for (src, dst) in [(cur(l - 1), cur(l)), (prev(l - 1), prev(l))] {
+                cmd.dispatch(
+                    &self.pyr,
+                    &[Res::Image(src), Res::Image(dst)],
+                    push_u32(&[lv.w, lv.h]),
+                    [groups(lv.w, 16), groups(lv.h, 16), 1],
+                );
+            }
+        }
+        for l in (FLOW_FINEST..FLOW_LEVELS).rev() {
+            let lv = &self.levels[l];
+            let top = l + 1 == FLOW_LEVELS;
+            let coarse = if top { dense(l) } else { dense(l + 1) };
+            cmd.dispatch(
+                &self.patch,
+                &[Res::Image(cur(l)), Res::Image(prev(l)), Res::Image(coarse), Res::Buffer(&self.patches)],
+                push_u32(&[lv.w, lv.h, lv.nx, top as u32, FLOW_ITERS, FLOW_LAMBDA.to_bits()]),
+                [lv.nx, lv.ny, 1],
+            );
+            cmd.dispatch(
+                &self.densify,
+                &[Res::Image(cur(l)), Res::Image(prev(l)), Res::Buffer(&self.patches), Res::Image(dense(l))],
+                push_u32(&[lv.w, lv.h, lv.nx, lv.ny]),
+                [groups(lv.w, 16), groups(lv.h, 16), 1],
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The flow: Rg32f, full resolution or a smaller dense flow in its own pixels (`Flow`'s output) with the same aspect.
+fn check_flow(flow: &Image, w: u32, h: u32, what: &str) -> Result<()> {
+    ensure!(
+        flow.format() == Fmt::Rg32f && flow.width() * h == flow.height() * w && flow.width() <= w,
+        "{what} flow: {}x{} {:?}, expected Rg32f with the aspect of {w}x{h}",
+        flow.width(),
+        flow.height(),
+        flow.format()
+    );
+    Ok(())
+}
+
+/// Warp the history by the flow (bilinear, border replicate) and the MCTF difference statistic, in one pass:
+/// warped_y (R32f), d = 7x7 Gaussian of |warped . LUMA - y| (R16f). The flow (Rg32f) is either full resolution or a
+/// smaller dense flow in its own pixels (`Flow`'s output), upsampled bilinearly and scaled. The warped RGB is not
+/// stored: `MctfClean` re-warps the history itself.
+pub struct FlowWarp {
+    pipe: Pipeline,
+    w: u32,
+    h: u32,
+}
+
+impl FlowWarp {
+    pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<FlowWarp> {
+        Ok(FlowWarp { pipe: pipe(gpu, shaders::WARP, &[TX, TX, TX, SI, SI, SI], 8)?, w, h })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        prev_out: &'a Image,
+        prev_y: &'a Image,
+        y: &'a Image,
+        flow: &'a Image,
+        warped_y: &'a Image,
+        d: &'a Image,
+    ) -> Result<()> {
+        let (w, h) = (self.w, self.h);
+        check(prev_out, w, h, Fmt::Rgba16f, "FlowWarp prev_out")?;
+        check(prev_y, w, h, Fmt::R32f, "FlowWarp prev_y")?;
+        check(y, w, h, Fmt::R32f, "FlowWarp y")?;
+        check_flow(flow, w, h, "FlowWarp")?;
+        check(warped_y, w, h, Fmt::R32f, "FlowWarp warped_y")?;
+        check(d, w, h, Fmt::R16f, "FlowWarp d")?;
+        cmd.dispatch(
+            &self.pipe,
+            &[
+                Res::Image(flow),
+                Res::Image(prev_out),
+                Res::Image(prev_y),
+                Res::Image(y),
+                Res::Image(warped_y),
+                Res::Image(d),
+            ],
+            push_u32(&[w, h]),
+            [groups(w, 32), groups(h, 16), 1], // TW x TH of warp.comp
+        );
+        Ok(())
+    }
+}
+
+/// The calibration statistics: on y[::2, ::2], flat pixels (Sobel of a sigma-2 Gaussian < 0.02) count per luma
+/// band into histograms of dy_in = y - warped_y and of d (layout in `calib`), accumulated straight into the
+/// host-readable `out` of `HIST_BYTES`. `calib::band_results` turns them into MAD sigma and median(d).
+pub struct BandStats {
+    blur_p: Pipeline,
+    hist_p: Pipeline,
+    clear_p: Pipeline,
+    blur: Image,
+    w: u32,
+    h: u32,
+}
+
+impl BandStats {
+    pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<BandStats> {
+        Ok(BandStats {
+            blur_p: pipe(gpu, shaders::BS_BLUR, &[SI, SI], 8)?,
+            hist_p: pipe(gpu, shaders::BS_HIST, &[SI, SI, SI, SI, SB], 24)?,
+            clear_p: pipe(gpu, shaders::CLEAR, &[SB], 4)?,
+            blur: gpu.image(w.div_ceil(2), h.div_ceil(2), Fmt::R32f)?,
+            w,
+            h,
+        })
+    }
+
+    pub fn record<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        y: &'a Image,
+        warped_y: &'a Image,
+        d: &'a Image,
+        out: &'a Buffer,
+    ) -> Result<()> {
+        let (w, h) = (self.w, self.h);
+        check(y, w, h, Fmt::R32f, "BandStats y")?;
+        check(warped_y, w, h, Fmt::R32f, "BandStats warped_y")?;
+        check(d, w, h, Fmt::R16f, "BandStats d")?;
+        ensure!(out.size() >= HIST_BYTES, "BandStats: output buffer below {HIST_BYTES} bytes");
+        let (sw, sh) = (w.div_ceil(2), h.div_ceil(2));
+        clear(&self.clear_p, cmd, out, (HIST_BYTES / 4) as u32);
+        cmd.dispatch(
+            &self.blur_p,
+            &[Res::Image(y), Res::Image(&self.blur)],
+            push_u32(&[sw, sh]),
+            [groups(sw, 16), groups(sh, 16), 1],
+        );
+        let um = u_max() as f32;
+        cmd.dispatch(
+            &self.hist_p,
+            &[Res::Image(&self.blur), Res::Image(y), Res::Image(warped_y), Res::Image(d), Res::Buffer(out)],
+            push_u32(&[sw, sh, DY_BINS as u32, D_BINS as u32, (HIST_E as f32).to_bits(), um.to_bits()]),
+            [groups(sw, 16), groups(sh, 16), 1],
+        );
+        Ok(())
+    }
+}
+
+/// The motion-compensated temporal blend and the guided-filter clean, in two passes:
+///   1. MCTF, warped = the history `prev_out` remapped by the flow (as `FlowWarp`),
+///      w = 0.85 exp(-(d / (4 interp(y, BINS, rej)))^2), blend = x + w (warped - x), fused with the chroma
+///      guided-filter coefficients of the blend (each tile recomputes the blend on its 8-pixel halo); writes blend
+///      (Rgba16f, the history) and w (R16f)
+///   2. the clean with sigma = `scal[sigma_index]`: chroma guided by Y (r 8, eps (6 sigma)^2), luma self-guided
+///      (r 2, eps (3 sigma)^2) blended by 0.45 + 0.4 (1 - w / 0.85) → dst (Rgba16f)
+///
+/// A timestamp labelled `mctf_ab` marks the end of the first pass.
+pub struct MctfClean {
+    ab: Pipeline,
+    out: Pipeline,
+    ab_c: Image,
+    w: u32,
+    h: u32,
+}
+
+impl MctfClean {
+    pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<MctfClean> {
+        ensure!(w > 8 && h > 8, "MctfClean needs more than 8 pixels per side");
+        Ok(MctfClean {
+            ab: pipe(gpu, shaders::MCTF_AB, &[SI, SI, TX, TX, SI, SB, SI, SI, SI], 44)?,
+            out: pipe(gpu, shaders::GUIDED_OUT, &[SI, SI, SI, SB, SI], 12)?,
+            ab_c: gpu.image(w, h, Fmt::Rgba16f)?,
+            w,
+            h,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        x: &'a Image,
+        y: &'a Image,
+        prev_out: &'a Image,
+        flow: &'a Image,
+        d: &'a Image,
+        rej: &[f32; 8],
+        scal: &'a Buffer,
+        sigma_index: u32,
+        blend: &'a Image,
+        w_out: &'a Image,
+        dst: &'a Image,
+    ) -> Result<()> {
+        let (w, h) = (self.w, self.h);
+        check(x, w, h, Fmt::Rgba16f, "MctfClean x")?;
+        check(y, w, h, Fmt::R32f, "MctfClean y")?;
+        check(prev_out, w, h, Fmt::Rgba16f, "MctfClean prev_out")?;
+        check_flow(flow, w, h, "MctfClean")?;
+        check(d, w, h, Fmt::R16f, "MctfClean d")?;
+        check(blend, w, h, Fmt::Rgba16f, "MctfClean blend")?;
+        check(w_out, w, h, Fmt::R16f, "MctfClean w")?;
+        check(dst, w, h, Fmt::Rgba16f, "MctfClean output")?;
+        ensure!(
+            scal.size() >= 4 * (sigma_index as usize + 1),
+            "MctfClean: sigma index {sigma_index} beyond the buffer"
+        );
+        let mut push = [0u32; 11];
+        for (p, v) in push.iter_mut().zip(rej) {
+            *p = v.to_bits();
+        }
+        push[8..].copy_from_slice(&[w, h, sigma_index]);
+        cmd.dispatch(
+            &self.ab,
+            &[
+                Res::Image(x),
+                Res::Image(y),
+                Res::Image(prev_out),
+                Res::Image(flow),
+                Res::Image(d),
+                Res::Buffer(scal),
+                Res::Image(blend),
+                Res::Image(w_out),
+                Res::Image(&self.ab_c),
+            ],
+            push_u32(&push),
+            [groups(w, 32), groups(h, 16), 1], // TW x TH of mctf_ab.comp
+        );
+        cmd.timestamp("mctf_ab");
+        cmd.dispatch(
+            &self.out,
+            &[Res::Image(blend), Res::Image(w_out), Res::Image(&self.ab_c), Res::Buffer(scal), Res::Image(dst)],
+            push_u32(&[w, h, sigma_index]),
+            [groups(w, 16), groups(h, 16), 1],
+        );
+        Ok(())
+    }
+}
+
+/// Bytes of the backbone input: 224 x 224 x 3, u8 HWC.
+pub const RGB224_BYTES: usize = 224 * 224 * 3;
+
+/// The SVDLUT backbone input: torch bilinear (align_corners=False, no antialias) to 224x224 of the unclipped
+/// pre-chain output, clipped and rounded to u8 HWC, written straight into a host-readable buffer.
+pub struct Analysis224 {
+    pipe: Pipeline,
+}
+
+impl Analysis224 {
+    pub fn new(gpu: &Gpu) -> Result<Analysis224> {
+        Ok(Analysis224 { pipe: pipe(gpu, shaders::AN224, &[SI, SB], 8)? })
+    }
+
+    pub fn record<'a>(&'a self, cmd: &mut Cmd<'a>, src: &'a Image, out: &'a Buffer) -> Result<()> {
+        ensure!(src.format() == Fmt::Rgba16f, "Analysis224 needs an Rgba16f image");
+        ensure!(out.size() >= RGB224_BYTES, "Analysis224: output buffer below {RGB224_BYTES} bytes");
+        let n = (224 * 224 / 4) as u32;
+        cmd.dispatch(
+            &self.pipe,
+            &[Res::Image(src), Res::Buffer(out)],
+            push_u32(&[src.width(), src.height()]),
+            [groups(n, 64), 1, 1],
+        );
+        Ok(())
+    }
+}
+
+pub const FACE_W: u32 = 640;
+pub const FACE_H: u32 = 360;
+/// Bytes of the face-detection input: 640 x 360 u8.
+pub const FACE_BYTES: usize = (FACE_W * FACE_H) as usize;
+
+/// The face-detection input from the decoded frame: OpenCV RGB2GRAY (u8), INTER_AREA to 640x360, stretched by
+/// 255 / max(p99.5, 16) (percentile from a GPU histogram), rounded to u8, written straight into a host-readable
+/// buffer. The input must be 1920x1080.
+pub struct FaceLuma {
+    gray_p: Pipeline,
+    stretch_p: Pipeline,
+    clear_p: Pipeline,
+    gray: Buffer,
+    hist: Buffer,
+}
+
+impl FaceLuma {
+    pub fn new(gpu: &Gpu) -> Result<FaceLuma> {
+        Ok(FaceLuma {
+            gray_p: pipe(gpu, shaders::FACE_GRAY, &[SI, SB, SB], 8)?,
+            stretch_p: pipe(gpu, shaders::FACE_STRETCH, &[SB, SB, SB], 4)?,
+            clear_p: pipe(gpu, shaders::CLEAR, &[SB], 4)?,
+            gray: gpu.buffer(FACE_BYTES, Mem::Device)?,
+            hist: gpu.buffer(256 * 4, Mem::Device)?,
+        })
+    }
+
+    pub fn record<'a>(&'a self, cmd: &mut Cmd<'a>, input: &'a Image, out: &'a Buffer) -> Result<()> {
+        check(input, 3 * FACE_W, 3 * FACE_H, Fmt::Rgba16f, "FaceLuma input")?;
+        ensure!(out.size() >= FACE_BYTES, "FaceLuma: output buffer below {FACE_BYTES} bytes");
+        clear(&self.clear_p, cmd, &self.hist, 256);
+        cmd.dispatch(
+            &self.gray_p,
+            &[Res::Image(input), Res::Buffer(&self.gray), Res::Buffer(&self.hist)],
+            push_u32(&[FACE_W, FACE_H]),
+            [FACE_W / 16, groups(FACE_H, 16), 1],
+        );
+        let n = FACE_BYTES as u32;
+        cmd.dispatch(
+            &self.stretch_p,
+            &[Res::Buffer(&self.gray), Res::Buffer(&self.hist), Res::Buffer(out)],
+            push_u32(&[n]),
+            [groups(n / 4, 256), 1, 1],
+        );
+        Ok(())
+    }
+}

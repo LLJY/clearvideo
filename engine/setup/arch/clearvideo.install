@@ -1,0 +1,52 @@
+# pacman does not carry file capabilities in the archive, so the scriptlet sets cap_sys_nice on every install and
+# upgrade (gstreamer's gst-ptp-helper does the same). With it the engine's GPU compute queue runs at HIGH global
+# priority, which removes the frame-time tails other apps' GPU work causes. Never fails the transaction.
+_setcap() {
+  if setcap cap_sys_nice+ep usr/bin/clearvideo; then
+    echo "==> ClearVideo: cap_sys_nice set on /usr/bin/clearvideo (HIGH-priority GPU queue)."
+  else
+    cat <<'EOF'
+==> WARNING: 'setcap cap_sys_nice+ep /usr/bin/clearvideo' failed. ClearVideo still works, but its GPU
+    queue runs at default priority (longer frame-time tails under desktop GPU load). Fix:
+      sudo setcap cap_sys_nice+ep /usr/bin/clearvideo
+EOF
+  fi
+}
+
+_next_steps() {
+  cat <<'EOF'
+==> As your user (not root):
+      systemctl --user daemon-reload
+      systemctl --user enable --now clearvideo
+EOF
+  # On upgrade, a running engine keeps the old binary until restarted.
+  [ "$1" = upgrade ] && echo "      systemctl --user restart clearvideo     # if it was already running"
+  cat <<'EOF'
+==> The engine needs the NPU install in ~/.local/lib/clearvideo/npu: if it is missing, run ./build-npu.sh
+    in the ClearVideo checkout first. engine/setup/install.sh does all of this and checks it.
+==> The tray (clearvideo-tray) starts at your next graphical login. Start it now with: clearvideo-tray
+    After an upgrade, quit it from its menu and start it again to run the new version.
+EOF
+}
+
+post_install() {
+  _setcap
+  _next_steps install
+}
+
+post_upgrade() {
+  _setcap
+  _next_steps upgrade
+}
+
+post_remove() {
+  # The unit file is gone now, so 'systemctl --user disable' would fail: remove the enable link directly.
+  cat <<'EOF'
+==> ClearVideo removed. Each user who enabled it, as that user:
+      systemctl --user stop clearvideo
+      rm -f ~/.config/systemd/user/default.target.wants/clearvideo.service
+      systemctl --user daemon-reload
+    ~/.config/clearvideo and the NPU install in ~/.local/lib/clearvideo are left in place.
+    A running tray stays until you quit it from its menu.
+EOF
+}

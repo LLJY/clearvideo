@@ -1,0 +1,23 @@
+[Unit]
+Description=ClearVideo webcam enhancer (virtual camera "ClearVideo")
+Documentation=https://github.com/LLJY/clearvideo
+
+[Service]
+Type=notify
+# Only the engine process itself may notify; READY=1 comes after the GPU, NPU and loopback are up.
+NotifyAccess=main
+ExecStart=/usr/bin/clearvideo run
+# SIGHUP makes the engine re-read ~/.config/clearvideo/look.toml (`systemctl --user reload clearvideo`).
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+# A process killed by SIGHUP counts as a clean exit, which on-failure would not restart.
+RestartForceExitStatus=SIGHUP
+RestartSec=5
+# Deliberately no NoNewPrivileges= and no sandboxing directive that implies it (SystemCallFilter=,
+# SystemCallArchitectures=, RestrictNamespaces=, RestrictAddressFamilies=, RestrictRealtime=, RestrictSUIDSGID=,
+# LockPersonality=, MemoryDenyWriteExecute=, PrivateDevices=, ProtectKernel*=, ProtectClock=, ProtectHostname=, ...).
+# With no_new_privs set, the kernel ignores the cap_sys_nice file capability on /usr/bin/clearvideo, and the GPU
+# compute queue silently falls back to default priority (the engine logs which one it got at startup).
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,69 @@
+#version 450
+// FlowWarp, fused, one TW x TH tile per workgroup:
+//   - cv2.remap (INTER_LINEAR, BORDER_REPLICATE) of the history RGB and luma at p + flow (remap.glsl)
+//   - e = |warped . LUMA - y| from the float warp, on the tile plus a 3-pixel halo in shared memory, then
+//     d = cv2.GaussianBlur(e, (7, 7), 0): OpenCV's fixed kernel [1, 3.5, 7, 9, 7, 3.5, 1] / 32, BORDER_REFLECT_101
+// (the halo recomputes the warp of the reflected pixels). The warped RGB itself is not stored: the MCTF re-warps.
+// The dispatch in stages.rs matches TW x TH.
+
+#include "common.glsl"
+
+#define TW 32
+#define TH 16
+#define R 3
+#define SX (TW + 2 * R)
+#define SY (TH + 2 * R)
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) uniform sampler2D flow;
+layout(binding = 1) uniform sampler2D prev_out;
+layout(binding = 2) uniform sampler2D prev_y;
+layout(binding = 3, r32f) uniform readonly image2D y;
+layout(binding = 4, r32f) uniform writeonly image2D warped_y;
+layout(binding = 5, r16f) uniform writeonly image2D d;
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+} pc;
+
+const float K[7] = float[](0.03125, 0.109375, 0.21875, 0.28125, 0.21875, 0.109375, 0.03125);
+
+shared float e[SX * SY];
+shared float rows[SY * TW];
+
+#include "remap.glsl"
+
+void main() {
+    ivec2 o = ivec2(gl_WorkGroupID.xy) * ivec2(TW, TH);
+    uint li = gl_LocalInvocationIndex;
+    int w = int(pc.w);
+    int h = int(pc.h);
+    for (uint i = li; i < SX * SY; i += 256u) {
+        ivec2 t = ivec2(i % SX, i / SX) - R;
+        ivec2 q = ivec2(reflect101(o.x + t.x, w), reflect101(o.y + t.y, h));
+        vec2 uv = remap_uv(q);
+        if (all(greaterThanEqual(t, ivec2(0))) && all(lessThan(t, ivec2(TW, TH))) && q == o + t) {
+            imageStore(warped_y, q, vec4(textureLod(prev_y, uv, 0.0).r));
+        }
+        e[i] = abs(dot(textureLod(prev_out, uv, 0.0).rgb, LUMA709) - imageLoad(y, q).r);
+    }
+    barrier();
+    for (uint i = li; i < SY * TW; i += 256u) {
+        uint r = i / TW;
+        uint c = i % TW;
+        float s = 0.0;
+        for (uint k = 0u; k < 7u; k++) s += K[k] * e[r * SX + c + k];
+        rows[i] = s;
+    }
+    barrier();
+    for (uint i = li; i < TW * TH; i += 256u) {
+        ivec2 l = ivec2(i % TW, i / TW);
+        ivec2 p = o + l;
+        if (p.x >= w || p.y >= h) continue;
+        float s = 0.0;
+        for (int k = 0; k < 7; k++) s += K[k] * rows[(l.y + k) * TW + l.x];
+        imageStore(d, p, rn16(vec4(s)));
+    }
+}

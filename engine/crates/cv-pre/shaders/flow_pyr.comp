@@ -1,0 +1,23 @@
+#version 450
+// Flow pyramid: one level down, the 2x2 mean (edge pixels repeat when the source size is odd).
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, r16f) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P {
+    uint w;   // destination size
+    uint h;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    ivec2 lim = textureSize(src, 0) - 1;
+    float v = 0.0;
+    for (int k = 0; k < 4; k++) {
+        v += texelFetch(src, min(2 * p + ivec2(k & 1, k >> 1), lim), 0).r;
+    }
+    imageStore(dst, p, vec4(0.25 * v));
+}

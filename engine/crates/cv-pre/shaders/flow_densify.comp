@@ -1,0 +1,50 @@
+#version 450
+// Flow, per pyramid level: dense flow from the overlapping patch flows. Each covering patch votes with weight
+// 1 / max(1, |I1(x + u) - I0(x)|) (DN), so the patch that explains this pixel wins at motion boundaries.
+
+#define PS 8
+#define STRIDE 4
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D i0;
+layout(binding = 1) uniform sampler2D i1;
+layout(binding = 2) readonly buffer Patches { vec2 u[]; } pf;
+layout(binding = 3, rg32f) uniform writeonly image2D dense;
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+    uint nx;
+    uint ny;
+} pc;
+
+int first_patch(int x) {   // the first grid patch whose span reaches x
+    int xm = x - PS;
+    return xm < 0 ? 0 : xm / STRIDE + 1;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    vec2 inv = 1.0 / vec2(pc.w, pc.h);
+    vec2 pos = vec2(p) + 0.5;
+    float c = texelFetch(i0, p, 0).r * 255.0;
+    vec2 acc = vec2(0.0);
+    float ws = 0.0;
+    for (int j = first_patch(p.y); j < int(pc.ny); j++) {
+        int oy = min(j * STRIDE, int(pc.h) - PS);
+        if (oy > p.y) break;
+        if (oy + PS <= p.y) continue;
+        for (int i = first_patch(p.x); i < int(pc.nx); i++) {
+            int ox = min(i * STRIDE, int(pc.w) - PS);
+            if (ox > p.x) break;
+            if (ox + PS <= p.x) continue;
+            vec2 u = pf.u[j * int(pc.nx) + i];
+            float wt = 1.0 / max(1.0, abs(texture(i1, (pos + u) * inv).r * 255.0 - c));
+            acc += wt * u;
+            ws += wt;
+        }
+    }
+    imageStore(dense, p, vec4(acc / ws, 0.0, 0.0));
+}

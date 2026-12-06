@@ -1,0 +1,46 @@
+#version 450
+// Analysis224: F.interpolate(x, (224, 224), mode="bilinear", align_corners=False, antialias=False) of the
+// unclipped pre-chain output, then the NPU transport trunc(clip(v, 0, 1) * 255 + 0.5) as u8 HWC, written straight
+// into a host-readable buffer. One invocation packs 4 pixels (12 bytes = 3 words).
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1) writeonly buffer Out { uint words[]; } dst;
+
+layout(push_constant) uniform P {
+    uint w;   // source size
+    uint h;
+} pc;
+
+#define S 224u
+
+// PyTorch's area_pixel_compute_source_index (align_corners=False, linear) and its neighbour/weights.
+void axis(uint o, uint n, out int i0, out int i1, out float l1) {
+    float src = max(float(n) / float(S) * (float(o) + 0.5) - 0.5, 0.0);
+    i0 = int(src);
+    i1 = i0 + (i0 < int(n) - 1 ? 1 : 0);
+    l1 = src - float(i0);
+}
+
+uvec3 px(uint i) {
+    int x0, x1, y0, y1;
+    float lx, ly;
+    axis(i % S, pc.w, x0, x1, lx);
+    axis(i / S, pc.h, y0, y1, ly);
+    vec3 top = (1.0 - lx) * imageLoad(src, ivec2(x0, y0)).rgb + lx * imageLoad(src, ivec2(x1, y0)).rgb;
+    vec3 bot = (1.0 - lx) * imageLoad(src, ivec2(x0, y1)).rgb + lx * imageLoad(src, ivec2(x1, y1)).rgb;
+    return uvec3(floor(clamp((1.0 - ly) * top + ly * bot, 0.0, 1.0) * 255.0 + 0.5));
+}
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= S * S / 4u) return;
+    uvec3 a = px(4u * g);
+    uvec3 b = px(4u * g + 1u);
+    uvec3 c = px(4u * g + 2u);
+    uvec3 d = px(4u * g + 3u);
+    dst.words[3u * g + 0u] = a.r | (a.g << 8) | (a.b << 16) | (b.r << 24);
+    dst.words[3u * g + 1u] = b.g | (b.b << 8) | (c.r << 16) | (c.g << 24);
+    dst.words[3u * g + 2u] = c.b | (d.r << 8) | (d.g << 16) | (d.b << 24);
+}

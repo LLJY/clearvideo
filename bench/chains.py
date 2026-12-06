@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""Run candidate enhancement chains over a recorded take (bench/capture.py) and
+write comparison sheets. A CPU prototype for judging *quality*: the stages are
+stand-ins for the GPU shaders / NPU models of the real pipeline, so the
+timings say nothing about the runtime design.
+
+    ~/.cache/clearvideo/venv/bin/python bench/chains.py [take_dir] [--frames N] [--only 12_pp_light,...]
+        [--clip slow_flat]            feed the processing chains from another camera configuration
+        [--sheet 0_stock,12_pp_light] build pick_* sheets from just these outputs
+
+Takes default to the newest in ~/.local/share/clearvideo/clips. Writes to
+~/.cache/clearvideo/samples/<take>/ (regenerable): grid.png (last frame of every
+chain), face.png (1:1 crops around the face), grid.mp4 (all frames, for flicker
+and ghosting), <chain>.json metrics, summary.json. Shipped chain: SHIPPED_CHAIN (14_maf).
+"""
+import argparse
+import importlib
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).parent))
+import camera_probe as cp  # noqa: E402
+
+CLIPS = Path.home() / ".local/share/clearvideo/clips"
+SAMPLES = Path.home() / ".cache/clearvideo/samples"
+W, H = 1920, 1080
+TILE = (640, 360)
+LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
+
+
+def read_frames(clip, start, n):
+    raw = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(clip), "-fps_mode",
+                          "passthrough", "-vf", f"select=gte(n\\,{start})", "-frames:v", str(n),
+                          "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.uint8).reshape(-1, H, W, 3)
+
+
+def to_lin(x):
+    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4).astype(np.float32)
+
+
+def to_srgb(x):
+    x = np.clip(x, 0, 1)
+    return np.where(x <= 0.0031308, x * 12.92, 1.055 * x ** (1 / 2.4) - 0.055).astype(np.float32)
+
+
+def face_of(rgb_u8):
+    small = cv2.resize(cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY), (640, 360), interpolation=cv2.INTER_AREA)
+    return cp.detect_face(small)[0]
+
+
+# --- stages: callable(x float32 HxWx3 sRGB [0,1], ctx) -> same --------------
+class TemporalDenoise:
+    """Causal motion-compensated recursive filter, the prototype of the GPU MCTF:
+    warp the previous *output* onto the current frame with optical flow and blend
+    it in where the warp agrees with the current frame (rejects motion/occlusion)."""
+
+    def __init__(self, strength=0.7, sigma=0.035):
+        self.strength, self.sigma = strength, sigma
+        self.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        gx, gy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+        self.grid = (gx, gy)
+        self.prev = self.prev_y = None
+
+    def __call__(self, x, ctx):
+        y = cv2.resize((x @ LUMA * 255).astype(np.uint8), (W // 2, H // 2), interpolation=cv2.INTER_AREA)
+        if self.prev is None:
+            self.prev, self.prev_y = x, y
+            return x
+        flow = cv2.resize(self.dis.calc(y, self.prev_y, None), (W, H)) * 2  # current -> previous
+        warped = cv2.remap(self.prev, self.grid[0] + flow[..., 0], self.grid[1] + flow[..., 1],
+                           cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        d = cv2.GaussianBlur(np.abs(warped - x).mean(axis=2), (7, 7), 0)
+        w = self.strength * np.exp(-((d / self.sigma) ** 2))
+        out = x + w[..., None] * (warped - x)
+        self.prev, self.prev_y = out, y
+        return out
+
+
+class SpatialClean:
+    """Edge-aware chroma denoise guided by luma, plus a light luma smoothing that
+    takes the edge off MJPEG blocking and the camera's residual grain."""
+
+    def __call__(self, x, ctx):
+        ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
+        y = ycc[..., :1].copy()
+        ycc[..., 1:] = cv2.ximgproc.guidedFilter(y, ycc[..., 1:], 8, 0.02 ** 2)
+        smooth = cv2.ximgproc.guidedFilter(y, y, 2, 0.012 ** 2)[..., None]
+        ycc[..., :1] = 0.4 * y + 0.6 * smooth
+        return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+
+
+class FaceTone:
+    """Face-priority exposure in linear light: a gain that brings the face to a
+    skin target, applied fully on the face and partly on the rest (feathered),
+    with a shoulder that only compresses what the gain pushed up, so existing
+    highlights are left as they are. The gain is smoothed over time."""
+
+    def __init__(self, target=0.47, max_gain=2.0, min_gain=1 / 1.5, global_share=0.3, ema=0.85):
+        self.target_lin = float(to_lin(np.float32(target)))
+        self.max_gain, self.min_gain, self.global_share, self.ema = max_gain, min_gain, global_share, ema
+        self.log_gain = None
+
+    def __call__(self, x, ctx):
+        taps = ctx.get("taps")
+        lin = to_lin(x)
+        face = ctx.get("face")
+        if taps is not None:
+            taps["face_log_gain_before"] = taps["face_log_gain_after"] = self.log_gain
+        if face is None:
+            return x
+        fx, fy, fw, fh = face
+        core = lin[fy + fh // 5: fy + 4 * fh // 5, fx + fw // 5: fx + 4 * fw // 5] @ LUMA
+        med = float(np.median(core))
+        g = np.log(np.clip(self.target_lin / max(med, 1e-4), self.min_gain, self.max_gain))
+        self.log_gain = g if self.log_gain is None else self.ema * self.log_gain + (1 - self.ema) * g
+        if taps is not None:
+            taps["face_core_median"] = med
+            taps["face_log_gain_after"] = self.log_gain
+        s = 8  # mask at 1/8 resolution
+        m = np.zeros((H // s, W // s), np.float32)
+        cv2.ellipse(m, ((fx + fw // 2) // s, (fy + fh // 2) // s), (int(fw * 0.9) // s, int(fh * 0.9) // s),
+                    0, 0, 360, 1.0, -1)
+        m = cv2.GaussianBlur(m, (0, 0), fw * 0.35 / s)
+        m = cv2.resize(m / max(float(m.max()), 1e-6), (W, H))
+        gain = np.exp(self.log_gain * (self.global_share + (1 - self.global_share) * m))
+        l_in = lin @ LUMA
+        l_out = l_in * gain
+        knee = 0.55
+        sh = np.where(l_out > knee, knee + (1 - knee) * (1 - np.exp(-(l_out - knee) / (1 - knee))), l_out)
+        l_fin = np.maximum(np.minimum(l_out, sh), np.minimum(l_in, l_out))
+        return to_srgb(lin * (l_fin / np.maximum(l_in, 1e-5))[..., None])
+
+
+# The look: the user's live tunables, one step -2..2 each (0 = the tuned default). The engine's look.rs mirrors this
+# table; `MafTone` and `AdaptiveSharpen` take a `look` dict of steps ({"room": -2, "face": 1, ...}, missing = 0).
+LOOK = {
+    "room": (0.45, 0.55, 0.669, 0.80, 1.0),  # highlight anchor target: linear-luma p95, darken only (1.0 = off)
+    "face": (0.40, 0.425, 0.45, 0.50, 0.55),  # FaceTone target, sRGB
+    "color": (1.0, 1.1, 1.2, 1.3, 1.4),  # saturation
+    "sharpness": (0.0, 0.3, 0.6, 0.8, 1.0),  # unsharp amount
+    "warmth": (-0.07, -0.035, 0.0, 0.035, 0.07),  # white-balance tilt t: linear gains (1 + t, 1, 1 - t), see look_params
+}
+ANCHOR_FLOOR = 0.4  # the anchor never darkens by more than this factor (cannot bind at the default target)
+
+
+def look_value(look, key):
+    """LOOK[key] at the step `look` holds for it (0 when absent). Unknown keys and non-integer or out-of-range steps
+    are errors, like the engine's look.toml."""
+    if not set(look or {}) <= set(LOOK):
+        raise ValueError(f"unknown look keys {sorted(set(look) - set(LOOK))}")
+    step = (look or {}).get(key, 0)
+    if isinstance(step, bool) or not isinstance(step, int) or not -2 <= step <= 2:
+        raise ValueError(f"look {key} = {step!r}: expected an integer from -2 to 2")
+    return LOOK[key][step + 2]
+
+
+def look_params(look=None):
+    """The resolved parameters of a look (what the engine hands cv-post). The face's largest gain follows the room
+    target, so a darker room does not dim the face: min(4, 2 * max(1, 0.669 / room) * lin(face) / lin(0.45)).
+    `warmth_gains`: the linear (r, g, b) gains (1 + t, 1, 1 - t) normalised by LUMA . (r, g, b), so a neutral grey
+    keeps its luma; exactly (1, 1, 1) at step 0, where MafTone skips the stage."""
+    room, face, tilt = look_value(look, "room"), look_value(look, "face"), look_value(look, "warmth")
+    lin = lambda v: float(to_lin(np.float32(v)))  # noqa: E731
+    max_gain = min(4.0, 2.0 * max(1.0, LOOK["room"][2] / room) * lin(face) / lin(LOOK["face"][2]))
+    gains = [1.0, 1.0, 1.0]
+    if tilt != 0.0:
+        r, b = 1 + tilt, 1 - tilt
+        norm = float(LUMA[0]) * r + float(LUMA[1]) + float(LUMA[2]) * b
+        gains = [r / norm, 1 / norm, b / norm]
+    return dict(anchor_target=room, anchor_floor=ANCHOR_FLOOR, face_target=face, face_max_gain=max_gain,
+                saturation=look_value(look, "color"), sharpen_amount=look_value(look, "sharpness"), warmth_gains=gains)
+
+
+class MafTone:
+    """Darken highlights in linear light, lift the face, warm or cool the white balance (linear light, after the
+    face lift), then restore chroma. `look` sets the anchor target (room), the face target and its largest gain
+    (face), the saturation (color) and the white balance (warmth)."""
+
+    def __init__(self, look=None):
+        p = look_params(look)
+        self.target, self.sat = p["anchor_target"], p["saturation"]
+        self.k = None
+        self.warm = None if p["warmth_gains"] == [1.0, 1.0, 1.0] else np.array(p["warmth_gains"], np.float32)
+        self.face = FaceTone(target=p["face_target"], max_gain=p["face_max_gain"], min_gain=1.0, global_share=0.0)
+
+    def __call__(self, x, ctx):
+        lin = to_lin(x)
+        p95 = float(np.percentile(lin[::8, ::8] @ LUMA, 95))
+        k = float(np.clip(self.target / max(p95, 1e-4), ANCHOR_FLOOR, 1.0))
+        taps = ctx.get("taps")
+        if taps is not None:
+            taps.update(anchor_p95=p95, anchor_k_raw=k, anchor_k_before=self.k)
+        self.k = k if self.k is None else 0.9 * self.k + 0.1 * k
+        if taps is not None:
+            taps["anchor_k_after"] = self.k
+        x = self.face(to_srgb(lin * self.k), ctx)
+        if self.warm is not None:
+            x = to_srgb(to_lin(x) * self.warm)
+        ycc = cv2.cvtColor(np.clip(x, 0, 1), cv2.COLOR_RGB2YCrCb)
+        ycc[..., 1:] = 0.5 + (ycc[..., 1:] - 0.5) * self.sat
+        return np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1)
+
+
+class Sharpen:
+    """Unsharp mask on luma after denoising, with a soft threshold so leftover
+    noise is not amplified."""
+
+    def __init__(self, amount=0.7, sigma=1.2, thresh=0.006):
+        self.amount, self.sigma, self.thresh = amount, sigma, thresh
+
+    def __call__(self, x, ctx):
+        ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
+        y = ycc[..., 0]
+        detail = y - cv2.GaussianBlur(y, (0, 0), self.sigma)
+        k = np.clip((np.abs(detail) - self.thresh) / self.thresh, 0, 1)
+        ycc[..., 0] = y + self.amount * detail * k
+        return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+
+class ToneRestore:
+    """Undo the deliberately flat capture (contrast 22, saturation 54) in float:
+    temporally smoothed black point, edge-aware local contrast ("clarity",
+    guided-filter base so window edges don't halo) and a saturation lift."""
+
+    def __init__(self, black=0.015, clarity=0.35, sat=1.15, ema=0.9):
+        self.black, self.clarity, self.sat, self.ema = black, clarity, sat, ema
+        self.bp = None
+
+    def __call__(self, x, ctx):
+        ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
+        y = ycc[..., 0]
+        bp = float(np.percentile(y[::8, ::8], 0.5))
+        self.bp = bp if self.bp is None else self.ema * self.bp + (1 - self.ema) * bp
+        y = np.clip((y - self.bp) / (1 - self.bp) * (1 - self.black) + self.black, 0, 1)
+        small = cv2.resize(y, (W // 4, H // 4), interpolation=cv2.INTER_AREA)
+        base = cv2.resize(cv2.ximgproc.guidedFilter(small, small, 24, 0.04 ** 2), (W, H))
+        mid = 4 * y * (1 - y)  # leave shadows and highlights alone
+        ycc[..., 0] = y + self.clarity * mid * (y - base)
+        ycc[..., 1:] = 0.5 + (ycc[..., 1:] - 0.5) * self.sat
+        return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+
+
+# --- generalizable pre-chain for SVDLUT: no per-scene constants --------------
+def deblock_luma(y, t):
+    """In-place H.264-style weak filter across the 8x8 MJPEG luma grid: where the
+    step across a block edge is below t and both sides are flat, spread it over
+    four pixels. Steps on real edges or textured sides are left alone."""
+    for a in (y, y.T):  # vertical block edges, then horizontal (y.T is a writable view)
+        n = a.shape[1] // 8 - 1
+        sl = [np.s_[:, o:o + 8 * n:8] for o in (6, 7, 8, 9)]  # p1, p0 | q0, q1 at x = 8k
+        p1, p0, q0, q1 = (a[s].copy() for s in sl)
+        d = q0 - p0
+        m = ((np.abs(d) < t) & (np.abs(p1 - p0) < t / 2) & (np.abs(q1 - q0) < t / 2)) * d
+        a[sl[0]] = p1 + m / 8
+        a[sl[1]] = p0 + 3 * m / 8
+        a[sl[2]] = q0 - 3 * m / 8
+        a[sl[3]] = q1 - m / 8
+
+
+class AdaptiveDenoise:
+    """Noise-adaptive denoise front-end for SVDLUT. No per-scene constants: every
+    threshold is a multiple of a statistic measured from the stream itself, so
+    one setting covers a sunny room and lights-off.
+
+    1. MJPEG deblock where the block-edge step is below ~3 sigma (noise level
+       function, NLF: temporal noise sigma per luma band, from flat pixels of the
+       current vs motion-compensated previous *input* frame).
+    2. Motion-compensated recursive temporal filter. The rejection statistic is
+       the blurred |warped previous output - current| difference; its scale is
+       calibrated on itself (per-band median over flat pixels, the static mode),
+       so JPEG requantisation and warp mismatch don't read as motion. The scale
+       is clamped to [0.8, 2] sigma so a panning frame can't make it lax.
+    3. Guided-filter spatial clean, eps from the NLF: chroma everywhere (4:2:2
+       blotches), luma more where the temporal filter had to reject history."""
+
+    BINS = (np.arange(8, dtype=np.float32) + 0.5) / 8
+
+    def __init__(self, a_max=0.85, c=4.0, ema=0.9):
+        self.a_max, self.c, self.ema = a_max, c, ema
+        self.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        self.grid = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+        self.nlf = np.full(8, 0.006, np.float32)   # sigma of one frame, per luma band
+        self.rej = np.full(8, 0.006, np.float32)   # static-mode scale of the rejection statistic
+        self.seen = np.zeros(8, np.int32)
+        self.prev_out = self.prev_y = self.prev_y8 = None
+
+    def _warp(self, img, flow):
+        return cv2.remap(img, self.grid[0] + flow[..., 0], self.grid[1] + flow[..., 1],
+                         cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    def _calibrate(self, y, dy_in, d_rej, taps=None):
+        """Per-band robust update of the NLF (from the input difference) and of the
+        rejection scale (from the statistic itself), on flat pixels only."""
+        ys, di, dr = y[::2, ::2], dy_in[::2, ::2], d_rej[::2, ::2]
+        blur = cv2.GaussianBlur(ys, (0, 0), 2)
+        flat = np.abs(cv2.Sobel(blur, cv2.CV_32F, 1, 0)) + np.abs(cv2.Sobel(blur, cv2.CV_32F, 0, 1)) < 0.02
+        idx = np.minimum((ys * 8).astype(np.int32), 7)
+        if taps is not None:  # flat pixels per band, the band's MAD sigma and median(d)
+            count, s_tap, dmed_tap = np.zeros(8, np.int32), np.full(8, np.nan), np.full(8, np.nan)
+        for b in range(8):
+            m = flat & (idx == b)
+            n = m.sum()
+            if taps is not None:
+                count[b] = n
+            if n < 2000:
+                continue
+            sel = di[m]
+            s = max(1.4826 * float(np.median(np.abs(sel - np.median(sel)))) / np.sqrt(2), 0.0015)
+            k = max(1 - self.ema, 1 / (self.seen[b] + 1))  # running mean first, then EMA
+            self.nlf[b] += k * (s - self.nlf[b])
+            dmed = np.median(dr[m])
+            r = float(np.clip(dmed, 0.8 * self.nlf[b], 2 * self.nlf[b]))
+            self.rej[b] += k * (r - self.rej[b])
+            self.seen[b] += 1
+            if taps is not None:
+                s_tap[b], dmed_tap[b] = s, dmed
+        ok = self.seen > 0  # bands never observed: interpolate from their neighbours
+        if ok.any() and not ok.all():
+            for arr in (self.nlf, self.rej):
+                arr[~ok] = np.interp(self.BINS[~ok], self.BINS[ok], arr[ok])
+        if taps is not None:
+            taps.update(pre_band_count=count, pre_band_s=s_tap, pre_band_dmed=dmed_tap)
+
+    def _tap_state(self, taps, when):
+        taps.update({f"pre_nlf_{when}": self.nlf.copy(), f"pre_rej_{when}": self.rej.copy(),
+                     f"pre_seen_{when}": self.seen.copy()})
+
+    def __call__(self, x, ctx):
+        taps = ctx.get("taps")
+        if taps is not None:
+            self._tap_state(taps, "before")
+        ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
+        y = ycc[..., 0]
+        s_med = float(np.median(np.interp(y[::16, ::16], self.BINS, self.nlf)))
+        t_deblock = max(3 * s_med, 0.01)
+        deblock_luma(y, t_deblock)
+        x = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+        y8 = cv2.resize((y * 255).astype(np.uint8), (W // 2, H // 2), interpolation=cv2.INTER_AREA)
+        if taps is not None:
+            taps.update(pre_sigma_deblock=s_med, pre_deblock_t=t_deblock, pre_x=x, pre_y=y, pre_y8=y8)
+        if self.prev_out is None:
+            self.prev_out, self.prev_y, self.prev_y8 = x, y.copy(), y8
+            ctx["sigma"] = s_med
+            if taps is not None:
+                taps["pre_sigma"] = s_med
+                self._tap_state(taps, "after")
+            return x
+        if taps is not None:
+            taps.update(pre_prev_out=self.prev_out, pre_prev_y=self.prev_y, pre_prev_y8=self.prev_y8)
+        flow = cv2.resize(self.dis.calc(y8, self.prev_y8, None), (W, H)) * 2  # current -> previous
+        warped = self._warp(self.prev_out, flow)
+        d = cv2.GaussianBlur(np.abs(warped @ LUMA - y), (7, 7), 0)
+        warped_y = self._warp(self.prev_y, flow)
+        self._calibrate(y, y - warped_y, d, taps)
+        scale = np.interp(y, self.BINS, self.rej).astype(np.float32)
+        w = self.a_max * np.exp(-((d / (self.c * scale)) ** 2))
+        out = x + w[..., None] * (warped - x)
+        self.prev_out, self.prev_y, self.prev_y8 = out, y.copy(), y8
+
+        s_med = float(np.median(np.interp(y[::16, ::16], self.BINS, self.nlf)))
+        ctx["sigma"] = s_med  # camera noise level, for later stages
+        if taps is not None:
+            taps.update(pre_flow=flow, pre_warped=warped, pre_warped_y=warped_y, pre_d=d, pre_w=w, pre_mctf=out,
+                        pre_sigma=s_med)
+            self._tap_state(taps, "after")
+        o = cv2.cvtColor(out, cv2.COLOR_RGB2YCrCb)
+        yo = o[..., :1].copy()
+        o[..., 1:] = cv2.ximgproc.guidedFilter(yo, o[..., 1:], 8, (6 * s_med) ** 2)
+        smooth = cv2.ximgproc.guidedFilter(yo, yo, 2, (3 * s_med) ** 2)[..., None]
+        o[..., :1] = yo + (0.45 + 0.4 * (1 - w / self.a_max))[..., None] * (smooth - yo)
+        return cv2.cvtColor(o, cv2.COLOR_YCrCb2RGB)
+
+class Unflatten:
+    """Pre-SVDLUT: SVDLUT was trained on camera-default renderings, not on a
+    deliberately flat capture. Remove the lifted black point (per-frame 0.5th
+    percentile, smoothed, capped) and restore the saturation the flat setting
+    took off (64 -> 54). White is left where it is: the headroom the flat
+    capture bought for the window is SVDLUT's to use."""
+
+    def __init__(self, sat=64 / 54, cap=0.15, ema=0.9):
+        self.sat, self.cap, self.ema, self.bp = sat, cap, ema, None
+
+    def __call__(self, x, ctx):
+        bp = min(float(np.percentile(x[::8, ::8] @ LUMA, 0.5)), self.cap)
+        self.bp = bp if self.bp is None else self.ema * self.bp + (1 - self.ema) * bp
+        ycc = cv2.cvtColor(np.clip((x - self.bp) / (1 - self.bp), 0, 1), cv2.COLOR_RGB2YCrCb)
+        ycc[..., 1:] = 0.5 + (ycc[..., 1:] - 0.5) * self.sat
+        return np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1)
+
+
+
+class ShadowToe:
+    """Post-SVDLUT: SVDLUT re-exposes the face by itself (measured: face output
+    100-113 for input gains 0.5-3x), but it keeps the flat capture's lifted
+    blacks. Pull the measured black point (0.5th percentile, smoothed) down to
+    `black` with a toe on luma that is identity above `pivot`, so the face and
+    midtones don't move: f(y) = y - b_eff * (1 - y/pivot)^2 below the pivot.
+    RGB is scaled by f(y)/y, which keeps hue; a per-channel toe pulls the
+    lowest channel down hardest and turns skin orange."""
+
+    def __init__(self, black=0.03, pivot=0.4, ema=0.9):
+        self.black, self.pivot, self.ema, self.bp = black, pivot, ema, None
+
+    def __call__(self, x, ctx):
+        taps = ctx.get("taps")
+        y = x @ LUMA
+        bp = float(np.percentile(y[::8, ::8], 0.5))
+        if taps is not None:
+            taps["toe_bp_before"] = self.bp
+        self.bp = bp if self.bp is None else self.ema * self.bp + (1 - self.ema) * bp
+        b = min(self.bp, 0.6 * self.pivot)
+        if taps is not None:
+            taps.update(toe_pct=bp, toe_bp_after=self.bp, toe_b=b, toe_active=b > self.black)
+        if b <= self.black:
+            return x
+        b_eff = (b - self.black) / (1 - b / self.pivot) ** 2
+        f = np.maximum(y - b_eff * np.maximum(1 - y / self.pivot, 0) ** 2, 0)
+        return np.clip(x * (f / np.maximum(y, 1e-4))[..., None], 0, 1)
+
+
+class AdaptiveSharpen:
+    """Unsharp mask on luma whose noise floor is a multiple of the camera noise
+    level measured by AdaptiveDenoise (ctx["sigma"]); without it, of an
+    Immerkaer estimate on its own input. Edges sharpen, leftover grain does not."""
+
+    K = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
+
+    def __init__(self, amount=None, sigma=1.2, k=1.5, look=None):
+        self.amount = look_value(look, "sharpness") if amount is None else amount
+        self.sigma, self.k = sigma, k
+
+    def __call__(self, x, ctx):
+        ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
+        y = ycc[..., 0]
+        noise = ctx.get("sigma")
+        if noise is None:
+            noise = 1.3 * float(np.sqrt(np.pi / 2) * np.mean(np.abs(cv2.filter2D(y, -1, self.K))) / 6)
+        thr = max(self.k * noise, 1e-3)
+        if ctx.get("taps") is not None:
+            ctx["taps"].update(sharp_noise=noise, sharp_thr=thr)
+        detail = y - cv2.GaussianBlur(y, (0, 0), self.sigma)
+        ycc[..., 0] = y + self.amount * detail * np.clip((np.abs(detail) - thr) / thr, 0, 1)
+        return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+
+
+class Model:
+    """A pretrained enhancer from enhance_lut.py / enhance_pix.py. ema smooths the
+    predicted parameters of LUT/grid models across frames."""
+
+    def __init__(self, name, ema=0.8):
+        import torch
+        self.torch = torch
+        mod = "enhance_lut" if name.startswith(("lut3d", "svdlut")) else "enhance_pix"
+        self.e = importlib.import_module(mod).ENHANCERS[name]()
+        self.ema = ema
+
+    def __call__(self, x, ctx):
+        taps = ctx.get("taps")
+        t = self.torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)))[None]
+        with self.torch.inference_mode():
+            if taps is not None and hasattr(self.e, "backbone"):  # SVDLUT: the tensor the backbone sees
+                an = importlib.import_module("enhance_lut")._analysis(t, self.e.size, self.e.antialias)
+                taps["svdlut_an224"] = an[0].permute(1, 2, 0).numpy()
+            y = self.e(t, ema=self.ema)
+        return y[0].numpy().transpose(1, 2, 0)
+
+
+def SVDLUT_SHIPPED():
+    """SVDLUT PPR10K with the shipped retoucher (`enhance_lut.SVDLUT_SHIPPED`)."""
+    return Model(importlib.import_module("enhance_lut").SVDLUT_SHIPPED)
+
+
+# post-SVDLUT fix-ups, identical for every pre-chain: lift-only face exposure,
+# hue-preserving shadow toe (no-op when blacks are already dark), noise-floored sharpen
+POST = (lambda: FaceTone(target=0.45, max_gain=1.5, min_gain=1.0), ShadowToe, AdaptiveSharpen)
+
+
+SHIPPED_CHAIN = "14_maf"
+
+
+CHAINS = {  # name -> (camera configuration clip, stage factories, caption)
+    "0_stock": ("stock", [], "camera defaults"),
+    "1_cam_tuned": ("tuned", [], "sharp 0, 30 fps lock, face ROI"),
+    "2_cam_flat": ("tuned_flat", [], "tuned + contrast 22, sat 54"),
+    "2b_cam_slow": ("slow_flat", [], "flat, dynamic fps on (camera's long exposure)"),
+    "3_classical": ("tuned_flat", [TemporalDenoise, SpatialClean, ToneRestore, FaceTone, Sharpen],
+                    "MCTF + clean + tone restore + face tone + sharpen"),
+    "4_lut3d": ("tuned_flat", [TemporalDenoise, SpatialClean, lambda: Model("lut3d_fivek"), Sharpen],
+                "MCTF + clean + 3D-LUT (FiveK) + sharpen"),
+    "5_svdlut_portrait": ("tuned_flat", [TemporalDenoise, SpatialClean, lambda: Model("svdlut_ppr10k_a"),
+                                         Sharpen], "MCTF + clean + SVDLUT PPR10K + sharpen"),
+    "5b_svdlut_b": ("tuned_flat", [TemporalDenoise, SpatialClean, lambda: Model("svdlut_ppr10k_b"),
+                                   Sharpen], "5 with retoucher b"),
+    "5c_svdlut_c": ("tuned_flat", [TemporalDenoise, SpatialClean, lambda: Model("svdlut_ppr10k_c"),
+                                   Sharpen], "5 with retoucher c"),
+    "6_svdlut_face": ("tuned_flat", [TemporalDenoise, SpatialClean, lambda: Model("svdlut_ppr10k_a"),
+                                     FaceTone, Sharpen], "5 + face tone"),
+    "7_lptn": ("tuned_flat", [lambda: Model("lptn_fivek")], "LPTN FiveK, single network"),
+    "8_mobileie": ("tuned_flat", [lambda: Model("mobileie_lolv2")], "MobileIE LOLv2, single network"),
+    "9_mobileie_v1": ("tuned_flat", [lambda: Model("mobileie_lolv1")], "MobileIE LOLv1, single network"),
+    "10_pre": ("tuned_flat", [AdaptiveDenoise], "adaptive denoise alone (SVDLUT's input)"),
+    "12_pp_light": ("tuned_flat", [AdaptiveDenoise, SVDLUT_SHIPPED, *POST], "pre A: denoise | SVDLUT c | post"),
+    "13_pp_unflat": ("tuned_flat", [AdaptiveDenoise, Unflatten, SVDLUT_SHIPPED, *POST],
+                     "pre B: denoise + unflatten | SVDLUT c | post"),
+    SHIPPED_CHAIN: ("tuned_flat", [AdaptiveDenoise, SVDLUT_SHIPPED, MafTone, ShadowToe, AdaptiveSharpen],
+                    "SVDLUT c | anchor | face-only lift | sat 1.2"),
+}
+
+
+def frame_noise(prev_y, y):
+    """Temporal noise/flicker between two consecutive outputs (DN), estimator as in camera_probe."""
+    d = np.abs(y - prev_y).ravel()
+    d = d[d <= np.percentile(d, 90)]
+    return float(d.mean() * np.sqrt(np.pi / 2) / np.sqrt(2))
+
+
+def run_chain(name, take, start, n, clip_override=None):
+    """clip_override feeds a processing chain from another camera configuration."""
+    clip, factories, caption = CHAINS[name]
+    if clip_override and factories:
+        clip = clip_override
+    src = take / f"{clip}.mkv"
+    if not src.exists():
+        raise FileNotFoundError(src)
+    frames = read_frames(src, start, n)
+    stages = [f() for f in factories]
+    face = face_of(frames[0])
+    tiles, noise, prev_y, t_cpu = [], [], None, 0.0
+    for i, f in enumerate(frames):
+        if i % 15 == 0:
+            face = face_of(f) or face
+        x = f.astype(np.float32) / 255
+        ctx = {"face": face}  # one per frame, shared by the stages (denoise publishes sigma)
+        c0 = time.process_time()
+        for s in stages:
+            x = s(x, ctx)
+        t_cpu += time.process_time() - c0
+        out = (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)
+        y = out @ LUMA
+        if prev_y is not None:
+            noise.append(frame_noise(prev_y, y))
+        prev_y = y
+        tiles.append(cv2.resize(out, TILE, interpolation=cv2.INTER_AREA))
+    lum = out @ LUMA
+    m = {"caption": caption, "clip": clip, "frames": len(frames),
+         "cpu_s_per_frame": round(t_cpu / len(frames), 2),
+         "temporal_noise_dn": round(float(np.mean(noise)), 2),
+         "clipped_hi_pct": round(float((out.max(axis=2) >= 254).mean() * 100), 2),
+         "p1_p50_p99": [round(float(v), 1) for v in np.percentile(lum[::4, ::4], (1, 50, 99))]}
+    if face:
+        fx, fy, fw, fh = face
+        m["face"] = face
+        m["face_luma"] = round(float(lum[fy + fh // 5: fy + 4 * fh // 5, fx + fw // 5: fx + 4 * fw // 5].mean()), 1)
+    return out, tiles, m
+
+
+def label(img, text, sub=""):
+    for t, org, scale in ((text, (12, 30), 0.8), (sub, (12, 58), 0.55)):
+        if t:
+            cv2.putText(img, t, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(img, t, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 1, cv2.LINE_AA)
+    return img
+
+
+def grid(imgs, cols):
+    h, w = imgs[0].shape[:2]
+    rows = -(-len(imgs) // cols)
+    sheet = np.zeros((rows * h, cols * w, 3), np.uint8)
+    for i, im in enumerate(imgs):
+        r, c = divmod(i, cols)
+        sheet[r * h:(r + 1) * h, c * w:(c + 1) * w] = im
+    return sheet
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("take", nargs="?", type=Path)
+    ap.add_argument("--frames", type=int, default=45)
+    ap.add_argument("--start", type=int, default=5)
+    ap.add_argument("--only")
+    ap.add_argument("--clip", help="feed processing chains from this configuration (outputs named name@clip)")
+    ap.add_argument("--sheet", help="comma list: build pick_* sheets from just these outputs")
+    a = ap.parse_args()
+    take = a.take or sorted(p for p in CLIPS.iterdir() if p.is_dir() and p.name[0].isdigit())[-1]
+    out_dir = SAMPLES / take.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    names = a.only.split(",") if a.only else list(CHAINS)
+
+    for name in names:
+        key = f"{name}@{a.clip}" if a.clip and CHAINS[name][1] else name
+        try:
+            out, tiles, m = run_chain(name, take, a.start, a.frames, a.clip)
+        except (ImportError, KeyError, FileNotFoundError) as e:
+            print(f"{key}: skipped ({e})", file=sys.stderr)
+            continue
+        cv2.imwrite(str(out_dir / f"{key}.png"), cv2.cvtColor(out, cv2.COLOR_RGB2BGR))
+        np.save(out_dir / f"{key}.tiles.npy", np.stack(tiles))
+        (out_dir / f"{key}.json").write_text(json.dumps(m))
+        print(f"{key}: {m}", file=sys.stderr)
+
+    # sheets from everything rendered so far for this take (lets --only/--clip fill in chains)
+    done = sorted(p.stem for p in out_dir.glob("*.json") if p.stem != "summary")
+    prefix = ""
+    if a.sheet:
+        done, prefix = [n for n in a.sheet.split(",") if n in done], "pick_"
+    metas = {n: json.loads((out_dir / f"{n}.json").read_text()) for n in done}
+    fulls = {n: cv2.cvtColor(cv2.imread(str(out_dir / f"{n}.png")), cv2.COLOR_BGR2RGB) for n in done}
+
+    def sub(n):
+        m = metas[n]
+        return f"face {m.get('face_luma', '-')}  noise {m['temporal_noise_dn']}  clip {m['clipped_hi_pct']}%"
+
+    still = grid([label(cv2.resize(fulls[n], TILE, interpolation=cv2.INTER_AREA), n, sub(n)) for n in done], 3)
+    cv2.imwrite(str(out_dir / f"{prefix}grid.png"), cv2.cvtColor(still, cv2.COLOR_RGB2BGR))
+
+    crops = []
+    for n in done:
+        fx, fy, fw, fh = metas[n].get("face") or (W // 2 - 200, H // 2 - 200, 400, 400)
+        cx, cy, half = fx + fw // 2, fy + fh // 2, 240
+        x0, y0 = int(np.clip(cx - half, 0, W - 2 * half)), int(np.clip(cy - half, 0, H - 2 * half))
+        crops.append(label(fulls[n][y0:y0 + 2 * half, x0:x0 + 2 * half].copy(), n, sub(n)))
+    cv2.imwrite(str(out_dir / f"{prefix}face.png"), cv2.cvtColor(grid(crops, 3), cv2.COLOR_RGB2BGR))
+
+    seqs = {n: np.load(out_dir / f"{n}.tiles.npy") for n in done}
+    nf = min(len(s) for s in seqs.values())
+    vid = subprocess.Popen(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo",
+                            "-pix_fmt", "rgb24", "-s", f"{TILE[0] * 3}x{TILE[1] * (-(-len(done) // 3))}",
+                            "-r", "30", "-i", "-", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+                            str(out_dir / f"{prefix}grid.mp4")], stdin=subprocess.PIPE)
+    for i in range(nf):
+        vid.stdin.write(grid([label(seqs[n][i].copy(), n) for n in done], 3).tobytes())
+    vid.stdin.close()
+    vid.wait()
+    (out_dir / f"{prefix}summary.json").write_text(json.dumps(metas, indent=1))
+    print(json.dumps(metas, indent=1))
+    print(out_dir)
+
+
+if __name__ == "__main__":
+    main()

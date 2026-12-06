@@ -1,0 +1,213 @@
+//! `PreChain`: `AdaptiveDenoise` (bench/chains.py) per frame, plus the NPU inputs.
+
+use crate::calib::{Calib, HIST_BYTES, band_results};
+use crate::stages::{
+    Analysis224, BandStats, Deblock, FACE_BYTES, FaceLuma, Flow, FlowWarp, MctfClean, RGB224_BYTES, Sigma,
+};
+use anyhow::{Result, ensure};
+use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, Timestamps};
+
+/// Word slots of the scalar buffer the shaders write and read.
+const SIGMA_DEBLOCK: u32 = 0; // + 1: the deblock threshold t
+const SIGMA_PUBLISHED: u32 = 2; // + 1: unused threshold
+
+/// One frame's pre-chain results. Valid until the next `run`.
+pub struct PreOut<'a> {
+    /// Pre-chain output, unclipped (Rgba16f).
+    pub image: &'a Image,
+    /// 224 * 224 * 3 u8 HWC: the backbone input.
+    pub rgb224: &'a [u8],
+    /// 640 * 360 u8: the stretched face-detection input, from the decoded input.
+    pub face_luma: &'a [u8],
+    /// sigma_med after this frame's calibration (the first frame: the deblock sigma).
+    pub sigma: f32,
+}
+
+/// The pre-chain: owns the calibration state, the history (MCTF blend before the guided clean, deblocked y and
+/// y8, double-buffered so nothing is copied) and every intermediate image.
+///
+/// Per frame, two submissions: deblock, face luma, flow, warp and band statistics; then, after the CPU calibration
+/// update from the band histograms, MCTF, guided clean and the 224² backbone input. The first frame (after `new`
+/// or `reset`) only deblocks and returns x.
+pub struct PreChain {
+    w: u32,
+    h: u32,
+    deblock: Deblock,
+    sigma_st: Sigma,
+    flow: Flow,
+    warp: FlowWarp,
+    bands: BandStats,
+    mctf: MctfClean,
+    an224: Analysis224,
+    face: FaceLuma,
+
+    calib: Calib,
+    first: bool,
+    /// Index of this frame's slot in the double-buffered history images; the other one is the history.
+    cur: usize,
+    y: [Image; 2],
+    y8: [Image; 2],
+    blend: [Image; 2],
+    x: Image,
+    flow_img: Image,
+    warped_y: Image,
+    d: Image,
+    w_img: Image,
+    pre: Image,
+    scal: Buffer,
+    hist: Buffer,
+    rgb224: Buffer,
+    face_luma: Buffer,
+
+    deblock_sigma: f32,
+    deblock_t: f32,
+    ts: [Option<Timestamps>; 2],
+}
+
+impl PreChain {
+    /// A 1920x1080 pre-chain (the face-detection input needs exactly 3x 640x360).
+    pub fn new(gpu: &Gpu) -> Result<PreChain> {
+        PreChain::with_size(gpu, 1920, 1080)
+    }
+
+    fn with_size(gpu: &Gpu, w: u32, h: u32) -> Result<PreChain> {
+        let img = |f: Fmt| gpu.image(w, h, f);
+        let half = || gpu.image(w / 2, h / 2, Fmt::R8u);
+        let (fw, fh) = Flow::output_size(w, h);
+        Ok(PreChain {
+            w,
+            h,
+            deblock: Deblock::new(gpu, w, h)?,
+            sigma_st: Sigma::new(gpu, w, h)?,
+            flow: Flow::new(gpu, w, h)?,
+            warp: FlowWarp::new(gpu, w, h)?,
+            bands: BandStats::new(gpu, w, h)?,
+            mctf: MctfClean::new(gpu, w, h)?,
+            an224: Analysis224::new(gpu)?,
+            face: FaceLuma::new(gpu)?,
+            calib: Calib::default(),
+            first: true,
+            cur: 0,
+            y: [img(Fmt::R32f)?, img(Fmt::R32f)?],
+            y8: [half()?, half()?],
+            blend: [img(Fmt::Rgba16f)?, img(Fmt::Rgba16f)?],
+            x: img(Fmt::Rgba16f)?,
+            flow_img: gpu.image(fw, fh, Fmt::Rg32f)?,
+            warped_y: img(Fmt::R32f)?,
+            d: img(Fmt::R16f)?,
+            w_img: img(Fmt::R16f)?,
+            pre: img(Fmt::Rgba16f)?,
+            scal: gpu.buffer(16, Mem::Readback)?,
+            hist: gpu.buffer(HIST_BYTES, Mem::Readback)?,
+            rgb224: gpu.buffer(RGB224_BYTES, Mem::Readback)?,
+            face_luma: gpu.buffer(FACE_BYTES, Mem::Readback)?,
+            deblock_sigma: 0.0,
+            deblock_t: 0.0,
+            ts: [None, None],
+        })
+    }
+
+    /// Back to the initial state: the next frame is a first frame, the calibration starts over.
+    pub fn reset(&mut self) {
+        self.calib = Calib::default();
+        self.first = true;
+    }
+
+    pub fn run(&mut self, gpu: &Gpu, input: &Image) -> Result<PreOut<'_>> {
+        ensure!(
+            input.width() == self.w && input.height() == self.h && input.format() == Fmt::Rgba16f,
+            "PreChain input: {}x{} {:?}, expected {}x{} Rgba16f",
+            input.width(),
+            input.height(),
+            input.format(),
+            self.w,
+            self.h
+        );
+        let (c, p) = (self.cur, self.cur ^ 1);
+        let first = self.first;
+        // The first frame's x is its own history (prev_out = x): write it straight into the history slot.
+        let x = if first { &self.blend[c] } else { &self.x };
+
+        let mut cmd = gpu.begin()?;
+        cmd.timestamp("start");
+        self.sigma_st.input(&mut cmd, input, &self.calib.nlf, &self.scal, SIGMA_DEBLOCK)?;
+        cmd.timestamp("sigma");
+        self.deblock.record(&mut cmd, input, &self.scal, SIGMA_DEBLOCK + 1, &self.y[c], x, &self.y8[c])?;
+        cmd.timestamp("deblock");
+        self.face.record(&mut cmd, input, &self.face_luma)?;
+        cmd.timestamp("face_luma");
+        if first {
+            self.an224.record(&mut cmd, x, &self.rgb224)?;
+            cmd.timestamp("analysis224");
+            self.ts = [Some(cmd.submit_wait()?), None];
+            let (sigma, t) = self.read_scalar(SIGMA_DEBLOCK);
+            (self.deblock_sigma, self.deblock_t) = (sigma, t);
+            self.first = false;
+            self.cur = p;
+            return Ok(PreOut {
+                image: &self.blend[c],
+                rgb224: self.rgb224.mapped(),
+                face_luma: self.face_luma.mapped(),
+                sigma,
+            });
+        }
+        self.flow.record(&mut cmd, &self.y8[c], &self.y8[p], &self.flow_img)?;
+        cmd.timestamp("flow");
+        self.warp.record(&mut cmd, &self.blend[p], &self.y[p], &self.y[c], &self.flow_img, &self.warped_y, &self.d)?;
+        cmd.timestamp("flow_warp");
+        self.bands.record(&mut cmd, &self.y[c], &self.warped_y, &self.d, &self.hist)?;
+        cmd.timestamp("band_stats");
+        let t1 = cmd.submit_wait()?;
+
+        let bands = band_results(self.hist.mapped());
+        self.calib.update(&bands);
+        (self.deblock_sigma, self.deblock_t) = self.read_scalar(SIGMA_DEBLOCK);
+
+        let mut cmd = gpu.begin()?;
+        cmd.timestamp("start");
+        self.sigma_st.luma(&mut cmd, &self.y[c], &self.calib.nlf, &self.scal, SIGMA_PUBLISHED)?;
+        cmd.timestamp("sigma");
+        self.mctf.record(
+            &mut cmd,
+            &self.x,
+            &self.y[c],
+            &self.blend[p],
+            &self.flow_img,
+            &self.d,
+            &self.calib.rej,
+            &self.scal,
+            SIGMA_PUBLISHED,
+            &self.blend[c],
+            &self.w_img,
+            &self.pre,
+        )?;
+        cmd.timestamp("guided_out");
+        self.an224.record(&mut cmd, &self.pre, &self.rgb224)?;
+        cmd.timestamp("analysis224");
+        self.ts = [Some(t1), Some(cmd.submit_wait()?)];
+        let sigma = self.read_scalar(SIGMA_PUBLISHED).0;
+        self.cur = p;
+        Ok(PreOut { image: &self.pre, rgb224: self.rgb224.mapped(), face_luma: self.face_luma.mapped(), sigma })
+    }
+
+    fn read_scalar(&mut self, slot: u32) -> (f32, f32) {
+        let m = self.scal.mapped();
+        let at = |i: usize| f32::from_le_bytes(m[4 * i..4 * i + 4].try_into().unwrap());
+        (at(slot as usize), at(slot as usize + 1))
+    }
+
+    /// The calibration state after the last frame.
+    pub fn calib(&self) -> &Calib {
+        &self.calib
+    }
+
+    /// The deblock sigma_med (NLF before the last frame's calibration) and threshold t of the last frame.
+    pub fn deblock_sigma_t(&self) -> (f32, f32) {
+        (self.deblock_sigma, self.deblock_t)
+    }
+
+    /// GPU timestamps of the last frame's submissions (the first frame has one).
+    pub fn timestamps(&self) -> &[Option<Timestamps>; 2] {
+        &self.ts
+    }
+}
