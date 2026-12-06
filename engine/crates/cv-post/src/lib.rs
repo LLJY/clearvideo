@@ -254,8 +254,8 @@ impl PostChain {
         let t = cmd.submit_wait()?;
         if let Some(build) = mask {
             self.facetone.mask_built(build);
+            self.timings.face_mask = t[1].1 - t[0].1;
         }
-        self.timings.face_mask = t[1].1 - t[0].1;
         self.timings.svdlut = t[2].1 - t[1].1;
         self.timings.face_stat = t[3].1 - t[2].1;
         self.timings.anchor_pct = t[4].1 - t[3].1;

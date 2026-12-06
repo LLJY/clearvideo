@@ -264,7 +264,8 @@ def detect_face(gray):
     x0, y0 = max(0.0, cx - bw / 2), max(0.0, cy - bh / 2)
     x1, y1 = min(w, cx + bw / 2), min(h, cy + bh / 2)
     k = W / w
-    return (int(x0 * k), int(y0 * k), int((x1 - x0) * k), int((y1 - y0) * k)), round(score, 3)
+    b = (int(x0 * k), int(y0 * k), int((x1 - x0) * k), int((y1 - y0) * k))
+    return (b if b[2] > 0 and b[3] > 0 else None), round(score, 3)  # an empty box is no face, as the engine's decode
 
 
 def roi_experiment():
