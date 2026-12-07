@@ -1,7 +1,10 @@
-//! The log-binned histogram FaceStat and LumaPercentile read back (`hist_bin` in shaders/common.glsl).
+//! The log-binned luma histogram the engine's GPU percentiles read back (FaceStat, LumaPercentile in cv-post, the scene
+//! p95 of cv-pre): 8192 bins, 512 per octave from 2^-16 up to 1 (0.14 % wide: a value in [0, 1] is resolved to 0.07 %,
+//! values >= 1 land in the last bin), and numpy's linear-method quantile of it. The shaders bin with `hist_bin` (cv-post
+//! `shaders/common.glsl`, cv-pre `shaders/hist.glsl`: the same three constants and formula as `bin` in the tests).
 
+use crate::{Buffer, Gpu, Mem};
 use anyhow::Result;
-use cv_gpu::{Buffer, Gpu, Mem};
 
 const BINS: usize = 8192;
 const PER_OCTAVE: f64 = 512.0;
@@ -9,7 +12,7 @@ const MIN_LOG2: f64 = -16.0;
 
 /// A `BINS`-entry u32 histogram the shaders fill with atomics straight in a `Readback` buffer. It is zero between
 /// frames: `take_quantile` clears it after reading.
-pub(crate) struct Hist {
+pub struct Hist {
     buf: Buffer,
 }
 

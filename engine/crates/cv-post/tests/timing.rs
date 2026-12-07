@@ -26,6 +26,7 @@ fn post_chain_gpu_ms() {
         bias: [bias[f * 3], bias[f * 3 + 1], bias[f * 3 + 2]],
         face: Some(face),
         sigma: g.f64s("sigma")[f] as f32,
+        scene_p95: g.f64s("scene_p95")[f] as f32,
     };
     for _ in 0..WARMUP {
         chain.run(&gpu, &input, &p).unwrap();

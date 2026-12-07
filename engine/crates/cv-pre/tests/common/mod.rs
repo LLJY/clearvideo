@@ -8,7 +8,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-pub const TAKES: [&str; 3] = ["20261206-143831", "20261206-145214", "empty-window"];
+/// The golden takes; the last is the lights-off one (the flow gate and the face fade are exercised there).
+pub const TAKES: [&str; 4] = ["20261206-143831", "20261206-145214", "empty-window", "dark-20261208-015240"];
 pub const W: u32 = 1920;
 pub const H: u32 = 1080;
 /// The denoise look fixtures (`bench/golden.py --look denoise=-2 --frames 20`, and `denoise=2`): one take each.

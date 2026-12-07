@@ -58,6 +58,12 @@ pub struct Timings<'a> {
 pub struct Scalars {
     /// The pre-chain's published sigma_med (the post-chain's sharpen input).
     pub sigma: f32,
+    /// The scene's brightness this frame: np.percentile(y[::8, ::8], 95) of the pre-chain's deblocked sRGB luma.
+    pub scene_p95: f32,
+    /// The face lift's fade for it (1 in a lit scene, 0 in a near-black one) and the largest face gain that leaves
+    /// (the look's `face_max_gain` at fade 1, no lift at 0).
+    pub face_fade: f64,
+    pub face_max_gain: f64,
     /// sigma_med and threshold of this frame's deblock.
     pub deblock_sigma: f32,
     pub deblock_t: f32,
@@ -161,6 +167,9 @@ impl Pipeline {
         let calib = e.pre.calib();
         Some(Scalars {
             sigma: e.sigma,
+            scene_p95: e.scene_p95,
+            face_fade: e.post.face_fade(),
+            face_max_gain: e.post.face_max_gain(),
             deblock_sigma,
             deblock_t,
             nlf: calib.nlf,
@@ -190,6 +199,7 @@ struct Enhance {
     /// tables stay the last good ones for an NPU outage.
     tables: bool,
     sigma: f32,
+    scene_p95: f32,
     face_used: Option<[u32; 4]>,
     detection: Option<Option<f32>>,
     backbone_ms: Option<f32>,
@@ -207,6 +217,7 @@ impl Enhance {
             face: FaceTrack::default(),
             tables: false,
             sigma: 0.0,
+            scene_p95: 1.0,
             face_used: None,
             detection: None,
             backbone_ms: None,
@@ -231,10 +242,11 @@ impl Enhance {
             self.backbone_ms = Some(ms);
         }
         self.sigma = pre.sigma;
+        self.scene_p95 = pre.scene_p95;
         self.face_used = self.face.current();
         self.face.advance();
         let (gtab, ltab, bias) = self.svdlut.tables();
-        let params = PostParams { gtab, ltab, bias, face: self.face_used, sigma: pre.sigma };
+        let params = PostParams { gtab, ltab, bias, face: self.face_used, sigma: pre.sigma, scene_p95: pre.scene_p95 };
         self.post.run(gpu, pre.image, &params)
     }
 }

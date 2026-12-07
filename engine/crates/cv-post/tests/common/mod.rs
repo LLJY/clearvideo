@@ -8,6 +8,8 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 pub const TAKES: [&str; 3] = ["20261206-143831", "20261206-145214", "empty-window"];
+/// The lights-off take: its golden fixtures hold a faded-out face lift (`bench/golden.py`: the scene p95 is below 0.15).
+pub const DARK: &str = "dark-20261208-015240";
 
 pub struct Golden {
     pub take: &'static str,

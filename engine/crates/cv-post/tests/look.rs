@@ -8,7 +8,7 @@ use common::{Golden, opt, psnr};
 use cv_gpu::{Gpu, download_rgb, upload_rgb};
 use cv_post::{
     FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain, PostParams, PostState, ShadowToe,
-    Sharpen, SvdlutApply, WIDTH,
+    Sharpen, SvdlutApply, WIDTH, face_fade,
 };
 
 const TAKE: &str = "20261206-145214";
@@ -106,14 +106,14 @@ fn look_chain_matches_golden() {
     chain.set_look(&fixture_look(&g));
     let (gt, lt, bi) = (g.f32s("gtab"), g.f32s("ltab"), g.f32s("bias"));
     let (lg0, bp0, ex0) = (g.f64s("log_gain_before"), g.f64s("toe_bp_before"), g.f64s("anchor_k_before"));
-    let sigma = g.f64s("sigma");
+    let (sigma, scene) = (g.f64s("sigma"), g.f64s("scene_p95"));
     let faces = g.faces();
     let mut worst = f64::INFINITY;
     for &f in &g.spatial {
         let (gtab, ltab, bias) = frame_tables(&gt, &lt, &bi, f);
         let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
         chain.set_state(PostState { log_gain: opt(lg0[f]), bp: opt(bp0[f]), exposure: opt(ex0[f]) });
-        let p = PostParams { gtab, ltab, bias, face: faces[f], sigma: sigma[f] as f32 };
+        let p = PostParams { gtab, ltab, bias, face: faces[f], sigma: sigma[f] as f32, scene_p95: scene[f] as f32 };
         let out = chain.run(&gpu, &input, &p).unwrap();
         let db = psnr(&download_rgb(&gpu, out).unwrap(), &g.spatial(f, "final"));
         println!("f{f}: chain {db:.2} dB");
@@ -132,6 +132,7 @@ fn look_ema_reproduces_golden() {
     let (median, pct) = (g.f64s("face_core_median"), g.f64s("toe_pct"));
     let (lg, bp, toe_b) = (g.f64s("log_gain_after"), g.f64s("toe_bp_after"), g.f64s("toe_b"));
     let (p95, exposure, k_raw) = (g.f64s("anchor_p95"), g.f64s("anchor_k_after"), g.f64s("anchor_k_raw"));
+    let scene = g.f64s("scene_p95");
     let faces = g.faces();
     let mut s = PostState::default();
     let (mut d_k, mut d_lg) = (0.0f64, 0.0f64);
@@ -140,7 +141,7 @@ fn look_ema_reproduces_golden() {
         let e = (k as f64 - exposure[i]).abs();
         assert!(e <= 1e-6, "frame {i}: exposure {k} vs golden {} (raw {})", exposure[i], k_raw[i]);
         d_k = d_k.max(e);
-        let gain = s.face_step_with(&look, faces[i].map(|_| median[i] as f32));
+        let gain = s.face_step_with(&look, faces[i].map(|_| median[i] as f32), face_fade(scene[i] as f32));
         assert_eq!(gain.is_some(), faces[i].is_some(), "frame {i}: face pass-through");
         assert_eq!(s.log_gain.is_some(), !lg[i].is_nan(), "frame {i}: log gain initialization");
         if let Some(v) = s.log_gain {
@@ -168,7 +169,14 @@ fn set_look_keeps_the_ema_state_and_the_ramp() {
     let (gt, lt, bi) = (g.f32s("gtab"), g.f32s("ltab"), g.f32s("bias"));
     let (gtab, ltab, bias) = frame_tables(&gt, &lt, &bi, f);
     let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
-    let p = PostParams { gtab, ltab, bias, face: g.faces()[f], sigma: g.f64s("sigma")[f] as f32 };
+    let p = PostParams {
+        gtab,
+        ltab,
+        bias,
+        face: g.faces()[f],
+        sigma: g.f64s("sigma")[f] as f32,
+        scene_p95: g.f64s("scene_p95")[f] as f32,
+    };
     let mut chain = PostChain::new(&gpu).unwrap();
     chain.set_state(PostState { log_gain: Some(0.5), bp: Some(0.1), exposure: Some(0.8) });
     chain.set_look(&look);

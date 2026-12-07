@@ -12,6 +12,13 @@ use cv_gpu::{Decoder, Gpu, Rgb8Out, download_rgb};
 use cv_pre::{DenoiseParams, FACE_BYTES, PreChain, RGB224_BYTES};
 
 const WARMUP: usize = 5;
+/// The scene p95 differs from the golden's by the decoder's difference (VA-API vs ffmpeg: about 1 DN of luma, 0.004
+/// in sRGB [0, 1]); the stage test compares it to 0.2 % on the golden luma itself.
+const SCENE_P95_TOL: f64 = 0.005;
+/// Below this golden mean noise (DN) the output's frame-to-frame difference is a few flipped u8 levels (the
+/// lights-off take: 0.04 DN, bimodal 0.7x / 1.25x of the golden from frame to frame at an unchanged mean): the
+/// per-frame ratio is then not a measurement, and the mean (within 20 %) is what is compared.
+const PER_FRAME_MIN_NOISE: f64 = 0.1;
 const GHOST_TAKE: &str = "20261206-145214";
 const GHOST_FRAMES: std::ops::Range<usize> = 50..60;
 
@@ -40,11 +47,12 @@ fn pre_chain_on_takes() {
         chain.reset();
         chain.set_denoise(look);
         let (nlf_a, rej_a, sigma) = (g.f32s("nlf_after"), g.f32s("rej_after"), g.f64s("sigma"));
+        let scene = g.f64s("scene_p95");
         let (an_u8, det) = (g.u8s("an224_u8"), g.u8s("det_luma"));
         let golden_noise = g.f64s("pre_noise");
         let mut noise = Vec::new();
         let mut prev: Option<Vec<u8>> = None;
-        let (mut worst_nlf, mut worst_rej, mut worst_sigma) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut worst_nlf, mut worst_rej, mut worst_sigma, mut worst_scene) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let (mut an_max, mut face_max) = (0u8, 0u8);
         let mut stage_ms: Vec<(&'static str, f64)> = Vec::new();
         let mut timed = 0usize;
@@ -59,6 +67,12 @@ fn pre_chain_on_takes() {
                 failures.push(format!("{take} f{i:02}: published sigma {} vs golden {}", out.sigma, sigma[i]));
             }
             worst_sigma = worst_sigma.max(rs);
+            // the scene p95 (the face lift's fade input)
+            let ps = (out.scene_p95 as f64 - scene[i]).abs();
+            if !(0.0..=SCENE_P95_TOL).contains(&ps) {
+                failures.push(format!("{take} f{i:02}: scene p95 {} vs golden {}", out.scene_p95, scene[i]));
+            }
+            worst_scene = worst_scene.max(ps);
             if g.spatial.contains(&i) {
                 let p = psnr(&download_rgb(&gpu, out.image).unwrap(), &g.sp(i, "pre"));
                 if p.is_nan() {
@@ -107,7 +121,9 @@ fn pre_chain_on_takes() {
         // every consecutive pair: noise[k] is frame_noise(k, k + 1), as golden pre_noise[k]
         let ratios: Vec<f64> = noise.iter().zip(&golden_noise).map(|(a, b)| a / b).collect();
         for (k, &r) in ratios.iter().enumerate() {
-            if !(0.8..=1.2).contains(&r) {
+            if golden_noise.iter().sum::<f64>() / golden_noise.len() as f64 >= PER_FRAME_MIN_NOISE
+                && !(0.8..=1.2).contains(&r)
+            {
                 failures.push(format!(
                     "{take} f{k:02}->f{:02}: noise {:.4} DN vs golden {:.4} DN (ratio {r:.3})",
                     k + 1,
@@ -125,10 +141,11 @@ fn pre_chain_on_takes() {
             (mn / gn - 1.0) * 100.0
         );
         println!(
-            "  after frame 10: nlf within {:.2} %, rej within {:.2} % of golden; published sigma within {:.2} % (all frames)",
+            "  after frame 10: nlf within {:.2} %, rej within {:.2} % of golden; published sigma within {:.2} %, scene p95 within {:.4} abs (all frames)",
             worst_nlf * 100.0,
             worst_rej * 100.0,
-            worst_sigma * 100.0
+            worst_sigma * 100.0,
+            worst_scene
         );
         println!("  PSNR vs golden pre: {}", spatial.join(", "));
         println!("  decoded input (VA-API vs ffmpeg): Analysis224 max abs {an_max}, FaceLuma max abs {face_max}");

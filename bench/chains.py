@@ -162,15 +162,22 @@ class SpatialClean:
         return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
 
 
+def smoothstep(t):
+    """t*t*(3 - 2t) with t clipped to [0, 1]."""
+    t = min(max(t, 0.0), 1.0)
+    return t * t * (3 - 2 * t)
+
+
 class FaceTone:
     """Face-priority exposure in linear light: a gain that brings the face to a
     skin target, applied fully on the face and partly on the rest (feathered),
     with a shoulder that only compresses what the gain pushed up, so existing
     highlights are left as they are. The gain is smoothed over time."""
 
-    def __init__(self, target=0.47, max_gain=2.0, min_gain=1 / 1.5, global_share=0.3, ema=0.85):
+    def __init__(self, target=0.47, max_gain=2.0, min_gain=1 / 1.5, global_share=0.3, ema=0.85, fade=None):
         self.target_lin = float(to_lin(np.float32(target)))
         self.max_gain, self.min_gain, self.global_share, self.ema = max_gain, min_gain, global_share, ema
+        self.fade = fade  # (s0, s1): the largest gain fades out as ctx["scene_p95"] falls from s1 to s0; None: never
         self.log_gain = None
 
     def __call__(self, x, ctx):
@@ -179,16 +186,26 @@ class FaceTone:
         face = ctx.get("face")
         if taps is not None:
             taps["face_log_gain_before"] = taps["face_log_gain_after"] = self.log_gain
+        fade = 1.0
+        max_gain = self.max_gain
+        if self.fade is not None:
+            # a very dark scene: the lift (and the toe after it) would only glow around the head; no lift at fade 0
+            if ctx.get("scene_p95") is not None:
+                fade = smoothstep((ctx["scene_p95"] - self.fade[0]) / (self.fade[1] - self.fade[0]))
+            max_gain = math.exp(math.log(self.max_gain) * fade)
+        if taps is not None:
+            taps["face_fade"] = fade
         if face is None:
             return x
         fx, fy, fw, fh = face
         core = lin[fy + fh // 5: fy + 4 * fh // 5, fx + fw // 5: fx + 4 * fw // 5] @ LUMA
         med = float(np.median(core))
-        g = np.log(np.clip(self.target_lin / max(med, 1e-4), self.min_gain, self.max_gain))
+        g = np.log(np.clip(self.target_lin / max(med, 1e-4), self.min_gain, max_gain))
         self.log_gain = g if self.log_gain is None else self.ema * self.log_gain + (1 - self.ema) * g
         if taps is not None:
             taps["face_core_median"] = med
             taps["face_log_gain_after"] = self.log_gain
+            taps["face_max_gain_eff"] = max_gain
         s = 8  # mask at 1/8 resolution
         m = np.zeros((H // s, W // s), np.float32)
         cv2.ellipse(m, ((fx + fw // 2) // s, (fy + fh // 2) // s), (int(fw * 0.9) // s, int(fh * 0.9) // s),
@@ -217,6 +234,9 @@ LOOK = {
     "denoise": ((0.70, 2.0, 0.25), (0.78, 2.5, 0.35), (0.85, 3.0, 0.45), (0.90, 3.5, 0.55), (0.93, 4.0, 0.60)),
 }
 ANCHOR_FLOOR = 0.4  # the anchor never darkens by more than this factor (cannot bind at the default target)
+FACE_FADE_P95 = (0.15, 0.40)  # MafTone's face lift fades out as the pre-chain's scene p95 (sRGB luma) falls through this range
+FLOW_GATE_K = 3.0  # AdaptiveDenoise keeps a flow vector only where the motion explains the patch better than chance by this many sigma
+FLOW_GATE_SCALE = 0.7  # the noise sigma of the 480x270 luma over the NLF (the camera's, at 1080p), measured on the dark take
 
 
 def look_value(look, key):
@@ -267,7 +287,8 @@ class MafTone:
         self.target, self.sat = p["anchor_target"], p["saturation"]
         self.k = None
         self.warm = None if p["warmth_gains"] == [1.0, 1.0, 1.0] else np.array(p["warmth_gains"], np.float32)
-        self.face = FaceTone(target=p["face_target"], max_gain=p["face_max_gain"], min_gain=1.0, global_share=0.0)
+        self.face = FaceTone(target=p["face_target"], max_gain=p["face_max_gain"], min_gain=1.0, global_share=0.0,
+                             fade=FACE_FADE_P95)
 
     def __call__(self, x, ctx):
         lin = to_lin(x)
@@ -365,6 +386,8 @@ class AdaptiveDenoise:
         self.a_max = p["a_max"] if a_max is None else a_max
         self.eps_k, self.blend, self.c, self.ema = p["eps_k"], p["blend"], c, ema
         self.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        self.gate_grid = np.meshgrid(np.arange(W // 4, dtype=np.float32), np.arange(H // 4, dtype=np.float32))
+        self.flow_keep = None
         self.grid = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
         self.nlf = np.full(8, 0.006, np.float32)   # sigma of one frame, per luma band
         self.rej = np.full(8, 0.006, np.float32)   # static-mode scale of the rejection statistic
@@ -374,6 +397,26 @@ class AdaptiveDenoise:
     def _warp(self, img, flow):
         return cv2.remap(img, self.grid[0] + flow[..., 0], self.grid[1] + flow[..., 1],
                          cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+    def _flow(self, y8, prev_y8):
+        """The optical flow the MCTF warps with (960x540 pixel units, current -> previous): DIS-medium, each vector kept
+        only where it explains the frame clearly better than chance. DIS follows the camera's blotchy noise on still
+        areas (0.30 px median on a static wall, in the dark) and the MCTF would drag the grain along it. At 480x270
+        (c, p: the 2x2 means of y8 and prev_y8 in DN; f: the flow there, in that level's pixels; pw: p remapped by f):
+        z = (SSD8x8(c - p) - SSD8x8(c - pw)) / (0.177 * 2 sigma^2), kept where z > FLOW_GATE_K. 0.177 = sqrt(2/64) is the
+        std of the mean of 64 squared differences of variance 2 sigma^2; sigma (DN) = FLOW_GATE_SCALE x the NLF at the
+        patch's level, the NLF before this frame's calibration. Sets `flow_keep`, the kept mask (480x270)."""
+        raw = self.dis.calc(y8, prev_y8, None)
+        h, w = y8.shape
+        c, p = (a.astype(np.float32).reshape(h // 2, 2, w // 2, 2).mean((1, 3)) for a in (y8, prev_y8))
+        f = cv2.resize(raw, (W // 4, H // 4), interpolation=cv2.INTER_AREA) * 0.5
+        pw = cv2.remap(p, self.gate_grid[0] + f[..., 0], self.gate_grid[1] + f[..., 1], cv2.INTER_LINEAR,
+                       borderMode=cv2.BORDER_REPLICATE)
+        box = lambda a: cv2.boxFilter(a, -1, (8, 8), normalize=True, borderType=cv2.BORDER_REPLICATE)  # noqa: E731
+        ssd0, ssdf = box((c - p) ** 2), box((c - pw) ** 2)
+        sig = np.interp(box(c) / 255, self.BINS, self.nlf * 255 * FLOW_GATE_SCALE).astype(np.float32)
+        self.flow_keep = (ssd0 - ssdf) / (0.177 * 2 * sig ** 2) > FLOW_GATE_K
+        return raw * cv2.resize(self.flow_keep.astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST)[..., None]
 
     def _calibrate(self, y, dy_in, d_rej, taps=None):
         """Per-band robust update of the NLF (from the input difference) and of the
@@ -421,6 +464,7 @@ class AdaptiveDenoise:
         s_med = float(np.median(np.interp(y[::16, ::16], self.BINS, self.nlf)))
         t_deblock = max(3 * s_med, 0.01)
         deblock_luma(y, t_deblock)
+        ctx["scene_p95"] = float(np.percentile(y[::8, ::8], 95))  # the scene's brightness, for the face lift (MafTone)
         x = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
         y8 = cv2.resize((y * 255).astype(np.uint8), (W // 2, H // 2), interpolation=cv2.INTER_AREA)
         if taps is not None:
@@ -434,7 +478,7 @@ class AdaptiveDenoise:
             return x
         if taps is not None:
             taps.update(pre_prev_out=self.prev_out, pre_prev_y=self.prev_y, pre_prev_y8=self.prev_y8)
-        flow = cv2.resize(self.dis.calc(y8, self.prev_y8, None), (W, H)) * 2  # current -> previous
+        flow = cv2.resize(self._flow(y8, self.prev_y8), (W, H)) * 2  # current -> previous
         warped = self._warp(self.prev_out, flow)
         d = cv2.GaussianBlur(np.abs(warped @ LUMA - y), (7, 7), 0)
         warped_y = self._warp(self.prev_y, flow)
@@ -447,7 +491,8 @@ class AdaptiveDenoise:
         s_med = float(np.median(np.interp(y[::16, ::16], self.BINS, self.nlf)))
         ctx["sigma"] = s_med  # camera noise level, for later stages
         if taps is not None:
-            taps.update(pre_flow=flow, pre_warped=warped, pre_warped_y=warped_y, pre_d=d, pre_w=w, pre_mctf=out,
+            taps.update(pre_flow=flow, pre_flow_keep=float(self.flow_keep.mean()), pre_warped=warped,
+                        pre_warped_y=warped_y, pre_d=d, pre_w=w, pre_mctf=out,
                         pre_sigma=s_med)
             self._tap_state(taps, "after")
         o = cv2.cvtColor(out, cv2.COLOR_RGB2YCrCb)

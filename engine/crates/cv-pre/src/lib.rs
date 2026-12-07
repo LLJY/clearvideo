@@ -1,5 +1,5 @@
 //! ClearVideo pre-chain on Vulkan: the prototype's `AdaptiveDenoise` (bench/chains.py: deblock, noise-level
-//! calibration, optical flow, motion-compensated temporal filter, guided clean) plus the two NPU inputs, the 224²
+//! calibration, optical flow with its significance gate, motion-compensated temporal filter, guided clean) plus the two NPU inputs, the 224²
 //! backbone input from the pre output and the 640x360 face-detection luma from the decoded input.
 //!
 //! The stage structs record into a caller's `cv_gpu::Cmd` and keep no state; `PreChain` owns the state and
@@ -17,6 +17,6 @@ mod shaders {
 pub use calib::{BandResult, Calib, D_BINS, DY_BINS, HIST_BYTES, HIST_E, HIST_RANGE, MIN_FLAT, band_results};
 pub use chain::{PreChain, PreOut};
 pub use stages::{
-    Analysis224, BandStats, Deblock, DenoiseParams, FACE_BYTES, FACE_H, FACE_W, FaceLuma, Flow, FlowWarp, MctfClean,
-    RGB224_BYTES, Sigma,
+    Analysis224, BandStats, Deblock, DenoiseParams, FACE_BYTES, FACE_H, FACE_W, FLOW_GATE_K, FLOW_GATE_SCALE, FaceLuma,
+    Flow, FlowGate, FlowWarp, MctfClean, RGB224_BYTES, ScenePercentile, Sigma,
 };

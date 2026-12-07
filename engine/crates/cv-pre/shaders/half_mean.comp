@@ -1,0 +1,24 @@
+#version 450
+// FlowGate's half-resolution luma: the exact float 2x2 mean of the u8 flow input y8 (in DN, 0..255; the sum of four
+// integers over 4 is exact), the `c` / `p` of the gate. The flow pyramid's level 1 is the same mean but stored in
+// fp16 (rounded), which the gate cannot use.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform sampler2D y8;
+layout(binding = 1, r32f) uniform writeonly image2D half_y;
+
+layout(push_constant) uniform P {
+    uint w;   // destination size
+    uint h;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    float v = 0.0;
+    for (int k = 0; k < 4; k++) {
+        v += round(texelFetch(y8, 2 * p + ivec2(k & 1, k >> 1), 0).r * 255.0);
+    }
+    imageStore(half_y, p, vec4(0.25 * v));
+}

@@ -1,0 +1,118 @@
+#version 450
+// FlowGate: keeps a flow vector only where the motion explains the frame clearly better than chance
+// (chains.AdaptiveDenoise._flow), at the flow's resolution (480x270), one TxT tile of pixels per workgroup:
+//   c, p = the float 2x2 means of the current and previous y8 (DN); f = the flow; pw = p remapped by f (remap.glsl:
+//   cv2.remap INTER_LINEAR, BORDER_REPLICATE, as the warp)
+//   ssd0 = box8((c - p)^2), ssdf = box8((c - pw)^2), box8 = cv2.boxFilter 8x8, normalized, anchor at 4 (offsets
+//   -4..+3), BORDER_REPLICATE (the per-pixel values are taken at clamped coordinates, the sums over a halo)
+//   sig = np.interp(box8(c) / 255, BINS, pc.sig), pc.sig = nlf * 255 * 0.7 (the NLF before this frame's calibration)
+//   z = (ssd0 - ssdf) / (0.177 * 2 sig^2); the vector is kept where z > k, else zeroed
+// The output is the flow the prototype hands the warp: its 960x540 DIS flow times the keep mask expanded 480 -> 960 by
+// INTER_NEAREST, which the warp then upsamples bilinearly to 1080p. The engine's flow is the 480x270 field, standing in
+// for DIS's 960x540 by cv2.resize INTER_LINEAR (source (x + 0.5) / 2 - 0.5, edges repeat), in 960-pixel units (twice
+// the 480 values); each 960 pixel is zeroed when its parent cell (x / 2, y / 2) is rejected. Masking the 480x270 field
+// and upsampling it afterwards would give a boundary pixel half a vector from the kept side.
+// The input flow is only read, the gated flow is a separate image (a tile reads the neighbours' vectors for its halo and
+// for the bilinear upsample). The dispatch in stages.rs matches T.
+
+#include "common.glsl"
+
+#define T 16
+#define BOX 8
+#define LO 4                 // the window of pixel x is x - 4 .. x + 3
+#define SX (T + BOX - 1)     // the tile plus its halo
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0) uniform sampler2D flow;
+layout(binding = 1) uniform sampler2D prev;
+layout(binding = 2) uniform sampler2D cur;
+layout(binding = 3, rg32f) uniform writeonly image2D gated;   // 2w x 2h
+
+layout(push_constant) uniform P {
+    float sig[8];
+    uint w;   // the flow's size (c, p and the flow share it)
+    uint h;
+    float k;
+} pc;
+
+#include "remap.glsl"
+
+shared float s0[SX * SX];   // (c - p)^2
+shared float s1[SX * SX];   // (c - pw)^2
+shared float sc[SX * SX];   // c
+shared float r0[SX * T];    // row sums over the window, SX rows of T columns
+shared float r1[SX * T];
+shared float rc[SX * T];
+shared uint kept[T * T];    // the tile's keep mask
+
+void main() {
+    ivec2 o = ivec2(gl_WorkGroupID.xy) * T;
+    uint li = gl_LocalInvocationIndex;
+    int w = int(pc.w);
+    int h = int(pc.h);
+    for (uint i = li; i < SX * SX; i += 256u) {
+        ivec2 q = clamp(o + ivec2(i % SX, i / SX) - LO, ivec2(0), ivec2(w - 1, h - 1));
+        float c = texelFetch(cur, q, 0).r;
+        float p = texelFetch(prev, q, 0).r;
+        float pw = textureLod(prev, remap_uv(q), 0.0).r;
+        s0[i] = (c - p) * (c - p);
+        s1[i] = (c - pw) * (c - pw);
+        sc[i] = c;
+    }
+    barrier();
+    for (uint i = li; i < SX * T; i += 256u) {
+        uint r = i / T;
+        uint col = i % T;
+        float a = 0.0;
+        float b = 0.0;
+        float c = 0.0;
+        for (uint k = 0u; k < uint(BOX); k++) {
+            a += s0[r * SX + col + k];
+            b += s1[r * SX + col + k];
+            c += sc[r * SX + col + k];
+        }
+        r0[i] = a;
+        r1[i] = b;
+        rc[i] = c;
+    }
+    barrier();
+    for (uint i = li; i < T * T; i += 256u) {
+        ivec2 l = ivec2(i % T, i / T);
+        ivec2 p = o + l;
+        kept[i] = 0u;
+        if (p.x >= w || p.y >= h) continue;
+        float a = 0.0;
+        float b = 0.0;
+        float c = 0.0;
+        for (int k = 0; k < BOX; k++) {
+            a += r0[(l.y + k) * T + l.x];
+            b += r1[(l.y + k) * T + l.x];
+            c += rc[(l.y + k) * T + l.x];
+        }
+        float ssd0 = a * (1.0 / 64.0);
+        float ssdf = b * (1.0 / 64.0);
+        float lvl = (c * (1.0 / 64.0)) / 255.0;
+        float sg = interp8(lvl, pc.sig);
+        float z = (ssd0 - ssdf) / (0.177 * 2.0 * sg * sg);
+        kept[i] = z > pc.k ? 1u : 0u;
+    }
+    barrier();
+    for (uint i = li; i < 4u * T * T; i += 256u) {
+        ivec2 q = 2 * o + ivec2(i % (2u * T), i / (2u * T));   // the 960x540 pixel
+        if (q.x >= 2 * w || q.y >= 2 * h) continue;
+        ivec2 cell = (q >> 1) - o;
+        vec2 f = vec2(0.0);
+        if (kept[cell.y * T + cell.x] != 0u) {
+            // cv2.resize INTER_LINEAR 2x: the source position is q / 2 - 0.25, weights 0.25 / 0.75 (exact in fp32)
+            ivec2 lo = (q - 1) >> 1;                                  // floor(q / 2 - 0.25)
+            vec2 wt = vec2((q.x & 1) == 0 ? 0.75 : 0.25, (q.y & 1) == 0 ? 0.75 : 0.25);   // the upper neighbour's weight
+            ivec2 a0 = clamp(lo, ivec2(0), ivec2(w - 1, h - 1));
+            ivec2 a1 = clamp(lo + 1, ivec2(0), ivec2(w - 1, h - 1));
+            vec2 top = mix(texelFetch(flow, ivec2(a0.x, a0.y), 0).xy, texelFetch(flow, ivec2(a1.x, a0.y), 0).xy, wt.x);
+            vec2 bot = mix(texelFetch(flow, ivec2(a0.x, a1.y), 0).xy, texelFetch(flow, ivec2(a1.x, a1.y), 0).xy, wt.x);
+            f = 2.0 * mix(top, bot, wt.y);
+        }
+        imageStore(gated, q, vec4(f, 0.0, 0.0));
+    }
+}

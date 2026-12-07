@@ -67,7 +67,14 @@ fn steady_state_frames_do_not_allocate() {
     let mut ran = [false; 2]; // the toe, a mask rebuild
     let mut frame = |i: usize| {
         chain.set_look(&looks[(i / 6) % 2]);
-        let p = PostParams { gtab: &gtab, ltab: &ltab, bias: [0.05; 3], face: faces[(i / 4) % 3], sigma: 0.004 };
+        let p = PostParams {
+            gtab: &gtab,
+            ltab: &ltab,
+            bias: [0.05; 3],
+            face: faces[(i / 4) % 3],
+            sigma: 0.004,
+            scene_p95: 0.8,
+        };
         let out = chain.run(&gpu, &input, &p).unwrap();
         std::hint::black_box((out.width(), chain.state()));
         let t = chain.timings();

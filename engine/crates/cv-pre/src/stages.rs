@@ -5,8 +5,8 @@
 
 use crate::calib::{D_BINS, DY_BINS, HIST_BYTES, HIST_E, u_max};
 use crate::shaders;
-use anyhow::{Result, ensure};
-use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Image, Mem, Pipeline, Res, push_u32, spirv_words};
+use anyhow::{Context, Result, ensure};
+use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Hist, Image, Mem, Pipeline, Res, push_u32, spirv_words};
 
 const SI: Bind = Bind::StorageImage;
 const TX: Bind = Bind::SampledImage;
@@ -321,6 +321,127 @@ impl FlowWarp {
             [groups(w, 32), groups(h, 16), 1], // TW x TH of warp.comp
         );
         Ok(())
+    }
+}
+
+/// The flow significance gate's threshold (`chains.FLOW_GATE_K`: the SSD gain, in chance standard deviations, a vector
+/// must reach) and the noise scale (`chains.FLOW_GATE_SCALE`: sigma of the 480x270 luma over the camera's NLF, measured
+/// on the dark take). Constants of the engine, not of the look.
+pub const FLOW_GATE_K: f32 = 3.0;
+pub const FLOW_GATE_SCALE: f32 = 0.7;
+
+/// The flow significance gate (`chains.AdaptiveDenoise._flow`): the optical flow follows the camera's blotchy noise on
+/// still areas (DIS: 0.30 px median on a static wall in the dark), and the MCTF would drag the grain along it. A vector
+/// of `Flow`'s output (480x270, in that level's pixels) is kept only where, with c and p the float 2x2 means of the
+/// current and previous y8 (DN) and pw = p remapped by the flow, z = (SSD8x8(c - p) - SSD8x8(c - pw)) /
+/// (0.177 * 2 sigma^2) exceeds `FLOW_GATE_K`; sigma = `FLOW_GATE_SCALE` x the NLF at the patch's level (the NLF
+/// before this frame's calibration). Two passes: `record_half` (c, exact in fp32; keep it for the next frame's p) and
+/// `record` (the gate, into a separate gated flow: a tile reads its neighbours' vectors).
+///
+/// The gated flow is what the prototype's warp samples: DIS's 960x540 flow times the keep mask expanded 480 -> 960
+/// by INTER_NEAREST, upsampled bilinearly to 1080p. The engine's 480x270 field stands in for DIS's 960x540 output by
+/// a bilinear 2x upsample (cv2.resize INTER_LINEAR), so the gated flow is a 960x540 image (`FlowGate::output_size`,
+/// in 960-pixel units: twice the 480 values) in which every pixel whose parent 480 cell is rejected is zero, and
+/// `FlowWarp` / `MctfClean` upsample it to 1080p themselves. (Masking the 480x270 field and upsampling that gives
+/// the pixels at a keep / reject boundary half a vector of the kept side.)
+pub struct FlowGate {
+    half: Pipeline,
+    gate: Pipeline,
+    w: u32,
+    h: u32,
+}
+
+impl FlowGate {
+    /// `w` x `h`: the full-resolution size, as `Flow::new`.
+    pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<FlowGate> {
+        Ok(FlowGate {
+            half: pipe(gpu, shaders::HALF_MEAN, &[TX, SI], 8)?,
+            gate: pipe(gpu, shaders::FLOW_GATE, &[TX, TX, TX, SI], 44)?,
+            w,
+            h,
+        })
+    }
+
+    /// The 2x2 mean of `y8` in DN as R32f at the flow's size (`Flow::output_size`).
+    pub fn record_half<'a>(&'a self, cmd: &mut Cmd<'a>, y8: &'a Image, half: &'a Image) -> Result<()> {
+        let (fw, fh) = Flow::output_size(self.w, self.h);
+        check(y8, self.w / 2, self.h / 2, Fmt::R8u, "FlowGate y8")?;
+        check(half, fw, fh, Fmt::R32f, "FlowGate half")?;
+        cmd.dispatch(
+            &self.half,
+            &[Res::Image(y8), Res::Image(half)],
+            push_u32(&[fw, fh]),
+            [groups(fw, 16), groups(fh, 16), 1],
+        );
+        Ok(())
+    }
+
+    /// The size of the gated flow for a `w` x `h` frame: y8's, 960x540.
+    pub fn output_size(w: u32, h: u32) -> (u32, u32) {
+        (w / 2, h / 2)
+    }
+
+    /// `flow` (from `Flow`, Rg32f at its size) gated into `gated` (Rg32f at `FlowGate::output_size`); `cur`, `prev`:
+    /// `record_half` of this and the previous frame; `nlf`: the calibration's per-band noise sigma before this
+    /// frame's update.
+    pub fn record<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        flow: &'a Image,
+        prev: &'a Image,
+        cur: &'a Image,
+        nlf: &[f32; 8],
+        gated: &'a Image,
+    ) -> Result<()> {
+        let (fw, fh) = Flow::output_size(self.w, self.h);
+        check(flow, fw, fh, Fmt::Rg32f, "FlowGate flow")?;
+        check(prev, fw, fh, Fmt::R32f, "FlowGate prev")?;
+        check(cur, fw, fh, Fmt::R32f, "FlowGate cur")?;
+        let (gw, gh) = FlowGate::output_size(self.w, self.h);
+        check(gated, gw, gh, Fmt::Rg32f, "FlowGate gated")?;
+        let mut push = [0u32; 11];
+        for (p, n) in push.iter_mut().zip(nlf) {
+            *p = (n * 255.0 * FLOW_GATE_SCALE).to_bits();
+        }
+        push[8..].copy_from_slice(&[fw, fh, FLOW_GATE_K.to_bits()]);
+        cmd.dispatch(
+            &self.gate,
+            &[Res::Image(flow), Res::Image(prev), Res::Image(cur), Res::Image(gated)],
+            push_u32(&push),
+            [groups(fw, 16), groups(fh, 16), 1], // T of flow_gate.comp
+        );
+        Ok(())
+    }
+}
+
+/// The scene's brightness: a percentile of the deblocked luma y (R32f, sRGB [0, 1]) over y[::8, ::8], numpy's linear
+/// method, from a GPU histogram (cv-gpu's `Hist`, as cv-post's percentiles). The face lift fades out with the p95.
+pub struct ScenePercentile {
+    pipe: Pipeline,
+    hist: Hist,
+    w: u32,
+    h: u32,
+}
+
+impl ScenePercentile {
+    pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<ScenePercentile> {
+        Ok(ScenePercentile { pipe: pipe(gpu, shaders::SCENE_PCT, &[SI, SB], 8)?, hist: Hist::new(gpu)?, w, h })
+    }
+
+    pub fn record<'a>(&'a self, cmd: &mut Cmd<'a>, y: &'a Image) -> Result<()> {
+        check(y, self.w, self.h, Fmt::R32f, "ScenePercentile y")?;
+        cmd.dispatch(
+            &self.pipe,
+            &[Res::Image(y), Res::Buffer(self.hist.buffer())],
+            push_u32(&[self.w, self.h]),
+            [groups(self.w.div_ceil(8), 16), groups(self.h.div_ceil(8), 16), 1],
+        );
+        Ok(())
+    }
+
+    /// The `q`-quantile of the recorded histogram (after the submission completed); resets it.
+    pub fn percentile(&mut self, q: f64) -> Result<f32> {
+        self.hist.take_quantile(q).context("empty scene histogram")
     }
 }
 

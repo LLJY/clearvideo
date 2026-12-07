@@ -9,7 +9,6 @@
 //!
 //! Images are sRGB-encoded Rgba16f; the SVDLUT, fused tone and active toe clip, but the chain output does not.
 
-mod hist;
 mod opencv;
 mod sharpen;
 mod svdlut;
@@ -41,6 +40,17 @@ pub const LTAB_LEN: usize = 3 * 3 * 33 * 33;
 const FACE_MIN_GAIN: f64 = 1.0;
 const FACE_EMA: f64 = 0.85;
 const TOE_EMA: f64 = 0.9;
+/// The scene p95 (the pre-chain's deblocked sRGB luma, stride 8) range the face lift fades out over, no lift below
+/// `.0` and the full lift above `.1` (`chains.FACE_FADE_P95`): in a near-black room the lift (and the toe after it)
+/// would only glow around the head. A constant of the engine, not of the look.
+pub const FACE_FADE_P95: (f64, f64) = (0.15, 0.40);
+
+/// The face lift's fade for a scene p95: `smoothstep((p95 - s0) / (s1 - s0))` (`t * t * (3 - 2 t)`, t clipped to [0, 1]).
+pub fn face_fade(scene_p95: f32) -> f64 {
+    let (s0, s1) = FACE_FADE_P95;
+    let t = ((scene_p95 as f64 - s0) / (s1 - s0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
 
 /// The tunable part of the look (the engine maps the user's steps to it; bench/chains.py `LOOK` mirrors the table).
 /// The default is the shipped look: output with it is bit-identical to the constants it replaced.
@@ -76,6 +86,13 @@ impl Default for LookParams {
     }
 }
 
+impl LookParams {
+    /// The largest face gain at a fade: `exp(ln(face_max_gain) * fade)`, `face_max_gain` at 1 and no lift at 0.
+    pub fn face_max_gain_at(&self, fade: f64) -> f64 {
+        (self.face_max_gain.ln() * fade).exp()
+    }
+}
+
 /// chains.to_lin of one float32 value, evaluated in float32 like numpy does.
 pub fn srgb_to_linear(x: f32) -> f32 {
     if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
@@ -85,13 +102,15 @@ pub fn srgb_to_linear(x: f32) -> f32 {
 ///
 /// gtab: `[c=3][k=3][v=17][u=17]`, k 0 = (x, y), 1 = (x, ch), 2 = (y, ch); ltab: `[c=3][pair=3][v=33][u=33]`, pair
 /// rg, rb, gb; exactly the tensors of `_transform` before its transpose, axes `[second][first]`. `face` is the
-/// `[x, y, w, h]` box in use (None: face gain is skipped but anchor and saturation still run); `sigma` is pre sigma_med.
+/// `[x, y, w, h]` box in use (None: face gain is skipped but anchor and saturation still run); `sigma` is pre sigma_med
+/// and `scene_p95` the pre-chain's scene p95 (`PreOut::scene_p95`), which fades the face lift in a very dark scene.
 pub struct PostParams<'a> {
     pub gtab: &'a [f32],
     pub ltab: &'a [f32],
     pub bias: [f32; 3],
     pub face: Option<[u32; 4]>,
     pub sigma: f32,
+    pub scene_p95: f32,
 }
 
 /// The chain's EMA'd face log gain, exposure and black point. None = not initialized yet.
@@ -116,18 +135,18 @@ impl PostState {
         k as f32
     }
 
-    /// [`PostState::face_step_with`] at the default look.
+    /// [`PostState::face_step_with`] at the default look and no fade.
     pub fn face_step(&mut self, median: Option<f32>) -> Option<f32> {
-        self.face_step_with(&LookParams::default(), median)
+        self.face_step_with(&LookParams::default(), median, 1.0)
     }
 
-    /// FaceTone's gain update from this frame's face-core median (`None`: no face). Returns the log gain to apply,
-    /// `None` without a face (pass-through, state kept).
-    pub fn face_step_with(&mut self, look: &LookParams, median: Option<f32>) -> Option<f32> {
+    /// FaceTone's gain update from this frame's face-core median (`None`: no face), the largest gain faded by `fade`
+    /// (`face_fade`; 1: not at all). Returns the log gain to apply, `None` without a face (pass-through, state kept).
+    pub fn face_step_with(&mut self, look: &LookParams, median: Option<f32>, fade: f64) -> Option<f32> {
         let med = median? as f64;
         // float(to_lin(np.float32(target))): evaluated in float32.
         let target = srgb_to_linear(look.face_target) as f64;
-        let g = (target / med.max(1e-4)).max(FACE_MIN_GAIN).min(look.face_max_gain).ln();
+        let g = (target / med.max(1e-4)).max(FACE_MIN_GAIN).min(look.face_max_gain_at(fade)).ln();
         let lg = match self.log_gain {
             None => g,
             Some(prev) => FACE_EMA * prev as f64 + (1.0 - FACE_EMA) * g,
@@ -187,6 +206,7 @@ pub struct PostChain {
     state: PostState,
     timings: PostTimings,
     face_median: Option<f32>,
+    face_fade: f64,
     look: LookParams,
 }
 
@@ -204,6 +224,7 @@ impl PostChain {
             state: PostState::default(),
             timings: PostTimings::default(),
             face_median: None,
+            face_fade: 1.0,
             look: LookParams::default(),
         })
     }
@@ -265,7 +286,8 @@ impl PostChain {
             None => None,
         };
         self.face_median = median.map(|m| m * exposure);
-        let log_gain = self.state.face_step_with(&self.look, self.face_median);
+        self.face_fade = face_fade(p.scene_p95);
+        let log_gain = self.state.face_step_with(&self.look, self.face_median, self.face_fade);
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
@@ -313,6 +335,16 @@ impl PostChain {
     pub fn face_median(&self) -> Option<f32> {
         self.face_median
     }
+
+    /// The face lift's fade of the last `run` (`face_fade` of its scene p95): 1 in a lit scene, 0 in the dark.
+    pub fn face_fade(&self) -> f64 {
+        self.face_fade
+    }
+
+    /// The largest face gain of the last `run`: the look's `face_max_gain` faded by `face_fade`.
+    pub fn face_max_gain(&self) -> f64 {
+        self.look.face_max_gain_at(self.face_fade)
+    }
 }
 
 /// Every stage reads and writes `w x h` Rgba16f images.
@@ -334,4 +366,31 @@ fn groups(n: u32, local: u32) -> u32 {
 /// Store `v` as the `i`-th little-endian f32 of a mapped buffer.
 fn put_f32(m: &mut [u8], i: usize, v: f32) {
     m[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn face_fade_is_a_smoothstep_over_the_scene_p95_range() {
+        assert_eq!(face_fade(0.0), 0.0);
+        assert!(face_fade(0.15) < 1e-6);
+        assert!((face_fade(0.275) - 0.5).abs() < 1e-6);
+        assert_eq!(face_fade(0.40), 1.0);
+        assert_eq!(face_fade(0.92), 1.0);
+        // smoothstep(0.2) = 0.104, smoothstep(0.8) = 0.896
+        assert!((face_fade(0.20) - 0.104).abs() < 1e-6 && (face_fade(0.35) - 0.896).abs() < 1e-6);
+    }
+
+    /// A face 4x too dark would be lifted by the largest gain; a faded-out lift gives it less, none in the dark.
+    #[test]
+    fn the_fade_scales_the_largest_face_gain_in_the_log_domain() {
+        let look = LookParams::default();
+        let dark_face = srgb_to_linear(look.face_target) / 4.0;
+        let gain = |fade: f64| PostState::default().face_step_with(&look, Some(dark_face), fade).unwrap().exp();
+        assert!((gain(1.0) as f64 - look.face_max_gain).abs() < 1e-5);
+        assert!((gain(0.5) as f64 - look.face_max_gain.sqrt()).abs() < 1e-5);
+        assert_eq!(gain(0.0), 1.0);
+    }
 }

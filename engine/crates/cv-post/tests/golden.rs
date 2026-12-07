@@ -3,11 +3,11 @@
 
 mod common;
 
-use common::{Golden, TAKES, opt, psnr};
+use common::{DARK, Golden, TAKES, opt, psnr};
 use cv_gpu::{Gpu, download_rgb, upload_rgb};
 use cv_post::{
-    FaceStat, FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LumaPercentile, PostChain, PostParams, PostState, ShadowToe,
-    Sharpen, SvdlutApply, WIDTH,
+    FaceStat, FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain, PostParams, PostState,
+    ShadowToe, Sharpen, SvdlutApply, WIDTH, face_fade,
 };
 
 const STAGE_DB: f64 = 45.0;
@@ -121,19 +121,19 @@ fn chain_matches_golden() {
     let mut chain = PostChain::new(&gpu).unwrap();
     let mut worst = f64::INFINITY;
     println!("take             frame  final dB   log gain after (golden)   bp after (golden)");
-    for take in TAKES {
+    for take in TAKES.into_iter().chain([DARK]) {
         let g = Golden::load(take);
         let tables = Tables::load(&g);
         let (lg0, lg1) = (g.f64s("log_gain_before"), g.f64s("log_gain_after"));
         let (bp0, bp1) = (g.f64s("toe_bp_before"), g.f64s("toe_bp_after"));
         let exposure0 = g.f64s("anchor_k_before");
-        let sigma = g.f64s("sigma");
+        let (sigma, scene) = (g.f64s("sigma"), g.f64s("scene_p95"));
         let faces = g.faces();
         for &f in &g.spatial {
             let (gtab, ltab, bias) = tables.frame(f);
             let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
             chain.set_state(PostState { log_gain: opt(lg0[f]), bp: opt(bp0[f]), exposure: opt(exposure0[f]) });
-            let p = PostParams { gtab, ltab, bias, face: faces[f], sigma: sigma[f] as f32 };
+            let p = PostParams { gtab, ltab, bias, face: faces[f], sigma: sigma[f] as f32, scene_p95: scene[f] as f32 };
             let out = chain.run(&gpu, &input, &p).unwrap();
             let db = psnr(&download_rgb(&gpu, out).unwrap(), &g.spatial(f, "final"));
             let s = chain.state();
@@ -155,11 +155,12 @@ fn chain_matches_golden() {
 /// The CPU EMA logic over all frames, fed the golden per-frame statistics.
 #[test]
 fn ema_reproduces_golden() {
-    for take in TAKES {
+    for take in TAKES.into_iter().chain([DARK]) {
         let g = Golden::load(take);
         let (median, pct) = (g.f64s("face_core_median"), g.f64s("toe_pct"));
         let (lg, bp, toe_b) = (g.f64s("log_gain_after"), g.f64s("toe_bp_after"), g.f64s("toe_b"));
         let (p95, exposure) = (g.f64s("anchor_p95"), g.f64s("anchor_k_after"));
+        let (scene, gfade) = (g.f64s("scene_p95"), g.f64s("face_fade"));
         let active = g.f64s("toe_active");
         let faces = g.faces();
         let mut s = PostState::default();
@@ -167,7 +168,9 @@ fn ema_reproduces_golden() {
         for i in 0..g.n {
             let k = s.exposure_step(p95[i] as f32);
             assert!((k as f64 - exposure[i]).abs() <= 1e-6, "{take} frame {i}: exposure {k} vs golden {}", exposure[i]);
-            let gain = s.face_step(faces[i].map(|_| median[i] as f32));
+            let fade = face_fade(scene[i] as f32);
+            assert!((fade - gfade[i]).abs() <= 1e-6, "{take} frame {i}: face fade {fade} vs golden {}", gfade[i]);
+            let gain = s.face_step_with(&LookParams::default(), faces[i].map(|_| median[i] as f32), fade);
             assert_eq!(gain.is_some(), faces[i].is_some(), "{take} frame {i}: face pass-through");
             assert_eq!(s.log_gain.is_some(), !lg[i].is_nan(), "{take} frame {i}: log gain initialization");
             if let Some(v) = s.log_gain {
@@ -189,4 +192,24 @@ fn ema_reproduces_golden() {
         }
         println!("{take:16} {} frames: max |log gain - golden| {d_lg:.2e}, max |bp - golden| {d_bp:.2e}", g.n);
     }
+}
+
+/// The lights-off take (scene p95 about 0.145, below the fade's 0.15): the face lift is faded out to nothing, so the
+/// head is not lit into a glowing oval. Every other take is lit and keeps the full lift.
+#[test]
+fn dark_scene_fades_the_face_lift() {
+    let dark = Golden::load(DARK);
+    let (scene, fade) = (dark.f64s("scene_p95"), dark.f64s("face_fade"));
+    assert!(!fade.is_empty() && fade.len() == dark.n, "face_fade is stored for every frame");
+    for (i, (&p95, &f)) in scene.iter().zip(&fade).enumerate() {
+        assert!(f < 0.05, "{DARK} frame {i}: face fade {f} (scene p95 {p95}), expected < 0.05");
+    }
+    let worst = fade.iter().fold(0.0f64, |m, &f| m.max(f));
+    for take in TAKES {
+        let g = Golden::load(take);
+        let lit = g.f64s("face_fade");
+        assert!(lit.iter().all(|&f| f == 1.0), "{take}: a lit take must keep the full face lift: {lit:?}");
+        println!("{take}: scene p95 {:.3} .. {:.3}, fade 1", g.f64s("scene_p95")[0], g.f64s("scene_p95")[g.n - 1]);
+    }
+    println!("{DARK}: scene p95 {:.4} .. {:.4}, worst fade {worst:.4}", scene[0], scene[dark.n - 1]);
 }

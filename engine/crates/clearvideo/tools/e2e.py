@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT / "bench"))
 import golden  # noqa: E402
 
 N = 30
-TAKES = ["20261206-143831", "20261206-145214", "empty-window"]
+TAKES = ["20261206-143831", "20261206-145214", "empty-window", "dark-20261208-015240"]
 
 
 def checks(m, ref):
@@ -53,7 +53,7 @@ def run_take(binary, take, tmp):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", type=Path, default=ROOT / "engine/target/release/clearvideo")
-    ap.add_argument("--take", action="append", help="default: all three")
+    ap.add_argument("--take", action="append", help="default: all four")
     a = ap.parse_args()
     ok = True
     rows = []

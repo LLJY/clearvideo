@@ -38,7 +38,8 @@ flowchart LR
    and the frame rate locked at 30 fps. Its auto-exposure is pointed at your face (UVC region of interest).
 2. **Decode** on the GPU's video engine (VA-API), straight into Vulkan memory with no copy.
 3. **Clean (Vulkan).** Deblocking of the 8×8 JPEG grid, then a motion-compensated temporal filter: optical flow
-   aligns the previous frame, and up to 85 % of it is blended in where it matches within the measured noise.
+   aligns the previous frame, and up to 85 % of it is blended in where it matches within the measured noise. Motion
+   that can't be told from noise is ignored, so dark-room grain stays put instead of swirling.
    Moving areas fall back to spatial cleaning, so motion gets less denoising instead of ghosts. A guided filter
    cleans the blotchy 4:2:2 colour. Every threshold is a multiple of the camera noise, measured continuously per
    brightness band, so one setting covers a sunny room and a dark one.
@@ -46,7 +47,8 @@ flowchart LR
    retouching dataset (retoucher "c"), looks at a thumbnail on the NPU and predicts compact colour lookup tables,
    which the GPU applies to the full frame.
 5. **Finish (Vulkan).** A darken-only highlight anchor keeps the brightest 5 % of the frame below a target, a face
-   lift brightens only the detected face (up to 2×, following a smoothed box), then saturation, a hue-preserving
+   lift brightens only the detected face (up to 2×, following a smoothed box, fading out in very dark scenes so
+   the head doesn't glow), then saturation, a hue-preserving
    shadow toe for real blacks, and sharpening that skips anything at the measured noise level.
 6. **Output** as YUYV to `/dev/video42`.
 

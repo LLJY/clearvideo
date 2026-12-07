@@ -1,10 +1,9 @@
 //! `FaceTone` (chains.FaceTone's image part) and `FaceStat` (its face-core median).
 
-use crate::hist::Hist;
 use crate::opencv::{fill_ellipse, gaussian_kernel, gaussian_ksize};
 use crate::{LookParams, check_size, groups, put_f32, shaders};
 use anyhow::{Context, Result, ensure};
-use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Image, Mem, Pipeline, Res, push_u32, spirv_words};
+use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Hist, Image, Mem, Pipeline, Res, push_u32, spirv_words};
 
 /// The mask resolution divisor (`s = 8` in chains.FaceTone).
 const S: u32 = 8;

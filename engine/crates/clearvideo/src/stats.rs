@@ -335,6 +335,8 @@ fn stages(w: &mut impl Write, name: &str, ts: &Timestamps) -> io::Result<()> {
 }
 
 /// The last frame's scalars as JSON fields, each with a leading comma (nothing in the bypass): `sigma` (sigma_med),
+/// `scene_p95` (the deblocked luma's p95, sRGB [0, 1]), `face_fade` (the face lift's fade for it: 1 lit, 0 in a
+/// near-black scene) and `face_max_gain` (the largest face gain it leaves),
 /// `deblock_sigma`, `deblock_t`, `nlf` and `rej` (8 luma bands), `face` (the `[x, y, w, h]` box the post-chain used,
 /// or null), `face_detect` (detection ran on this frame), `face_score` (null: not run, or no face ≥ 0.6),
 /// `face_median` (the face-core median, linear luma), `log_gain`, `exposure` (the EMA-smoothed linear anchor
@@ -346,6 +348,7 @@ pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
         return Ok(());
     };
     write!(w, ",\"sigma\":{},\"deblock_sigma\":{},\"deblock_t\":{}", s.sigma, s.deblock_sigma, s.deblock_t)?;
+    write!(w, ",\"scene_p95\":{},\"face_fade\":{},\"face_max_gain\":{}", s.scene_p95, s.face_fade, s.face_max_gain)?;
     for (key, v) in [("nlf", &s.nlf), ("rej", &s.rej)] {
         write!(w, ",\"{key}\":[{}", v[0])?;
         for x in &v[1..] {

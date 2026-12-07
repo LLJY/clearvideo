@@ -1,9 +1,8 @@
 //! `ShadowToe` (chains.ShadowToe's image part) and `LumaPercentile` (its black-point measurement).
 
-use crate::hist::Hist;
 use crate::{check_size, groups, shaders};
 use anyhow::{Context, Result};
-use cv_gpu::{Bind, Cmd, Fmt, Gpu, Image, Pipeline, Res, push_u32, spirv_words};
+use cv_gpu::{Bind, Cmd, Fmt, Gpu, Hist, Image, Pipeline, Res, push_u32, spirv_words};
 
 /// chains.ShadowToe defaults.
 pub const TOE_BLACK: f64 = 0.03;

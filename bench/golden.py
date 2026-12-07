@@ -15,11 +15,13 @@ state of the shipped chain (bench/chains.py) on the recorded takes. The engine's
     g["f10/flow"]                 same, by full name             g.packets()            list of JPEG bytes
     golden.psnr(a, b), golden.max_abs(a, b), golden.metrics(frames_u8, face)
 
-Setup (every take): clip `tuned_flat`, source frames START=5 .. 5+N-1, fresh state, shipped chain,
+Setup (every take): clip `tuned_flat`, source frames START=5 .. 5+N-1 (the dark take `dark-20261208-015240`:
+STARTS, frames 300-359, inside its still segment), fresh state, shipped chain,
 face detection on processed frames 0, 2, 4, ... (chains.FACE_EVERY, 15 Hz; the face box is `chains.FaceTrack`'s
 smoothed box and holds in between).
-**N = min(60, frames available after frame 5)**: the recordings hold 60 / 74 / 61 frames, so N is 55 for
-`20261206-143831`, 60 for `20261206-145214` and 56 for `empty-window`. Always read N from index.json.
+**N = min(60, frames available after the first frame)**: the recordings hold 60 / 74 / 61 frames, so N is 55 for
+`20261206-143831`, 60 for `20261206-145214` and 56 for `empty-window`; the dark take has 1231, so N is 60.
+Always read N from index.json.
 
 Layout, `~/.cache/clearvideo/golden/<take>/` (regenerable; never commit):
     <take>.mjpeg     the N JPEG packets of those frames, concatenated, byte-exact copies of the .mkv packets
@@ -55,7 +57,10 @@ Pre-chain (AdaptiveDenoise; B1's state semantics):
     band_count      (N-1, 8) i4  flat pixels per luma band in the calibration sample (updates when >= 2000)
     band_s          (N-1, 8) f8  s = max(1.4826*MAD/sqrt(2), 0.0015) of y - warped_y, NaN where skipped
     band_dmed       (N-1, 8) f8  median(d) over the band's flat pixels (before the clip to [0.8, 2] * nlf), NaN skipped
-    flow_mag_mean   (N-1,)  f8  mean |flow| in pixels (1080p), the motion-frame criterion
+    flow_mag_mean   (N-1,)  f8  mean |flow| in pixels (1080p) of the gated flow, the motion-frame criterion
+    flow_keep       (N-1,)  f8  fraction of the 480x270 flow vectors the significance gate kept (chains.AdaptiveDenoise._flow)
+    scene_p95       (N,)    f8  np.percentile(y[::8, ::8], 95) of the deblocked luma (sRGB [0, 1]), on every frame: the
+                                brightness the face lift fades out with
     pre_noise       (N-1,)  f8  frame_noise between consecutive pre outputs, each converted to u8 as run_chain
                                 converts the final output ((clip(x,0,1)*255+0.5) -> u8, luma via LUMA)
 
@@ -87,6 +92,8 @@ Post-chain scalars:
     toe_b           (N,)  f8    min(bp_after, 0.6 * pivot); the toe is active iff toe_active (b > 0.03)
     toe_active      (N,)  u1
     sharp_thr       (N,)  f8    AdaptiveSharpen threshold max(1.5 * sigma, 1e-3)
+    face_fade       (N,)  f8    the face lift's fade, smoothstep((scene_p95 - 0.15) / 0.25): the largest gain is
+                                exp(log(max_gain) * face_fade); 1 in a lit scene, below 0.05 in the dark take
 
 Face detection (runs on the *decoded input*, every frame here, not only at 15 Hz; the `det_*` arrays are the raw
 detections, the face box in use is `face_box`):
@@ -126,15 +133,18 @@ unless stated; full resolution.
                   facetone  fused anchor, face-only gain and saturation output
                   toe       ShadowToe output (= facetone when the toe is inactive)
                   final     AdaptiveSharpen output, the float image before the final u8 conversion
-    Gray (H,W):   y         deblocked luma (OpenCV YCrCb Y, [0,1])
-                  prev_y    history luma (deblocked y of the previous frame)                        [frame >= 1]
-                  warped_y  prev_y warped by the flow                                               [frame >= 1]
-                  d         7x7 Gaussian of |warped @ LUMA - y|                                     [frame >= 1]
+    Gray (H,W):   y         deblocked luma (OpenCV YCrCb Y, [0,1]); float32 (the calibration's flat-pixel statistics
+                            are sensitive to a half-precision lattice: with the gated flow most of a still scene
+                            warps by exactly zero, so prev_y must be the exact history)
+                  prev_y    history luma (deblocked y of the previous frame), float32               [frame >= 1]
+                  warped_y  prev_y warped by the flow, float32                                      [frame >= 1]
+                  d         7x7 Gaussian of |warped @ LUMA - y|, float16                            [frame >= 1]
                   w         0.85 * exp(-(d / (4 * scale))^2) MCTF weight                            [frame >= 1]
     uint8 (H/2,W/2): y8     INTER_AREA half-resolution of trunc(y * 255): the optical-flow input
                   prev_y8   the previous frame's y8                                                 [frame >= 1]
     float32 (H,W,2): flow   (dx, dy) in 1080p pixels, current -> previous: the sample position in the
-                            previous frame is (x + dx, y + dy)                                      [frame >= 1]
+                            previous frame is (x + dx, y + dy); DIS gated by the significance test (vectors the
+                            motion does not explain better than chance are zero)  [frame >= 1]
 Frame 0 has none of the [frame >= 1] arrays; the temporal-stage tests skip it.
 
 == Look fixture ===================================================================================
@@ -173,8 +183,12 @@ LOOK_SPATIAL = ("pre", "svdlut", "facetone", "toe", "final")
 PRE_SPATIAL = ("in", "x", "prev_out", "warped", "mctf", "pre", "y", "prev_y", "warped_y", "d", "w", "y8", "prev_y8", "flow")
 GOLDEN_DENOISE = Path.home() / ".cache/clearvideo/golden-denoise"
 CLIPS = Path.home() / ".local/share/clearvideo/clips"
-TAKES = ("20261206-143831", "20261206-145214", "empty-window")
+DARK = "dark-20261208-015240"
+TAKES = ("20261206-143831", "20261206-145214", "empty-window", DARK)
 CLIP, START, FRAMES = "tuned_flat", 5, 60
+# The dark take is rendered from the middle of its still segment (it is still 0-15 s; the head moves 15-30 s), source frames 300-359
+# (10-12 s): its first seconds hold the camera's exposure settling. Every other take starts at START.
+STARTS = {DARK: 300}
 SPATIAL_FIXED = (0, 1, 10)
 W, H = 1920, 1080
 LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
@@ -184,7 +198,8 @@ _PRE = [("deblock_sigma", "float64", (), 0), ("deblock_t", "float64", (), 0), ("
 _PRE += [(f"{n}_{w}", dt, (8,), 0) for w in ("before", "after")
          for n, dt in (("nlf", "float32"), ("rej", "float32"), ("seen", "int32"))]
 _PRE += [("band_count", "int32", (8,), 1), ("band_s", "float64", (8,), 1), ("band_dmed", "float64", (8,), 1),
-         ("flow_mag_mean", "float64", (), 1), ("pre_noise", "float64", (), 1)]
+         ("flow_mag_mean", "float64", (), 1), ("flow_keep", "float64", (), 1), ("pre_noise", "float64", (), 1),
+         ("scene_p95", "float64", (), 0)]
 _PRED = (("lut", (3, 3, 33, 33)), ("lw", (3, 3)), ("lb", (3,)), ("grid", (6, 3, 17, 17)), ("gw", (2, 9)), ("gb", (2, 3)))
 _BACKBONE = [("an224_f32", "float32", (224, 224, 3), 0), ("an224_u8", "uint8", (224, 224, 3), 0),
              ("feat", "float32", (512,), 0)]
@@ -195,7 +210,7 @@ _POST = [("face_present", "uint8", (), 0), ("face_box", "int32", (4,), 0), ("fac
          ("anchor_k_before", "float64", (), 0), ("anchor_k_after", "float64", (), 0),
          ("log_gain_before", "float64", (), 0), ("log_gain_after", "float64", (), 0), ("toe_pct", "float64", (), 0),
          ("toe_bp_before", "float64", (), 0), ("toe_bp_after", "float64", (), 0), ("toe_b", "float64", (), 0),
-         ("toe_active", "uint8", (), 0), ("sharp_thr", "float64", (), 0)]
+         ("toe_active", "uint8", (), 0), ("sharp_thr", "float64", (), 0), ("face_fade", "float64", (), 0)]
 _YUNET = {8: 6400, 16: 1600, 32: 400}
 _DET = [("det_gray", "uint8", (360, 640), 0), ("det_stretch", "float32", (), 0), ("det_luma", "uint8", (360, 640), 0)]
 _DET += [(f"yunet_{k}_{s}", "float32", (n, c), 0) for s, n in _YUNET.items() for k, c in (("cls", 1), ("obj", 1), ("bbox", 4))]
@@ -210,8 +225,8 @@ _RGB, _GRAY, _HALF = (H, W, 3), (H, W), (H // 2, W // 2)
 SPATIAL = [("in", "float16", _RGB, False), ("x", "float16", _RGB, False), ("prev_out", "float16", _RGB, True),
            ("warped", "float16", _RGB, True), ("mctf", "float16", _RGB, True), ("pre", "float16", _RGB, False),
            ("svdlut", "float16", _RGB, False), ("facetone", "float16", _RGB, False), ("toe", "float16", _RGB, False),
-           ("final", "float16", _RGB, False), ("y", "float16", _GRAY, False), ("prev_y", "float16", _GRAY, True),
-           ("warped_y", "float16", _GRAY, True), ("d", "float16", _GRAY, True), ("w", "float16", _GRAY, True),
+           ("final", "float16", _RGB, False), ("y", "float32", _GRAY, False), ("prev_y", "float32", _GRAY, True),
+           ("warped_y", "float32", _GRAY, True), ("d", "float16", _GRAY, True), ("w", "float16", _GRAY, True),
            ("y8", "uint8", _HALF, False), ("prev_y8", "uint8", _HALF, True), ("flow", "float32", (H, W, 2), True)]
 
 
@@ -453,13 +468,15 @@ def run_pass(frames, capture=(), out=None, recompose=False, label="", look=None)
                    log_gain_before=_nan(taps["face_log_gain_before"]), log_gain_after=_nan(taps["face_log_gain_after"]),
                    toe_pct=taps["toe_pct"], toe_bp_before=_nan(taps["toe_bp_before"]), toe_bp_after=taps["toe_bp_after"],
                    toe_b=taps["toe_b"], toe_active=taps["toe_active"], sharp_thr=taps["sharp_thr"],
-                   deblock_sigma=taps["pre_sigma_deblock"], deblock_t=taps["pre_deblock_t"], sigma=taps["pre_sigma"])
+                   deblock_sigma=taps["pre_sigma_deblock"], deblock_t=taps["pre_deblock_t"], sigma=taps["pre_sigma"],
+                   scene_p95=ctx["scene_p95"], face_fade=taps["face_fade"])
         for w in ("before", "after"):
             for n in ("nlf", "rej", "seen"):
                 rec[f"{n}_{w}"] = taps[f"pre_{n}_{w}"]
         if i:
             rec.update(band_count=taps["pre_band_count"], band_s=taps["pre_band_s"], band_dmed=taps["pre_band_dmed"],
-                       flow_mag_mean=float(np.hypot(taps["pre_flow"][..., 0], taps["pre_flow"][..., 1]).mean()))
+                       flow_mag_mean=float(np.hypot(taps["pre_flow"][..., 0], taps["pre_flow"][..., 1]).mean()),
+                       flow_keep=taps["pre_flow_keep"])
         # backbone and tables
         t = torch.from_numpy(np.ascontiguousarray(pre.transpose(2, 0, 1)))[None]
         with torch.inference_mode():
@@ -565,14 +582,15 @@ def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
         print(f"{take}: complete, skipped (--force to re-render)", file=sys.stderr)
         return
     d.mkdir(parents=True, exist_ok=True)
+    start = STARTS.get(take, START)
     src = CLIPS / take / f"{CLIP}.mkv"
-    frames = chains.read_frames(src, START, frames_wanted)
+    frames = chains.read_frames(src, start, frames_wanted)
     n = len(frames)
-    sizes = _packet_sizes(src)[START:START + n]
-    assert len(sizes) == n and n > (1 if look is not None else max(SPATIAL_FIXED)), f"{take}: {n} frames after frame {START}"
+    sizes = _packet_sizes(src)[start:start + n]
+    assert len(sizes) == n and n > (1 if look is not None else max(SPATIAL_FIXED)), f"{take}: {n} frames after frame {start}"
     mjpeg = d / f"{take}.mjpeg"
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-c:v", "copy", "-bsf:v",
-                    f"noise=drop=lt(n\\,{START})+gt(n\\,{START + n - 1})", "-f", "mjpeg", str(mjpeg)], check=True)
+                    f"noise=drop=lt(n\\,{start})+gt(n\\,{start + n - 1})", "-f", "mjpeg", str(mjpeg)], check=True)
     data = mjpeg.read_bytes()
     assert len(data) == sum(sizes)
     pos = 0
@@ -584,7 +602,7 @@ def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
          "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout, np.uint8).reshape(-1, H, W, 3)
     assert np.array_equal(g_dec, frames), "ffmpeg-decoded .mjpeg differs from chains.read_frames"
     del g_dec
-    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, "clip": CLIP, "start": START, "frames": n, "width": W, "height": H,
+    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, "clip": CLIP, "start": start, "frames": n, "width": W, "height": H,
             "mjpeg": mjpeg.name, "packet_sizes": sizes, "complete": False}
     if look is not None:
         meta["look"] = {"steps": look, "params": chains.look_params(look), "denoise": chains.denoise_params(look)}

@@ -1,0 +1,20 @@
+#version 450
+// ScenePercentile: histogram of the deblocked luma at stride 8 (y[::8, ::8]), for the scene's p95.
+
+#include "hist.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, r32f) uniform readonly image2D y;
+layout(binding = 1, std430) buffer Hist { uint hist[HIST_BINS]; };
+
+layout(push_constant) uniform P {
+    uint w;
+    uint h;
+} pc;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy * 8u;
+    if (p.x >= pc.w || p.y >= pc.h) return;
+    atomicAdd(hist[hist_bin(imageLoad(y, ivec2(p)).r)], 1u);
+}

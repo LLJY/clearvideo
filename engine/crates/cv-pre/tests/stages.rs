@@ -1,4 +1,4 @@
-//! Each stage on the spatial golden fixtures of all three takes (and the denoise look fixtures for the MCTF and the
+//! Each stage on the spatial golden fixtures of all four takes (and the denoise look fixtures for the MCTF and the
 //! guided clean), fed golden inputs and scalars. Run with `--nocapture` for the per-frame numbers.
 
 mod common;
@@ -8,8 +8,9 @@ use common::{
 };
 use cv_gpu::{Fmt, Gpu, Image, Mem};
 use cv_pre::{
-    Analysis224, BandResult, BandStats, Calib, Deblock, DenoiseParams, FACE_BYTES, FaceLuma, Flow, FlowWarp,
-    HIST_BYTES, MIN_FLAT, MctfClean, RGB224_BYTES, Sigma, band_results,
+    Analysis224, BandResult, BandStats, Calib, Deblock, DenoiseParams, FACE_BYTES, FLOW_GATE_K, FLOW_GATE_SCALE,
+    FaceLuma, Flow, FlowGate, FlowWarp, HIST_BYTES, MIN_FLAT, MctfClean, RGB224_BYTES, ScenePercentile, Sigma,
+    band_results,
 };
 
 const MIN_DB: f64 = 45.0;
@@ -319,15 +320,19 @@ fn analysis224_and_face_luma() {
 }
 
 /// Flow quality against the prototype's DIS-medium flow on the spatial frames: endpoint difference, and what
-/// matters for the MCTF, the warp residual and the resulting blend weight (higher w = more denoising).
+/// matters for the MCTF, the warp residual and the resulting blend weight (higher w = more denoising). The golden
+/// flow is the gated one (the flow the MCTF warps with; the DIS flow before the gate is not stored), so mine is
+/// the engine's flow after `FlowGate` too: against the gated DIS, every noise vector the gate rejects would count
+/// as an error of the raw flow.
 #[test]
 fn flow_quality() {
     let gpu = Gpu::new().unwrap();
     let flow_st = Flow::new(&gpu, W, H).unwrap();
+    let gate = FlowGate::new(&gpu, W, H).unwrap();
     let warp = FlowWarp::new(&gpu, W, H).unwrap();
     let mctf = MctfClean::new(&gpu, W, H).unwrap();
     for g in takes() {
-        let (rej_a, sigma) = (g.f32s("rej_after"), g.f64s("sigma"));
+        let (rej_a, sigma, nlf_b) = (g.f32s("rej_after"), g.f64s("sigma"), g.f32s("nlf_before"));
         for f in g.later_spatial() {
             let scal = scalars(&gpu, &[sigma[f] as f32]);
             let y8 = upload(
@@ -345,15 +350,21 @@ fn flow_quality() {
                 Fmt::R8u,
             );
             let (fw, fh) = Flow::output_size(W, H);
-            let mine = gpu.image(fw, fh, Fmt::Rg32f).unwrap();
+            let (gw, gh) = FlowGate::output_size(W, H);
+            let (raw, mine) = (gpu.image(fw, fh, Fmt::Rg32f).unwrap(), gpu.image(gw, gh, Fmt::Rg32f).unwrap());
+            let (half_c, half_p) = (gpu.image(fw, fh, Fmt::R32f).unwrap(), gpu.image(fw, fh, Fmt::R32f).unwrap());
             let mut cmd = gpu.begin().unwrap();
             cmd.timestamp("start");
-            flow_st.record(&mut cmd, &y8, &py8, &mine).unwrap();
+            flow_st.record(&mut cmd, &y8, &py8, &raw).unwrap();
             cmd.timestamp("flow");
+            gate.record_half(&mut cmd, &y8, &half_c).unwrap();
+            gate.record_half(&mut cmd, &py8, &half_p).unwrap();
+            gate.record(&mut cmd, &raw, &half_p, &half_c, &Golden::band8(&nlf_b, f), &mine).unwrap();
+            cmd.timestamp("flow_gate");
             let ts = cmd.submit_wait().unwrap();
             let gflow = g.sp(f, "flow");
             let golden_flow = upload(&gpu, &gflow, W, H, Fmt::Rg32f);
-            let mflow = upsample_flow(&download(&gpu, &mine), fw, fh);
+            let mflow = upsample_flow(&download(&gpu, &mine), gw, gh);
             let (prev_out, prev_y, y, x) = (
                 upload(&gpu, &g.sp(f, "prev_out"), W, H, Fmt::Rgba16f),
                 upload(&gpu, &g.sp(f, "prev_y"), W, H, Fmt::R32f),
@@ -431,7 +442,7 @@ fn flow_quality() {
                 mr.2,
                 gr.3,
                 mr.3,
-                ts[ts.len() - 1].1
+                ts[1].1
             );
         }
     }
@@ -459,4 +470,239 @@ fn upsample_flow(f: &[f32], fw: u32, fh: u32) -> Vec<f32> {
         }
     }
     out
+}
+
+/// `box8` of the reference gate: cv2.boxFilter 8x8, normalized, anchor 4 (offsets -4..+3), BORDER_REPLICATE.
+fn box8(a: &[f64], w: usize, h: usize) -> Vec<f64> {
+    let mut rows = vec![0.0; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            rows[y * w + x] = (0..8).map(|k| a[y * w + (x + k).saturating_sub(4).min(w - 1)]).sum();
+        }
+    }
+    let mut out = vec![0.0; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            out[y * w + x] = (0..8).map(|k| rows[(y + k).saturating_sub(4).min(h - 1) * w + x]).sum::<f64>() / 64.0;
+        }
+    }
+    out
+}
+
+/// The gate on the CPU (`chains.AdaptiveDenoise._flow`, in f64 with an exact bilinear remap): the keep mask of the raw
+/// flow `flow` (480x270, interleaved dx, dy) between the u8 luma `y8` and `prev_y8` (960x540) for the NLF `nlf`.
+fn gate_keep(y8: &[u8], prev_y8: &[u8], flow: &[f32], nlf: &[f32]) -> Vec<bool> {
+    let (w, h) = ((W / 4) as usize, (H / 4) as usize);
+    let half = |a: &[u8]| -> Vec<f32> {
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let s: u32 = (0..4).map(|k| a[(2 * y + k / 2) * 2 * w + 2 * x + k % 2] as u32).sum();
+                s as f32 * 0.25
+            })
+            .collect()
+    };
+    let (c, p) = (half(y8), half(prev_y8));
+    let remap = |x: f32, y: f32| -> f32 {
+        let (x, y) = (x.clamp(0.0, (w - 1) as f32), y.clamp(0.0, (h - 1) as f32));
+        let (xi, yi) = (x.floor() as usize, y.floor() as usize);
+        let (ax, ay) = (x - xi as f32, y - yi as f32);
+        let (xj, yj) = ((xi + 1).min(w - 1), (yi + 1).min(h - 1));
+        let top = p[yi * w + xi] * (1.0 - ax) + p[yi * w + xj] * ax;
+        let bot = p[yj * w + xi] * (1.0 - ax) + p[yj * w + xj] * ax;
+        top * (1.0 - ay) + bot * ay
+    };
+    let sq = |a: f32, b: f32| ((a - b) as f64).powi(2);
+    let d0: Vec<f64> = (0..w * h).map(|i| sq(c[i], p[i])).collect();
+    let df: Vec<f64> =
+        (0..w * h).map(|i| sq(c[i], remap((i % w) as f32 + flow[2 * i], (i / w) as f32 + flow[2 * i + 1]))).collect();
+    let cd: Vec<f64> = c.iter().map(|&v| v as f64).collect();
+    let (ssd0, ssdf, lvl) = (box8(&d0, w, h), box8(&df, w, h), box8(&cd, w, h));
+    let table: Vec<f64> = nlf.iter().map(|&n| (n * 255.0 * FLOW_GATE_SCALE) as f64).collect();
+    (0..w * h)
+        .map(|i| {
+            let pos = (lvl[i] / 255.0 * 8.0 - 0.5).clamp(0.0, 7.0);
+            let b = (pos as usize).min(6);
+            let sig = table[b] + (pos - b as f64) * (table[b + 1] - table[b]);
+            (ssd0[i] - ssdf[i]) / (0.177 * 2.0 * sig * sig) > FLOW_GATE_K as f64
+        })
+        .collect()
+}
+
+/// The gated flow the prototype's warp samples, on the CPU: the raw 480x270 flow (interleaved dx, dy) upsampled
+/// bilinearly to 960x540 (cv2.resize INTER_LINEAR, 960-pixel units: twice the values), zero where the parent 480 cell
+/// is rejected (`keep`).
+fn gated_960(raw: &[f32], keep: &[bool]) -> Vec<f32> {
+    let (w, h) = ((W / 4) as usize, (H / 4) as usize);
+    let at = |x: isize, y: isize, c: usize| {
+        raw[2 * (y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize) + c]
+    };
+    let mut out = vec![0.0; 2 * 4 * w * h];
+    for y in 0..2 * h {
+        let sy = (y as f32 + 0.5) / 2.0 - 0.5;
+        let (y0, ay) = (sy.floor() as isize, sy - sy.floor());
+        for x in 0..2 * w {
+            if !keep[(y / 2) * w + x / 2] {
+                continue;
+            }
+            let sx = (x as f32 + 0.5) / 2.0 - 0.5;
+            let (x0, ax) = (sx.floor() as isize, sx - sx.floor());
+            for c in 0..2 {
+                let top = at(x0, y0, c) * (1.0 - ax) + at(x0 + 1, y0, c) * ax;
+                let bot = at(x0, y0 + 1, c) * (1.0 - ax) + at(x0 + 1, y0 + 1, c) * ax;
+                out[2 * (y * 2 * w + x) + c] = 2.0 * (top * (1.0 - ay) + bot * ay);
+            }
+        }
+    }
+    out
+}
+
+/// `FlowGate` on the spatial frames of every take against the CPU reference on the engine's own raw flow: the gated
+/// 960x540 flow is the bilinear 2x upsample of the raw flow (twice the values) where the 480x270 cell is kept and zero
+/// where it is not, and the keep decision agrees with the reference (the texture units' 8-bit bilinear weights move
+/// the odd borderline patch). The kept fraction is printed next to the prototype's (the golden `flow_keep`: its DIS
+/// flow differs from this engine's, so the numbers are close, not equal).
+#[test]
+fn flow_gate_matches_reference() {
+    let gpu = Gpu::new().unwrap();
+    let flow_st = Flow::new(&gpu, W, H).unwrap();
+    let gate = FlowGate::new(&gpu, W, H).unwrap();
+    let (fw, fh) = Flow::output_size(W, H);
+    let (gw, gh) = FlowGate::output_size(W, H);
+    let n = (fw * fh) as usize;
+    let mk = |f: Fmt| gpu.image(fw, fh, f).unwrap();
+    let (raw, half_c, half_p) = (mk(Fmt::Rg32f), mk(Fmt::R32f), mk(Fmt::R32f));
+    let gated = gpu.image(gw, gh, Fmt::Rg32f).unwrap();
+    for g in takes() {
+        let (nlf_b, proto_keep) = (g.f32s("nlf_before"), g.f64s("flow_keep"));
+        for f in g.later_spatial() {
+            let (cur8, prev8) = (g.u8s(&Golden::spatial_name(f, "y8")), g.u8s(&Golden::spatial_name(f, "prev_y8")));
+            let up = |a: &[u8]| {
+                upload(&gpu, &a.iter().map(|&v| v as f32 / 255.0).collect::<Vec<_>>(), W / 2, H / 2, Fmt::R8u)
+            };
+            let (y8, py8) = (up(&cur8), up(&prev8));
+            let nlf = Golden::band8(&nlf_b, f);
+            let mut cmd = gpu.begin().unwrap();
+            cmd.timestamp("start");
+            flow_st.record(&mut cmd, &y8, &py8, &raw).unwrap();
+            cmd.timestamp("flow");
+            gate.record_half(&mut cmd, &y8, &half_c).unwrap();
+            gate.record_half(&mut cmd, &py8, &half_p).unwrap();
+            cmd.timestamp("half_mean");
+            gate.record(&mut cmd, &raw, &half_p, &half_c, &nlf, &gated).unwrap();
+            cmd.timestamp("flow_gate");
+            let ts = cmd.submit_wait().unwrap();
+            let (r, o) = (download(&gpu, &raw), download(&gpu, &gated));
+            let keep = gate_keep(&cur8, &prev8, &r, &nlf);
+            let want = gated_960(&r, &keep);
+            let (mut moving, mut disagree, mut kept, mut kept_ref) = (0usize, 0usize, 0usize, 0usize);
+            for i in 0..n {
+                let (cx, cy) = (i % fw as usize, i / fw as usize);
+                let px = [(2 * cy) * gw as usize + 2 * cx, (2 * cy) * gw as usize + 2 * cx + 1];
+                let px = [px[0], px[1], px[0] + gw as usize, px[1] + gw as usize];
+                let mismatch = px.iter().any(|&p| (0..2).any(|c| (o[2 * p + c] - want[2 * p + c]).abs() > 1e-4));
+                kept += px.iter().any(|&p| o[2 * p] != 0.0 || o[2 * p + 1] != 0.0) as usize;
+                if r[2 * i] != 0.0 || r[2 * i + 1] != 0.0 {
+                    moving += 1;
+                    kept_ref += keep[i] as usize;
+                    disagree += mismatch as usize;
+                } else {
+                    assert!(!mismatch || px.iter().any(|&p| want[2 * p] != 0.0), "a zero raw cell differs");
+                }
+            }
+            println!(
+                "{} f{f:02} FlowGate: kept {:.1} % of the vectors (reference {:.1} %, prototype's DIS {:.1} %), {disagree} of {moving} nonzero vectors differ from the reference | half_mean {:.3} ms, gate {:.3} ms",
+                g.take,
+                100.0 * kept as f64 / n as f64,
+                100.0 * kept_ref as f64 / moving.max(1) as f64,
+                100.0 * proto_keep[f - 1],
+                ts[2].1 - ts[1].1,
+                ts[3].1 - ts[2].1
+            );
+            assert!(
+                disagree * 1000 <= moving.max(1),
+                "{} f{f:02}: {disagree} of {moving} vectors differ from the reference gate",
+                g.take
+            );
+        }
+    }
+}
+
+/// The gate masks the 960x540 flow, which the warp then upsamples to 1080p (the prototype: DIS's 960x540 flow times
+/// the INTER_NEAREST-expanded keep mask, resized bilinearly): at a keep / reject boundary a rejected region must not
+/// sample any of the kept side's motion. A constant raw flow of 1 px (480x270 units) over a scene that moves by exactly
+/// that on the left half and stands still on the right gives a boundary in every row; the flow the warp samples at 1080p
+/// (the gated image upsampled as `FlowWarp` does) is compared with the prototype's order. Masking the 480x270 field
+/// and upsampling that instead (the reviewer's case: a boundary pixel gets half a vector) differs by up to 1 px.
+#[test]
+fn gate_masks_before_the_upsample() {
+    let gpu = Gpu::new().unwrap();
+    let gate = FlowGate::new(&gpu, W, H).unwrap();
+    let (fw, fh) = Flow::output_size(W, H);
+    let (gw, gh) = FlowGate::output_size(W, H);
+    let (w8, h8) = ((W / 2) as usize, (H / 2) as usize);
+    let noise = |x: usize, y: usize| -> u8 {
+        let h = ((x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663)).wrapping_mul(2654435761);
+        30 + ((h >> 16) % 191) as u8
+    };
+    let prev8: Vec<u8> = (0..w8 * h8).map(|i| noise(i % w8, i / w8)).collect();
+    // left half: the scene moved by 2 y8 pixels (1 px of the 480x270 level), right half: still
+    let cur8: Vec<u8> = (0..w8 * h8).map(|i| noise(i % w8 + if i % w8 < w8 / 2 { 2 } else { 0 }, i / w8)).collect();
+    let up = |a: &[u8]| {
+        upload(&gpu, &a.iter().map(|&v| v as f32 / 255.0).collect::<Vec<_>>(), w8 as u32, h8 as u32, Fmt::R8u)
+    };
+    let (y8, py8) = (up(&cur8), up(&prev8));
+    let raw_data: Vec<f32> = (0..(fw * fh) as usize).flat_map(|_| [1.0, 0.0]).collect();
+    let raw = upload(&gpu, &raw_data, fw, fh, Fmt::Rg32f);
+    let (half_c, half_p) = (gpu.image(fw, fh, Fmt::R32f).unwrap(), gpu.image(fw, fh, Fmt::R32f).unwrap());
+    let gated = gpu.image(gw, gh, Fmt::Rg32f).unwrap();
+    let nlf = [0.006f32; 8];
+    let mut cmd = gpu.begin().unwrap();
+    gate.record_half(&mut cmd, &y8, &half_c).unwrap();
+    gate.record_half(&mut cmd, &py8, &half_p).unwrap();
+    gate.record(&mut cmd, &raw, &half_p, &half_c, &nlf, &gated).unwrap();
+    cmd.submit_wait().unwrap();
+
+    let keep = gate_keep(&cur8, &prev8, &raw_data, &nlf);
+    let (cw, ch) = (fw as usize, fh as usize);
+    let boundary = (0..ch * cw).filter(|&i| i % cw + 1 < cw && keep[i] && !keep[i + 1]).count();
+    assert!(boundary > ch / 2, "the scene has no keep / reject boundary in most rows ({boundary})");
+    let want = upsample_flow(&gated_960(&raw_data, &keep), W / 2, H / 2);
+    let old: Vec<f32> =
+        raw_data.chunks(2).zip(&keep).flat_map(|(v, &k)| if k { [v[0], v[1]] } else { [0.0, 0.0] }).collect();
+    let old_order = upsample_flow(&old, fw, fh);
+    let differ = want.iter().zip(&old_order).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(differ > 0.25, "the two orders do not differ here ({differ})");
+    let got = upsample_flow(&download(&gpu, &gated), gw, gh);
+    let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!(
+        "gate boundary: {boundary} boundary rows, mask-then-upsample differs by up to {differ:.2} px, engine vs prototype order {err:.2e} px"
+    );
+    assert!(err < 1e-3, "the flow the warp samples differs from the prototype's order by {err} px");
+}
+
+/// `ScenePercentile` (the p95 of y[::8, ::8]) on the golden deblocked luma against the golden `scene_p95`: the stored
+/// luma is fp16 (0.05 % at 0.8, 0.1 % at 0.15), the histogram 0.07 %.
+#[test]
+fn scene_p95_matches_golden() {
+    let gpu = Gpu::new().unwrap();
+    let mut st = ScenePercentile::new(&gpu, W, H).unwrap();
+    for g in takes() {
+        let p95 = g.f64s("scene_p95");
+        for &f in &g.spatial {
+            let y = upload(&gpu, &g.sp(f, "y"), W, H, Fmt::R32f);
+            let mut cmd = gpu.begin().unwrap();
+            st.record(&mut cmd, &y).unwrap();
+            cmd.submit_wait().unwrap();
+            let mine = st.percentile(0.95).unwrap() as f64;
+            let err = (mine / p95[f] - 1.0).abs();
+            println!(
+                "{} f{f:02} ScenePercentile: p95 {mine:.5} vs golden {:.5} ({:.3} %)",
+                g.take,
+                p95[f],
+                err * 100.0
+            );
+            assert!(err <= 0.002, "{} f{f:02}: scene p95 {mine} vs golden {}", g.take, p95[f]);
+        }
+    }
 }
