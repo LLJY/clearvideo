@@ -247,7 +247,15 @@ def cmd_shim(a) -> None:
         cpu.append(dc)
     print(f"back to back x200: wall p50 {pct(lat, .5):.3f} p99 {pct(lat, .99):.3f} max {max(lat):.3f} ms, "
           f"calling thread CPU p50 {pct(cpu, .5):.3f} ms")
+    t0 = time.perf_counter()
     shim.close()
+    t1 = time.perf_counter()
+    shim = SegShim(a.dir, shim.lib)
+    t2 = time.perf_counter()
+    _, first, _ = shim.seg(x0)
+    shim.close()
+    print(f"cvv_seg_close {(t1 - t0) * 1e3:.1f} ms, cvv_seg_open {(t2 - t1) * 1e3:.1f} ms, first cvv_seg after open "
+          f"{first:.1f} ms")
     os.environ["CVV_NPU_FAULT"] = "timeout"
     f = SegShim(a.dir, shim.lib)
     del os.environ["CVV_NPU_FAULT"]
