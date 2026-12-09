@@ -479,8 +479,8 @@ class FaceTone:
 
 
 # The look: the user's live tunables, one step -2..2 each (0 = the tuned default). The engine's look.rs mirrors this
-# table; `MafTone`, `AdaptiveSharpen` and `AdaptiveDenoise` take a `look` dict of steps ({"room": -2, "face": 1, ...},
-# missing = 0).
+# table; `MafTone`, `AdaptiveSharpen`, `AdaptiveDenoise` and `Background` take a `look` dict ({"room": -2, "face": 1,
+# "background": "blur", ...}, missing = the default).
 LOOK = {
     "room": (0.45, 0.55, 0.669, 0.80, 1.0),  # highlight anchor target: linear-luma p95, darken only (1.0 = off)
     "face": (0.40, 0.425, 0.45, 0.50, 0.55),  # FaceTone target, sRGB
@@ -489,7 +489,13 @@ LOOK = {
     "warmth": (-0.07, -0.035, 0.0, 0.035, 0.07),  # white-balance tilt t: linear gains (1 + t, 1, 1 - t), see look_params
     # noise reduction, (a_max, k, b) per step, see denoise_params; the shipped step is the middle one
     "denoise": ((0.70, 2.0, 0.25), (0.78, 2.5, 0.35), (0.85, 3.0, 0.45), (0.90, 3.5, 0.55), (0.93, 4.0, 0.60)),
+    "blur": (6.0, 9.0, 13.0, 19.0, 28.0),  # background blur (Light .. Strong): Gaussian sigma in 1080p pixels, background.py
 }
+# The look's keys that are not steps: a choice (the first is the default) or a path ("" by default). `background`: Off
+# (the chain unchanged), Blur, Image (`background_image`, a .cvbg; missing or invalid falls back to the blur at the
+# `blur` step); `segmentation`: the person mask at 30 Hz ("full") or 15 Hz ("light").
+LOOK_CHOICES = {"background": ("off", "blur", "image"), "segmentation": ("full", "light")}
+LOOK_PATHS = ("background_image",)
 ANCHOR_FLOOR = 0.4  # the anchor never darkens by more than this factor (cannot bind at the default target)
 FACE_FADE_P95 = (0.15, 0.40)  # MafTone's face lift fades out as the pre-chain's scene p95 (sRGB luma) falls through this range
 FLOW_GATE_K = 3.0  # AdaptiveDenoise keeps a flow vector only where the motion explains the patch better than chance by this many sigma
@@ -497,11 +503,24 @@ FLOW_GATE_SCALE = 0.7  # the noise sigma of the 480x270 luma over the NLF (the c
 
 
 def look_value(look, key):
-    """LOOK[key] at the step `look` holds for it (0 when absent). Unknown keys and non-integer or out-of-range steps
-    are errors, like the engine's look.toml."""
-    if not set(look or {}) <= set(LOOK):
-        raise ValueError(f"unknown look keys {sorted(set(look) - set(LOOK))}")
-    step = (look or {}).get(key, 0)
+    """LOOK[key] at the step `look` holds for it (0 when absent); the value itself for a LOOK_CHOICES key (default: the
+    first choice) or a LOOK_PATHS key (default ""). Unknown keys, non-integer or out-of-range steps, unknown choices and
+    non-string paths are errors, like the engine's look.toml."""
+    look = look or {}
+    known = set(LOOK) | set(LOOK_CHOICES) | set(LOOK_PATHS)
+    if not set(look) <= known:
+        raise ValueError(f"unknown look keys {sorted(set(look) - known)}")
+    if key in LOOK_CHOICES:
+        value = look.get(key, LOOK_CHOICES[key][0])
+        if not isinstance(value, str) or value not in LOOK_CHOICES[key]:
+            raise ValueError(f"look {key} = {value!r}: expected one of {', '.join(LOOK_CHOICES[key])}")
+        return value
+    if key in LOOK_PATHS:
+        value = look.get(key, "")
+        if not isinstance(value, str):
+            raise ValueError(f"look {key} = {value!r}: expected a path string")
+        return value
+    step = look.get(key, 0)
     if isinstance(step, bool) or not isinstance(step, int) or not -2 <= step <= 2:
         raise ValueError(f"look {key} = {step!r}: expected an integer from -2 to 2")
     return LOOK[key][step + 2]
@@ -732,10 +751,13 @@ class AdaptiveDenoise:
             if taps is not None:
                 taps["pre_sigma"] = s_med
                 self._tap_state(taps, "after")
+            ctx["pre"], ctx["flow"] = x, None  # for Background: the pre-chain output, no flow on the first frame
             return x
         if taps is not None:
             taps.update(pre_prev_out=self.prev_out, pre_prev_y=self.prev_y, pre_prev_y8=self.prev_y8)
-        flow = cv2.resize(self._flow(y8, self.prev_y8), (W, H)) * 2  # current -> previous
+        gated = self._flow(y8, self.prev_y8)  # 960x540, in its own pixels: Background warps the mask with it
+        ctx["flow"] = gated
+        flow = cv2.resize(gated, (W, H)) * 2  # current -> previous
         warped = self._warp(self.prev_out, flow)
         d = cv2.GaussianBlur(np.abs(warped @ LUMA - y), (7, 7), 0)
         warped_y = self._warp(self.prev_y, flow)
@@ -758,7 +780,9 @@ class AdaptiveDenoise:
         smooth = cv2.ximgproc.guidedFilter(yo, yo, 2, (self.eps_k * s_med) ** 2)[..., None]
         beta = np.minimum(self.blend + 0.4 * (1 - w / self.a_max), 1)
         o[..., :1] = yo + beta[..., None] * (smooth - yo)
-        return cv2.cvtColor(o, cv2.COLOR_YCrCb2RGB)
+        pre = cv2.cvtColor(o, cv2.COLOR_YCrCb2RGB)
+        ctx["pre"] = pre
+        return pre
 
 class Unflatten:
     """Pre-SVDLUT: SVDLUT was trained on camera-default renderings, not on a
@@ -801,8 +825,13 @@ class ShadowToe:
         b = min(self.bp, 0.6 * self.pivot)
         if taps is not None:
             taps.update(toe_pct=bp, toe_bp_after=self.bp, toe_b=b, toe_active=b > self.black)
+        return self.apply(x, b)
+
+    def apply(self, x, b):
+        """The toe at black point b (the EMA'd one, capped): identity when b <= black."""
         if b <= self.black:
             return x
+        y = x @ LUMA
         b_eff = (b - self.black) / (1 - b / self.pivot) ** 2
         f = np.maximum(y - b_eff * np.maximum(1 - y / self.pivot, 0) ** 2, 0)
         return np.clip(x * (f / np.maximum(y, 1e-4))[..., None], 0, 1)
@@ -820,6 +849,7 @@ class AdaptiveSharpen:
         self.sigma, self.k = sigma, k
 
     def __call__(self, x, ctx):
+        ctx["post_in"] = x  # the final pass's image: Background's guide and blur source
         ycc = cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)
         y = ycc[..., 0]
         noise = ctx.get("sigma")
@@ -831,6 +861,46 @@ class AdaptiveSharpen:
         detail = y - cv2.GaussianBlur(y, (0, 0), self.sigma)
         ycc[..., 0] = y + self.amount * detail * np.clip((np.abs(detail) - thr) / thr, 0, 1)
         return cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+
+
+class Background:
+    """The background (look `background` "blur" or "image"), after AdaptiveSharpen: the final output pass composites
+    the sharpened image over the blurred one or the picture. bench/background.py holds the algorithm and its GPU spec;
+    this drives it per frame. The network runs on the pre-chain output (ctx["pre"]) of every frame (`segmentation`
+    "full", 30 Hz) or of the frames the face detector skips ("light", 15 Hz); its mask reaches the stage as
+    `background.TIMING[rate]` says, warped by the pre-chain's gated flow (ctx["flow"]). AdaptiveSharpen's input
+    (ctx["post_in"]) is the guide and the blur source. No mask (before the first one arrives): the whole frame is
+    background. A missing or invalid image falls back to the blur at the `blur` step (logged once). `oracle`: the
+    network (default: the integer oracle, `background.Oracle`). The startup delay and an outage: background.simulate."""
+
+    def __init__(self, look=None, oracle=None):
+        import background as bg
+        mode = look_value(look, "background")
+        assert mode != "off", "Off has no background stage"
+        self.bg, self.oracle = bg, oracle
+        self.sigma, self.rate = look_value(look, "blur"), look_value(look, "segmentation")
+        self.image = None
+        if mode == "image":
+            try:
+                self.image = bg.read_cvbg(look_value(look, "background_image")).astype(np.float32) / np.float32(255)
+            except (OSError, bg.CvbgError) as e:
+                print(f"background image unusable ({e}); using the blur", file=sys.stderr)
+        self.feed, self.i = bg.Feed(self.rate, **bg.TIMING[self.rate]), 0
+
+    def __call__(self, x, ctx):
+        i, bg = self.i, self.bg
+        self.i += 1
+        mask = None
+        if self.feed.due(i):
+            if self.oracle is None:
+                self.oracle = bg.Oracle()
+            mask = self.oracle(bg.seg_input(ctx["pre"]))
+        flow = ctx["flow"]
+        z = self.feed.step(i, mask, None if flow is None else bg.flow_at_mask(flow))
+        guide = ctx["post_in"]
+        alpha = bg.matte(z, guide)
+        back = self.image if self.image is not None else bg.blur_background(guide, alpha, self.sigma)
+        return bg.composite(x, alpha, back)
 
 
 class Model:
@@ -901,8 +971,14 @@ LOOK_STAGES = (AdaptiveDenoise, MafTone, AdaptiveSharpen)  # the stages that tak
 
 
 def build_stages(name, look=None):
-    """The stages of chain `name`, the look-aware ones (`LOOK_STAGES`) under `look` (None: the default look)."""
-    return [f(look=look) if f in LOOK_STAGES else f() for f in CHAINS[name][1]]
+    """The stages of chain `name`, the look-aware ones (`LOOK_STAGES`) under `look` (None: the default look), and the
+    Background stage last when the look turns it on (it needs AdaptiveDenoise and AdaptiveSharpen)."""
+    stages = [f(look=look) if f in LOOK_STAGES else f() for f in CHAINS[name][1]]
+    if look_value(look, "background") != "off":
+        if not {AdaptiveDenoise, AdaptiveSharpen} <= set(CHAINS[name][1]):
+            raise ValueError(f"{name}: the background needs AdaptiveDenoise and AdaptiveSharpen")
+        stages.append(Background(look))
+    return stages
 
 
 def frame_noise(prev_y, y):
