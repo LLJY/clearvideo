@@ -178,6 +178,77 @@ def cmd_hw(a) -> None:
     sys.exit(1 if bad_frames or bad_tensors else 0)
 
 
+def cmd_profile(a) -> None:
+    """Measurement only: the backbone built with rn18.cc's per-op cycle records (resnet18.build(profile=True)) at
+    30 Hz for a.frames frames; per layer the cycles of the slowest core (the gap before the layer's first activation
+    and its op span), the cycles inside its activation, convolution and output calls and the waits before them
+    (means over cores), and each dispatch's wall time. Exits non-zero if any frame's features differ from the
+    oracle's."""
+    import design
+    import resnet18 as R
+
+    built = design.compile_parts([R.build(profile=True)], "backbone-prof")
+    layers, tensors, s_bytes, w_bytes = R.plan()
+    names = ("backbone_a", "backbone_b")
+    d = Xrt(built / "final.xclbin", {e: built / f"insts_{e}.bin" for e in names},
+            [R.X_BYTES, w_bytes, s_bytes + 2 * R.PROF_BYTES])
+    d.write(1, R.weights_blob())
+    ref = load_ref(TAKES[0])
+    feat_off = tensors["feat"].off
+    ncore = len(R.COLS) * R.NJ
+    ranges = R.op_ranges()
+    recs, wall, bad = [], {e: [] for e in names}, 0
+    t0 = time.perf_counter()
+    for i in range(a.frames + 5):
+        w = t0 + i / 30 - time.perf_counter()
+        if w > 0:
+            time.sleep(w)
+        k = i % len(ref["rgb224"])
+        d.write(0, R.x_input(ref["rgb224"][k]))
+        dt = [d.run(e) for e in names]
+        s = d.read(2, 2 * R.PROF_BYTES, s_bytes).view(np.uint32).reshape(2, ncore, -1)
+        bad += int((R.features_from_feat(d.read(2, R.FEAT_LEN, feat_off)) != ref["sums"][k]).any())
+        if i < 5:
+            continue
+        for e, x in zip(names, dt):
+            wall[e].append(x)
+        recs.append(np.concatenate([s[e, :, :(b - a_) * R.PROF_REC].reshape(ncore, b - a_, R.PROF_REC)
+                                    for e, (a_, b) in enumerate(ranges)], 1).astype(np.int64))
+    r = np.stack(recs)                                    # [frame, core, op, field] (rn18.cc `Prof`)
+    tab = R.core_table(0, 0).reshape(-1, R.E)
+    nw, nout = tab[:, R.F["NW"]], tab[:, R.F["NOUT"]]
+    rel = lambda x, base: (x - base) % (1 << 32)        # noqa: E731
+    a0, a1, w0, wl, w1, o0, o1 = (r[..., f] for f in range(7))
+    w_end = np.where(nw > 0, w1, a1)
+    end = np.where(nout > 0, o1, w_end)
+    phases = {"ingest": rel(a1, a0), "w.wait": np.where(nw > 0, rel(w0, a1), 0),
+              "conv": np.where(nw > 0, rel(w1, w0), 0), "busy": np.where(nw > 0, rel(w1, wl) * nw, 0),
+              "o.wait": np.where(nout > 0, rel(o0, w_end), 0), "out": np.where(nout > 0, rel(o1, o0), 0)}
+    span = rel(end, a0)
+    gap = np.zeros_like(span)
+    for o in range(1, r.shape[2]):
+        if o not in (a_ for a_, _ in ranges):
+            gap[..., o] = rel(a0[..., o], end[..., o - 1])
+    print(f"timer cycles per layer, means over {len(r)} frames: gap (before the layer's first activation) and "
+          f"gap + span of the slowest core; the phases are means over the cores (busy: last slot's call x slots)")
+    print(f"{'layer':16s} {'passes':>6} {'gap':>7} {'g+span':>7} | " + " ".join(f"{k:>7}" for k in phases))
+    crit = {e: 0.0 for e in names}
+    o = 0
+    for L in layers:
+        sl = slice(o, o + L.npass)
+        cs = (span[..., sl] + gap[..., sl]).sum(2).max(1).mean()
+        crit[names[0] if o < ranges[1][0] else names[1]] += cs
+        print(f"{L.name:16s} {L.npass:6d} {gap[..., sl].sum(2).max(1).mean():7.0f} {cs:7.0f} | "
+              + " ".join(f"{v[..., sl].sum(2).mean():7.0f}" for v in phases.values()))
+        o += L.npass
+    for e, (a_, b) in zip(names, ranges):
+        core_span = np.median(rel(end[..., b - 1], a0[..., a_]).max(1))
+        print(f"{e}: wall p50 {pct(wall[e], .5):.3f} ms; slowest core first act -> last out {core_span:.0f} cycles; "
+              f"sum of the layers' gap + span {crit[e]:.0f}")
+    print(f"frames differing from the oracle: {bad} of {a.frames + 5}")
+    sys.exit(1 if bad else 0)
+
+
 CVV_FACE_HEADS = 67200   # cv_video_npu.h: int16 values of cvv_face's output
 
 
@@ -464,9 +535,11 @@ def main() -> None:
     p.add_argument("--counters", action="store_true", help="print xrt-smi's per-context counters at the end")
     p = sub.add_parser("fault")
     p.add_argument("dir", type=Path, help="the install or a staged version directory")
+    p = sub.add_parser("profile")
+    p.add_argument("--frames", type=int, default=60)
     a = ap.parse_args()
     {"ref": cmd_ref, "hw": cmd_hw, "shim": cmd_shim, "parity": cmd_parity, "cadence": cmd_cadence,
-     "fault": cmd_fault}[a.cmd](a)
+     "fault": cmd_fault, "profile": cmd_profile}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -278,12 +278,47 @@ static inline void put_s2(uint8_t *d, const uint8_t *s, int win, int wk) {
   split_px(d + (wk + 1) * 8, d + 8, s, win); // pixel 2i -> odd plane i; pixel 2i+1 -> even plane i+1
 }
 
+#ifdef RN_PROFILE
+// Measurement only (npu/tests/test_resnet18.py profile, built with -DRN_PROFILE): per op, P_N int32 past the pooled
+// sums: the core timer at the start of the first and the end of the last call of each phase (activation, weight,
+// output), and at the start of the last weight call (its duration times the slot count is the convolution's busy
+// time). Reading the timer costs hundreds of cycles, so only those calls read it. rn_prof emits a dispatch's records.
+enum Prof { P_A0, P_A1, P_W0, P_WL, P_W1, P_O0, P_O1, P_N = 8 };
+static inline int32_t cycles() { return read_tm(0x340F8); } // the core module's Timer_Low
+static inline int32_t *prof_rec(const uint8_t *ar, const int32_t *tab, int op) {
+  return (int32_t *)(ar + tab[F_FEAT_OFF] + 512) + op * P_N;
+}
+struct ProfScope {
+  int32_t *p;
+  int f_end;
+  ProfScope(const uint8_t *ar, const int32_t *tab, int op, int s, int n, int f_first, int f_last, int f_end)
+      : p(prof_rec(ar, tab, op)), f_end(s == n - 1 ? f_end : -1) {
+    if (s == 0 || (f_last >= 0 && s == n - 1)) {
+      const int32_t c = cycles();
+      if (s == 0)
+        p[f_first] = c;
+      if (f_last >= 0 && s == n - 1)
+        p[f_last] = c;
+    }
+  }
+  ~ProfScope() {
+    if (f_end >= 0)
+      p[f_end] = cycles();
+  }
+};
+#define PROFILE(count, f_first, f_last, f_end)                                                                      \
+  ProfScope prof_scope(ar, tab, op, s, tab[op * E + count], f_first, f_last, f_end)
+#else
+#define PROFILE(count, f_first, f_last, f_end)
+#endif
+
 } // namespace
 
 extern "C" {
 
 // Activation object `s` of op `op`: input rows, else a residual row.
 void rn_act(const uint8_t *__restrict obj, uint8_t *__restrict ar, const int32_t *__restrict tab, int32_t op, int32_t s) {
+  PROFILE(F_NACT, P_A0, -1, P_A1);
   const int32_t *t = tab + op * E;
   const int kind = t[F_KIND], ibs = t[F_IBS], in_row = t[F_IN_ROW], wk = t[F_WK], win = t[F_WIN];
   if (s == 0) {
@@ -340,6 +375,7 @@ void rn_act(const uint8_t *__restrict obj, uint8_t *__restrict ar, const int32_t
 
 // Weight slot `s` of op `op`: block s / nchunk of this core, input-channel chunk s % nchunk.
 void rn_w(const uint8_t *__restrict obj, uint8_t *__restrict ar, const int32_t *__restrict tab, int32_t op, int32_t s) {
+  PROFILE(F_NW, P_W0, P_WL, P_W1);
   aie::set_rounding(aie::rounding_mode::conv_even);
   aie::set_saturation(aie::saturation_mode::saturate);
   const int32_t *t = tab + op * E;
@@ -350,6 +386,7 @@ void rn_w(const uint8_t *__restrict obj, uint8_t *__restrict ar, const int32_t *
 // Output object `s` of op `op`: one output row of this core's blocks (the stem: one block's row; the last layer:
 // its average-pool sums).
 void rn_out(uint8_t *__restrict obj, const uint8_t *__restrict ar, const int32_t *__restrict tab, int32_t op, int32_t s) {
+  PROFILE(F_NOUT, P_O0, -1, P_O1);
   const int32_t *t = tab + op * E;
   const int kind = t[F_KIND], wk = t[F_WK], wo = t[F_WOUT], nbc = t[F_NBC];
   if (kind == MAXP) {
@@ -368,5 +405,17 @@ void rn_out(uint8_t *__restrict obj, const uint8_t *__restrict ar, const int32_t
   for (int bl = 0; bl < nbc; bl++)
     copy_bytes(obj + bl * wo * 8, st + (s * nbc + bl) * wk * 8, wo * 8);
 }
+
+#ifdef RN_PROFILE
+// The profile records of ops [first, end) into one output object (896 bytes, zero padded).
+void rn_prof(uint8_t *__restrict obj, const uint8_t *__restrict ar, const int32_t *__restrict tab, int32_t first,
+             int32_t end) {
+  int32_t *o = (int32_t *)obj;
+  const int32_t *p = prof_rec(ar, tab, first);
+  const int n = (end - first) * P_N;
+  for (int i = 0; i < 224; i++)
+    o[i] = i < n ? p[i] : 0;
+}
+#endif
 
 } // extern "C"

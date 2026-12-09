@@ -63,6 +63,8 @@ ACT = 3584                   # activation object: one stage-1..4 row
 SLOT_W = 4608                # weight bytes of a slot
 SLOT = SLOT_W + 64           # + bias[8], mult[8]
 OUT = 896                    # one core's share of an output row
+PROF_REC = 8                 # int32 per op of a profile record (rn18.cc `Prof`)
+PROF_BYTES = len(COLS) * NJ * OUT   # one dispatch's profile records: [column][core][OUT bytes]
 E = 32                       # int32 fields per op (rn18.cc `Field`)
 ARENA = 36864                # arena bytes per core (rn18.cc's regions)
 FEAT_BYTES = 512             # 16 blocks x 8 int32: the pooled sums of one core
@@ -376,8 +378,9 @@ def _ty(n: int, dtype=np.int8):
     return np.ndarray[(n,), np.dtype[dtype]]
 
 
-def build(cols: tuple[int, ...] = COLS):
-    """The backbone's Parts for design.compose (see npu/design.py)."""
+def build(cols: tuple[int, ...] = COLS, profile: bool = False):
+    """The backbone's Parts for design.compose (see npu/design.py). `profile` (measurement only, never installed):
+    rn18.cc's per-op cycle records, drained after each dispatch's last layer to S[s_bytes + e * PROF_BYTES]."""
     import aie.iron as iron  # noqa: F401
     from aie.dialects.arith import index_cast
     from aie.extras.types import i32 as mlir_i32
@@ -393,16 +396,19 @@ def build(cols: tuple[int, ...] = COLS):
 
     assert tuple(cols) == COLS, "the backbone's mapping is laid out for columns 0-4"
     layers, tensors, s_bytes, w_bytes = plan()
+    s_arg = s_bytes + (2 * PROF_BYTES if profile else 0)
     nops = n_ops()
     ntab = nops * E
-    arena_t = _ty(ARENA + FEAT_BYTES)
+    arena_t = _ty(ARENA + FEAT_BYTES + (nops * PROF_REC * 4 if profile else 0))
     tab_t = _ty(ntab, np.int32)
     i32 = np.int32
     k_act = ExternalFunction("rn_act", source_file=str(KERNELS / "rn18.cc"),
                              arg_types=[_ty(ACT), arena_t, tab_t, i32, i32],
-                             include_dirs=[str(KERNELS), aie_kernels_dir()])
+                             include_dirs=[str(KERNELS), aie_kernels_dir()],
+                             compile_flags=["-DRN_PROFILE"] if profile else [])
     k_w = k_act.object_file.bind("rn_w", [_ty(SLOT), arena_t, tab_t, i32, i32])
     k_out = k_act.object_file.bind("rn_out", [_ty(OUT), arena_t, tab_t, i32, i32])
+    k_prof = [k_act.object_file.bind("rn_prof", [_ty(OUT), arena_t, tab_t, i32, i32])] if profile else []
 
     acts = [ObjectFifo(_ty(ACT), name=f"rn_a{c}", depth=2) for c in cols]
     wts = [ObjectFifo(_ty(SLOT), name=f"rn_w{j}", depth=2) for j in range(NJ)]
@@ -411,7 +417,7 @@ def build(cols: tuple[int, ...] = COLS):
                                 names=[f"rn_o{c}_{j}" for j in range(NJ)], depths=[2] * NJ)
             for i, c in enumerate(cols)]
 
-    def core(a_h, w_h, o_h, tab, arena, ka, kw, ko):
+    def core(a_h, w_h, o_h, tab, arena, ka, kw, ko, kp=None):
         def i32v(x):
             return index_cast(mlir_i32(), x)
 
@@ -437,13 +443,18 @@ def build(cols: tuple[int, ...] = COLS):
                 o = o_h.acquire(1)
                 ko(o, arena, tab, opi, i32v(s))
                 o_h.release(1)
+        if kp is not None:
+            o = o_h.acquire(1)
+            kp(o, arena, tab, i32v(first), i32v(end))
+            o_h.release(1)
 
     workers = []
     for i, c in enumerate(cols):
         for j in range(NJ):
             tab = Buffer(tab_t, name=f"rn_tab{c}_{j}", initial_value=core_table(i, j))
             arena = Buffer(arena_t, name=f"rn_arena{c}_{j}")
-            workers.append(Worker(core, [acts[i].cons(), wts[j].cons(), subs[i][j].prod(), tab, arena, k_act, k_w, k_out],
+            workers.append(Worker(core, [acts[i].cons(), wts[j].cons(), subs[i][j].prod(), tab, arena, k_act, k_w, k_out,
+                                         *k_prof],
                                   tile=Tile(c, 2 + j), dynamic_objfifo_lowering=True,
                                   name=f"rn_core{c}_{j}"))
 
@@ -451,6 +462,11 @@ def build(cols: tuple[int, ...] = COLS):
         X, W, S = bufs
         a_hs, w_hs, o_hs = handles
         x_t = tensors["x"]
+        if profile:  # lets the cores read their timer (rn18.cc cycles: lda.tm needs Core_Processor_Bus enabled)
+            from aie.dialects.aiex import npu_maskwrite32
+            for c in cols:
+                for j in range(NJ):
+                    npu_maskwrite32(column=c, row=2 + j, address=0x32038, value=1, mask=1)
         tg = TaskGroup()
         for i in range(len(cols)):
             a_hs[i].fill(W, TensorAccessPattern((w_bytes,), ctrl_off(e), [ACT], [1]), group=tg, wait=True)
@@ -459,11 +475,11 @@ def build(cols: tuple[int, ...] = COLS):
             tg = TaskGroup()
             for i in range(len(cols)):
                 if L.avg:
-                    o_hs[i].drain(S, TensorAccessPattern((s_bytes,), tensors["feat"].off + i * NJ * OUT, [NJ * OUT], [1]),
+                    o_hs[i].drain(S, TensorAccessPattern((s_arg,), tensors["feat"].off + i * NJ * OUT, [NJ * OUT], [1]),
                                   group=tg, wait=True)
                 else:
                     a, b = L.rows[i]
-                    o_hs[i].drain(S, TensorAccessPattern((s_bytes,), L.out.off + a * L.out.row, [(b - a) * L.out.row], [1]),
+                    o_hs[i].drain(S, TensorAccessPattern((s_arg,), L.out.off + a * L.out.row, [(b - a) * L.out.row], [1]),
                                   group=tg, wait=True)
             for p in range(L.npass):
                 if L.nslot:
@@ -473,7 +489,7 @@ def build(cols: tuple[int, ...] = COLS):
                 for i in range(len(cols)):
                     y0, y1 = L.passes[i][p]
                     first, nrows, step, _ = L.in_rows(y0, y1 - y0)
-                    src, buf, size = (L.src, X, X_BYTES) if L.src is x_t else (L.src, S, s_bytes)
+                    src, buf, size = (L.src, X, X_BYTES) if L.src is x_t else (L.src, S, s_arg)
                     if L.kind == C1S2:  # even rows, even pixels; two rows an object (an odd count reads one more)
                         icb, wh = L.q.cin // 8, src.w // 2
                         tap = TensorAccessPattern((size,), src.off + first * src.row, [2 * cdiv(nrows, 2), icb, wh, 8],
@@ -483,8 +499,14 @@ def build(cols: tuple[int, ...] = COLS):
                     a_hs[i].fill(buf, tap, group=tg, wait=True)
                     if L.skip is not None:
                         sk = L.skip
-                        a_hs[i].fill(S, TensorAccessPattern((s_bytes,), sk.off + y0 * sk.row, [(y1 - y0) * sk.row], [1]),
+                        a_hs[i].fill(S, TensorAccessPattern((s_arg,), sk.off + y0 * sk.row, [(y1 - y0) * sk.row], [1]),
                                      group=tg, wait=True)
+            tg.finish()
+        if profile:
+            tg = TaskGroup()
+            for i in range(len(cols)):
+                o_hs[i].drain(S, TensorAccessPattern((s_arg,), s_bytes + e * PROF_BYTES + i * NJ * OUT, [NJ * OUT], [1]),
+                              group=tg, wait=True)
             tg.finish()
 
     k = split_index()
@@ -494,11 +516,11 @@ def build(cols: tuple[int, ...] = COLS):
                [f.prod(tile=Tile(j, 0)) for j, f in enumerate(wts)],
                [f.cons(tile=Tile(c, 0)) for f, c in zip(outs, cols)]]
     key = hashlib.sha256(b"".join(core_table(i, j).tobytes() for i in range(len(cols)) for j in range(NJ))
-                         + repr((ARENA, SLOT, ACT, OUT, k)).encode()).hexdigest()
+                         + repr((ARENA, SLOT, ACT, OUT, k, profile)).encode()).hexdigest()
     layout = {"X_BYTES": X_BYTES, "X_PIXELS": IN_W * IN_W, "W_BYTES": w_bytes, "S_BYTES": s_bytes,
               "FEAT_OFF": tensors["feat"].off, "FEAT_COLS": len(cols), "FEAT_CORES": NJ, "FEAT_STRIDE": OUT,
               "FEAT_PER_CORE": 512 // NJ, "N_FEAT": 512, "FEAT_SCALE": float(np.float32(qnet().by_name()["avgpool"].out_scale))}
-    return Parts("backbone", workers, [_ty(X_BYTES), _ty(w_bytes), _ty(s_bytes)], handles, None, key,
+    return Parts("backbone", workers, [_ty(X_BYTES), _ty(w_bytes), _ty(s_arg)], handles, None, key,
                  [KERNELS / "rn18.cc", KERNELS / "cvk_common.h", HERE / "resnet18.py"], layout, entries)
 
 
