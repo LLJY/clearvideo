@@ -38,9 +38,12 @@ fn clear<'a>(clear_p: &'a Pipeline, cmd: &mut Cmd<'a>, dst: &'a Buffer, n: u32) 
 
 /// `chains.deblock_luma` on the OpenCV YCrCb Y of the decoded input, then back to RGB, plus the optical-flow input
 /// y8, in one pass over the input. Input: Rgba16f holding the decoder's k/255 values; threshold t =
-/// `scal[t_index]`. Outputs: y (R32f, deblocked), x (Rgba16f), y8 (R8u, half size: INTER_AREA of trunc(y * 255)).
+/// `scal[t_index]`. Outputs: y (R32f, deblocked), y8 (R8u, half size: INTER_AREA of trunc(y * 255)) and, when given,
+/// x (Rgba16f: the deblocked RGB). Only the first frame needs x as an image: later, `MctfClean` computes x from the
+/// input and y as it reads them.
 pub struct Deblock {
     pipe: Pipeline,
+    pipe_x: Pipeline,
     w: u32,
     h: u32,
 }
@@ -48,7 +51,12 @@ pub struct Deblock {
 impl Deblock {
     pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<Deblock> {
         ensure!(w.is_multiple_of(8) && h.is_multiple_of(8), "Deblock needs a multiple of 8 per side, got {w}x{h}");
-        Ok(Deblock { pipe: pipe(gpu, shaders::DEBLOCK, &[SI, SB, SI, SI, SI], 12)?, w, h })
+        Ok(Deblock {
+            pipe: pipe(gpu, shaders::DEBLOCK, &[SI, SB, SI, SI], 12)?,
+            pipe_x: pipe(gpu, shaders::DEBLOCK_X, &[SI, SB, SI, SI, SI], 12)?,
+            w,
+            h,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -59,21 +67,27 @@ impl Deblock {
         scal: &'a Buffer,
         t_index: u32,
         y: &'a Image,
-        x: &'a Image,
+        x: Option<&'a Image>,
         y8: &'a Image,
     ) -> Result<()> {
         let (w, h) = (self.w, self.h);
         check(input, w, h, Fmt::Rgba16f, "Deblock input")?;
         check(y, w, h, Fmt::R32f, "Deblock y")?;
-        check(x, w, h, Fmt::Rgba16f, "Deblock x")?;
         check(y8, w / 2, h / 2, Fmt::R8u, "Deblock y8")?;
         ensure!(scal.size() >= 4 * (t_index as usize + 1), "Deblock: t index {t_index} beyond the scalar buffer");
-        cmd.dispatch(
-            &self.pipe,
-            &[Res::Image(input), Res::Buffer(scal), Res::Image(y), Res::Image(x), Res::Image(y8)],
-            push_u32(&[w, h, t_index]),
-            [groups(w, 32), groups(h, 32), 1],
-        );
+        let push = [w, h, t_index];
+        let groups = [groups(w, 32), groups(h, 32), 1];
+        match x {
+            Some(x) => {
+                check(x, w, h, Fmt::Rgba16f, "Deblock x")?;
+                let res = [Res::Image(input), Res::Buffer(scal), Res::Image(y), Res::Image(x), Res::Image(y8)];
+                cmd.dispatch(&self.pipe_x, &res, push_u32(&push), groups);
+            }
+            None => {
+                let res = [Res::Image(input), Res::Buffer(scal), Res::Image(y), Res::Image(y8)];
+                cmd.dispatch(&self.pipe, &res, push_u32(&push), groups);
+            }
+        }
         Ok(())
     }
 }
@@ -519,17 +533,19 @@ impl Default for DenoiseParams {
     }
 }
 
-/// The motion-compensated temporal blend and the guided-filter clean, in two passes:
-///   1. MCTF, warped = the history `prev_out` remapped by the flow (as `FlowWarp`),
-///      w = a_max exp(-(d / (4 interp(y, BINS, rej)))^2), blend = x + w (warped - x), fused with the chroma
-///      guided-filter coefficients of the blend (each tile recomputes the blend on its 8-pixel halo); writes blend
-///      (Rgba16f, the history) and w (R16f)
-///   2. the clean with sigma = `scal[sigma_index]`: chroma guided by Y (r 8, eps (6 sigma)^2), luma self-guided
-///      (r 2, eps (k sigma)^2) blended by min(1, b + 0.4 (1 - w / a_max)) → dst (Rgba16f)
+/// The motion-compensated temporal blend and the guided-filter clean, in three passes:
+///   1. MCTF, per pixel: x = the deblocked RGB from the decoded `input` and the deblocked `y` (what `Deblock` stores
+///      as x), warped = the history `prev_out` remapped by the flow (as `FlowWarp`),
+///      w = a_max exp(-(d / (4 interp(y, BINS, rej)))^2), blend = x + w (warped - x) → `blend` (Rgba16f: the
+///      history, with w in its alpha)
+///   2. the chroma guided-filter coefficients of the blend (r 8, eps (6 sigma)^2, sigma = `scal[sigma_index]`)
+///   3. the clean: chroma guided by Y with those coefficients, luma self-guided (r 2, eps (k sigma)^2) blended by
+///      min(1, b + 0.4 (1 - w / a_max)) → dst (Rgba16f)
 ///
-/// a_max, k and b are the look's `DenoiseParams` (push constants, 0.85, 3 and 0.45 by default). A timestamp
-/// labelled `mctf_ab` marks the end of the first pass.
+/// a_max, k and b are the look's `DenoiseParams` (push constants, 0.85, 3 and 0.45 by default). Timestamps labelled
+/// `mctf` and `guided_ab` mark the ends of the first two passes.
 pub struct MctfClean {
+    mctf: Pipeline,
     ab: Pipeline,
     out: Pipeline,
     ab_c: Image,
@@ -541,8 +557,9 @@ impl MctfClean {
     pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<MctfClean> {
         ensure!(w > 8 && h > 8, "MctfClean needs more than 8 pixels per side");
         Ok(MctfClean {
-            ab: pipe(gpu, shaders::MCTF_AB, &[SI, SI, TX, TX, SI, SB, SI, SI, SI], 48)?,
-            out: pipe(gpu, shaders::GUIDED_OUT, &[SI, SI, SI, SB, SI], 24)?,
+            mctf: pipe(gpu, shaders::MCTF, &[SI, SI, TX, TX, SI, SI], 44)?,
+            ab: pipe(gpu, shaders::GUIDED_AB, &[SI, SB, SI], 12)?,
+            out: pipe(gpu, shaders::GUIDED_OUT, &[SI, SI, SB, SI], 24)?,
             ab_c: gpu.image(w, h, Fmt::Rgba16f)?,
             w,
             h,
@@ -553,7 +570,7 @@ impl MctfClean {
     pub fn record<'a>(
         &'a self,
         cmd: &mut Cmd<'a>,
-        x: &'a Image,
+        input: &'a Image,
         y: &'a Image,
         prev_out: &'a Image,
         flow: &'a Image,
@@ -563,49 +580,51 @@ impl MctfClean {
         scal: &'a Buffer,
         sigma_index: u32,
         blend: &'a Image,
-        w_out: &'a Image,
         dst: &'a Image,
     ) -> Result<()> {
         let (w, h) = (self.w, self.h);
-        check(x, w, h, Fmt::Rgba16f, "MctfClean x")?;
+        check(input, w, h, Fmt::Rgba16f, "MctfClean input")?;
         check(y, w, h, Fmt::R32f, "MctfClean y")?;
         check(prev_out, w, h, Fmt::Rgba16f, "MctfClean prev_out")?;
         check_flow(flow, w, h, "MctfClean")?;
         check(d, w, h, Fmt::R16f, "MctfClean d")?;
         check(blend, w, h, Fmt::Rgba16f, "MctfClean blend")?;
-        check(w_out, w, h, Fmt::R16f, "MctfClean w")?;
         check(dst, w, h, Fmt::Rgba16f, "MctfClean output")?;
         ensure!(
             scal.size() >= 4 * (sigma_index as usize + 1),
             "MctfClean: sigma index {sigma_index} beyond the buffer"
         );
-        let mut push = [0u32; 12];
+        let mut push = [0u32; 11];
         for (p, v) in push.iter_mut().zip(rej) {
             *p = v.to_bits();
         }
-        push[8..].copy_from_slice(&[w, h, sigma_index, look.a_max.to_bits()]);
+        push[8..].copy_from_slice(&[w, h, look.a_max.to_bits()]);
         cmd.dispatch(
-            &self.ab,
+            &self.mctf,
             &[
-                Res::Image(x),
+                Res::Image(input),
                 Res::Image(y),
                 Res::Image(prev_out),
                 Res::Image(flow),
                 Res::Image(d),
-                Res::Buffer(scal),
                 Res::Image(blend),
-                Res::Image(w_out),
-                Res::Image(&self.ab_c),
             ],
             push_u32(&push),
-            [groups(w, 32), groups(h, 16), 1], // TW x TH of mctf_ab.comp
+            [groups(w, 16), groups(h, 16), 1],
         );
-        cmd.timestamp("mctf_ab");
+        cmd.timestamp("mctf");
+        cmd.dispatch(
+            &self.ab,
+            &[Res::Image(blend), Res::Buffer(scal), Res::Image(&self.ab_c)],
+            push_u32(&[w, h, sigma_index]),
+            [groups(w, 32), groups(h, 16), 1], // TW x TH of guided_ab.comp
+        );
+        cmd.timestamp("guided_ab");
         cmd.dispatch(
             &self.out,
-            &[Res::Image(blend), Res::Image(w_out), Res::Image(&self.ab_c), Res::Buffer(scal), Res::Image(dst)],
+            &[Res::Image(blend), Res::Image(&self.ab_c), Res::Buffer(scal), Res::Image(dst)],
             push_u32(&[w, h, sigma_index, look.eps_k.to_bits(), look.blend.to_bits(), look.a_max.to_bits()]),
-            [groups(w, 16), groups(h, 16), 1],
+            [groups(w, 32), groups(h, 16), 1], // TW x TH of guided_out.comp
         );
         Ok(())
     }

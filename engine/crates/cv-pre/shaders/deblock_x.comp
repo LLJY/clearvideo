@@ -1,0 +1,5 @@
+#version 450
+// Deblock with x (the first frame, whose x is the history and the output). deblock.glsl.
+
+#define DEBLOCK_X
+#include "deblock.glsl"

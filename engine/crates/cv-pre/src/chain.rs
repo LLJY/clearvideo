@@ -60,13 +60,11 @@ pub struct PreChain {
     blend: [Image; 2],
     /// The 2x2 mean of y8 in DN (R32f, the flow's size), the gate's c and p.
     half: [Image; 2],
-    x: Image,
     flow_img: Image,
     /// `flow_img` after the significance gate, at 960x540: what the warp and the MCTF read.
     flow_gated: Image,
     warped_y: Image,
     d: Image,
-    w_img: Image,
     pre: Image,
     scal: Buffer,
     hist: Buffer,
@@ -110,12 +108,10 @@ impl PreChain {
             y8: [half()?, half()?],
             half: [gpu.image(fw, fh, Fmt::R32f)?, gpu.image(fw, fh, Fmt::R32f)?],
             blend: [img(Fmt::Rgba16f)?, img(Fmt::Rgba16f)?],
-            x: img(Fmt::Rgba16f)?,
             flow_img: gpu.image(fw, fh, Fmt::Rg32f)?,
             flow_gated: gpu.image(gw, gh, Fmt::Rg32f)?,
             warped_y: img(Fmt::R32f)?,
             d: img(Fmt::R16f)?,
-            w_img: img(Fmt::R16f)?,
             pre: img(Fmt::Rgba16f)?,
             scal: gpu.buffer(16, Mem::Readback)?,
             hist: gpu.buffer(HIST_BYTES, Mem::Readback)?,
@@ -151,8 +147,9 @@ impl PreChain {
         );
         let (c, p) = (self.cur, self.cur ^ 1);
         let first = self.first;
-        // The first frame's x is its own history (prev_out = x): write it straight into the history slot.
-        let x = if first { &self.blend[c] } else { &self.x };
+        // The first frame's x is its own history (prev_out = x): deblock writes it straight into the history slot.
+        // Later frames have no x image: the MCTF computes x from the input and y.
+        let x = first.then_some(&self.blend[c]);
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
@@ -167,7 +164,7 @@ impl PreChain {
         self.gate.record_half(&mut cmd, &self.y8[c], &self.half[c])?;
         cmd.timestamp("half_mean");
         if first {
-            self.an224.record(&mut cmd, x, &self.rgb224)?;
+            self.an224.record(&mut cmd, &self.blend[c], &self.rgb224)?;
             cmd.timestamp("analysis224");
             self.ts = [Some(cmd.submit_wait()?), None];
             let (sigma, t) = self.read_scalar(SIGMA_DEBLOCK);
@@ -213,7 +210,7 @@ impl PreChain {
         cmd.timestamp("sigma");
         self.mctf.record(
             &mut cmd,
-            &self.x,
+            input,
             &self.y[c],
             &self.blend[p],
             &self.flow_gated,
@@ -223,7 +220,6 @@ impl PreChain {
             &self.scal,
             SIGMA_PUBLISHED,
             &self.blend[c],
-            &self.w_img,
             &self.pre,
         )?;
         cmd.timestamp("guided_out");

@@ -199,6 +199,17 @@ pub fn download(gpu: &Gpu, img: &Image) -> Vec<f32> {
     }
 }
 
+/// The alpha channel of an Rgba16f image as f32.
+pub fn download_alpha(gpu: &Gpu, img: &Image) -> Vec<f32> {
+    assert_eq!(img.format(), Fmt::Rgba16f);
+    let n = (img.width() * img.height()) as usize;
+    let mut buf = gpu.buffer(n * 8, Mem::Readback).unwrap();
+    let mut cmd = gpu.begin().unwrap();
+    cmd.copy_image_to_buffer(img, &buf);
+    cmd.submit_wait().unwrap();
+    buf.mapped().as_chunks::<8>().0.iter().map(|c| f16::from_le_bytes([c[6], c[7]]).to_f32()).collect()
+}
+
 /// An Upload buffer holding `vals` (the stages' scalar slots).
 pub fn scalars(gpu: &Gpu, vals: &[f32]) -> Buffer {
     let mut b = gpu.buffer(4 * vals.len().max(4), Mem::Upload).unwrap();

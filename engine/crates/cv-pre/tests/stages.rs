@@ -4,7 +4,8 @@
 mod common;
 
 use common::{
-    DENOISE_FIXTURES, DENOISE_TAKE, Golden, H, TAKES, W, download, golden, golden_in, max_abs_u8, psnr, scalars, upload,
+    DENOISE_FIXTURES, DENOISE_TAKE, Golden, H, TAKES, W, download, download_alpha, golden, golden_in, max_abs_u8, psnr,
+    scalars, upload,
 };
 use cv_gpu::{Fmt, Gpu, Image, Mem};
 use cv_pre::{
@@ -41,7 +42,7 @@ fn deblock(gpu: &Gpu, st: &Deblock, input: &Image, t: f32) -> (Image, Image, Ima
     let (y, x, y8) = (img(gpu, Fmt::R32f), img(gpu, Fmt::Rgba16f), gpu.image(W / 2, H / 2, Fmt::R8u).unwrap());
     let scal = scalars(gpu, &[t]);
     let mut cmd = gpu.begin().unwrap();
-    st.record(&mut cmd, input, &scal, 0, &y, &x, &y8).unwrap();
+    st.record(&mut cmd, input, &scal, 0, &y, Some(&x), &y8).unwrap();
     cmd.submit_wait().unwrap();
     (y, x, y8)
 }
@@ -109,15 +110,15 @@ fn flow_warp_mctf_guided() {
 
             // MCTF (re-warping the golden history by the golden flow) + guided clean, from golden x, y, d, rej and
             // sigma
-            let (x, gd) = (rgb("x"), upload(&gpu, &g.sp(f, "d"), W, H, Fmt::R16f));
-            let (out, w, pre) = (img(&gpu, Fmt::Rgba16f), img(&gpu, Fmt::R16f), img(&gpu, Fmt::Rgba16f));
+            let (input, gd) = (rgb("in"), upload(&gpu, &g.sp(f, "d"), W, H, Fmt::R16f));
+            let (out, pre) = (img(&gpu, Fmt::Rgba16f), img(&gpu, Fmt::Rgba16f));
             let scal = scalars(&gpu, &[sigma[f] as f32]);
             let rej = Golden::band8(&rej_a, f);
             let mut cmd = gpu.begin().unwrap();
-            mctf.record(&mut cmd, &x, &y, &prev_out, &flow, &gd, &rej, &look, &scal, 0, &out, &w, &pre).unwrap();
+            mctf.record(&mut cmd, &input, &y, &prev_out, &flow, &gd, &rej, &look, &scal, 0, &out, &pre).unwrap();
             cmd.submit_wait().unwrap();
             let pm = psnr(&download(&gpu, &out), &g.sp(f, "mctf"));
-            let pwt = psnr(&download(&gpu, &w), &g.sp(f, "w"));
+            let pwt = psnr(&download_alpha(&gpu, &out), &g.sp(f, "w"));
             let pp = psnr(&download(&gpu, &pre), &g.sp(f, "pre"));
             println!(
                 "{} f{f:02} (a_max {}, k {}, b {}) FlowWarp: warped_y {pwy:.1}, d {pd:.1} dB | MctfClean: mctf {pm:.1}, w {pwt:.1}, pre {pp:.1} dB",
@@ -365,11 +366,11 @@ fn flow_quality() {
             let gflow = g.sp(f, "flow");
             let golden_flow = upload(&gpu, &gflow, W, H, Fmt::Rg32f);
             let mflow = upsample_flow(&download(&gpu, &mine), gw, gh);
-            let (prev_out, prev_y, y, x) = (
+            let (prev_out, prev_y, y, input) = (
                 upload(&gpu, &g.sp(f, "prev_out"), W, H, Fmt::Rgba16f),
                 upload(&gpu, &g.sp(f, "prev_y"), W, H, Fmt::R32f),
                 upload(&gpu, &g.sp(f, "y"), W, H, Fmt::R32f),
-                upload(&gpu, &g.sp(f, "x"), W, H, Fmt::Rgba16f),
+                upload(&gpu, &g.sp(f, "in"), W, H, Fmt::Rgba16f),
             );
             let gy = g.sp(f, "y");
             let moving: Vec<bool> = gflow.as_chunks::<2>().0.iter().map(|v| v[0].hypot(v[1]) > 2.0).collect();
@@ -390,13 +391,13 @@ fn flow_quality() {
             let mut res = Vec::new();
             for fl in [&golden_flow, &mine] {
                 let (warped_y, d) = (img(&gpu, Fmt::R32f), img(&gpu, Fmt::R16f));
-                let (out, w, pre) = (img(&gpu, Fmt::Rgba16f), img(&gpu, Fmt::R16f), img(&gpu, Fmt::Rgba16f));
+                let (out, pre) = (img(&gpu, Fmt::Rgba16f), img(&gpu, Fmt::Rgba16f));
                 let mut cmd = gpu.begin().unwrap();
                 warp.record(&mut cmd, &prev_out, &prev_y, &y, fl, &warped_y, &d).unwrap();
                 let look = DenoiseParams::default();
                 mctf.record(
                     &mut cmd,
-                    &x,
+                    &input,
                     &y,
                     &prev_out,
                     fl,
@@ -406,13 +407,12 @@ fn flow_quality() {
                     &scal,
                     0,
                     &out,
-                    &w,
                     &pre,
                 )
                 .unwrap();
                 cmd.submit_wait().unwrap();
                 let wy = download(&gpu, &warped_y);
-                let wv = download(&gpu, &w);
+                let wv = download_alpha(&gpu, &out);
                 let (mut r_all, mut r_mov, mut w_all, mut w_mov) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
                 for i in 0..gy.len() {
                     let r = (wy[i] - gy[i]).abs() as f64 * 255.0;
