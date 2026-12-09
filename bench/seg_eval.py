@@ -39,6 +39,7 @@ import onnxruntime as ort  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).parent))
 import camera_probe as cp  # noqa: E402  (read-only: only to cap the YuNet session's threads)
+import background as B  # noqa: E402  (the background stage's mask path: motion / timing / upsample stages)
 import chains  # noqa: E402  (read-only use: AdaptiveDenoise, face_of, constants)
 
 cv2.setNumThreads(THREADS)
