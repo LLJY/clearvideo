@@ -1,10 +1,11 @@
-//! GPU ms per stage of `PostChain::run` at 1080p after warm-up, on a golden frame with a face and an active toe
-//! (`cargo test --release -p cv-post --test timing -- --nocapture`). Reports; asserts only that every stage ran.
+//! GPU ms per stage of `PostChain::run_packed` into YUYV (the live path: the last pass toes, sharpens and packs) at
+//! 1080p after warm-up, on a golden frame with a face and an active toe (`cargo test --release -p cv-post --test
+//! timing -- --nocapture`). Reports; asserts only that every stage ran.
 
 mod common;
 
 use common::{Golden, one_face};
-use cv_gpu::{Gpu, upload_rgb};
+use cv_gpu::{Gpu, Image, PackOut, YuyvOut, upload_rgb};
 use cv_post::{FaceSlot, GTAB_LEN, HEIGHT, LTAB_LEN, PostChain, PostParams, PostTimings, WIDTH};
 use std::time::Instant;
 
@@ -17,6 +18,7 @@ fn post_chain_gpu_ms() {
     let f = 10;
     let gpu = Gpu::new().unwrap();
     let mut chain = PostChain::new(&gpu).unwrap();
+    let mut yuyv = YuyvOut::new(&gpu, WIDTH, HEIGHT).unwrap();
     let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
     let (gtab, ltab, bias) = (g.f32s("gtab"), g.f32s("ltab"), g.f32s("bias"));
     let face = g.faces()[f].expect("frame 10 of the bright take has a face");
@@ -29,14 +31,14 @@ fn post_chain_gpu_ms() {
         scene_p95: g.f64s("scene_p95")[f] as f32,
     };
     for _ in 0..WARMUP {
-        chain.run(&gpu, &input, &p).unwrap();
+        run(&mut chain, &gpu, &input, &p, &mut yuyv);
     }
 
     let mut sum = PostTimings::default();
     let (mut totals, mut walls) = (Vec::with_capacity(FRAMES), Vec::with_capacity(FRAMES));
     for _ in 0..FRAMES {
         let t0 = Instant::now();
-        chain.run(&gpu, &input, &p).unwrap();
+        run(&mut chain, &gpu, &input, &p, &mut yuyv);
         walls.push(t0.elapsed().as_secs_f64() * 1e3);
         let t = chain.timings();
         totals.push(t.total() as f64);
@@ -46,7 +48,7 @@ fn post_chain_gpu_ms() {
     }
     let n = FRAMES as f32;
     let mean: Vec<f32> = fields(&sum).iter().map(|v| v / n).collect();
-    let names = ["svdlut", "face_mask", "face_stat", "facetone", "luma_pct", "toe", "sharpen"];
+    let names = ["face_mask", "face_stat", "anchor_pct", "facetone", "sharpen"];
     for (name, v) in names.iter().zip(&mean) {
         println!("{name:10} {v:.3} ms");
     }
@@ -68,11 +70,11 @@ fn post_chain_gpu_ms() {
     let mut mask = 0.0;
     for i in 0..20 {
         p.faces = one_face(Some(if i % 2 == 0 { other } else { face }));
-        chain.run(&gpu, &input, &p).unwrap();
+        run(&mut chain, &gpu, &input, &p, &mut yuyv);
         mask += chain.timings().face_mask;
     }
     println!("face mask rebuild (when the box changes) {:.3} ms", mask / 20.0);
-    assert!(mean.iter().enumerate().all(|(i, &v)| i == 1 || v > 0.0), "a stage did not run: {mean:?}");
+    assert!(mean.iter().enumerate().all(|(i, &v)| i == 0 || v > 0.0), "a stage did not run: {mean:?}");
 }
 
 /// GPU ms by the number of faces (0 to 4) on the 4-face frame of the multi-face take `multi-synth-c`: the stages that
@@ -87,6 +89,7 @@ fn post_chain_gpu_ms_per_face() {
     assert_eq!(all.iter().flatten().count(), 4, "frame {f} of multi-synth-c holds four faces");
     let gpu = Gpu::new().unwrap();
     let mut chain = PostChain::new(&gpu).unwrap();
+    let mut yuyv = YuyvOut::new(&gpu, WIDTH, HEIGHT).unwrap();
     let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
     let (gtab, ltab, bias) = (g.f32s("gtab"), g.f32s("ltab"), g.f32s("bias"));
     let mut p = PostParams {
@@ -102,11 +105,11 @@ fn post_chain_gpu_ms_per_face() {
     for n in 0..=4 {
         p.faces = std::array::from_fn(|i| if i < n { all[i] } else { None });
         for _ in 0..WARMUP {
-            chain.run(&gpu, &input, &p).unwrap();
+            run(&mut chain, &gpu, &input, &p, &mut yuyv);
         }
         let (mut total, mut stat, mut tone) = (0.0, 0.0, 0.0);
         for _ in 0..FRAMES {
-            chain.run(&gpu, &input, &p).unwrap();
+            run(&mut chain, &gpu, &input, &p, &mut yuyv);
             let t = chain.timings();
             (total, stat, tone) = (total + t.total(), stat + t.face_stat, tone + t.facetone);
         }
@@ -116,7 +119,7 @@ fn post_chain_gpu_ms_per_face() {
         let (mut total_m, mut mask_m) = (0.0, 0.0);
         for i in 0..FRAMES {
             let q = PostParams { gtab: p.gtab, ltab: p.ltab, bias: p.bias, faces: moved(8 * (i as u32 % 2)), ..p };
-            chain.run(&gpu, &input, &q).unwrap();
+            run(&mut chain, &gpu, &input, &q, &mut yuyv);
             let t = chain.timings();
             (total_m, mask_m) = (total_m + t.total(), mask_m + t.face_mask);
         }
@@ -137,10 +140,16 @@ fn post_chain_gpu_ms_per_face() {
     );
 }
 
-fn fields(t: &PostTimings) -> [f32; 7] {
-    [t.svdlut, t.face_mask, t.face_stat, t.facetone, t.luma_pct, t.toe, t.sharpen]
+fn run(chain: &mut PostChain, gpu: &Gpu, input: &Image, p: &PostParams, yuyv: &mut YuyvOut) {
+    let out = PackOut::Yuyv(yuyv);
+    chain.run_packed(gpu, input, p, &out).unwrap();
+    std::hint::black_box(out.packed()[0]);
 }
 
-fn fields_mut(t: &mut PostTimings) -> [&mut f32; 7] {
-    [&mut t.svdlut, &mut t.face_mask, &mut t.face_stat, &mut t.facetone, &mut t.luma_pct, &mut t.toe, &mut t.sharpen]
+fn fields(t: &PostTimings) -> [f32; 5] {
+    [t.face_mask, t.face_stat, t.anchor_pct, t.facetone, t.sharpen]
+}
+
+fn fields_mut(t: &mut PostTimings) -> [&mut f32; 5] {
+    [&mut t.face_mask, &mut t.face_stat, &mut t.anchor_pct, &mut t.facetone, &mut t.sharpen]
 }

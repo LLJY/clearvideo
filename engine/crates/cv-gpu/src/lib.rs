@@ -1,6 +1,6 @@
 //! Vulkan base for ClearVideo: an ash device on RADV with one compute queue, resources, compute dispatch with
 //! a full compute->compute barrier after every dispatch, timestamp queries, the MJPEG `Decoder`, and the
-//! `YuyvOut` / `Rgb8Out` output converters.
+//! `YuyvOut` / `Rgb8Out` output converters (and `PackOut`, for a last pass that packs the frame itself).
 //!
 //! Synchronization contract (so cv-pre/cv-post never touch it): all images stay in `GENERAL` layout; the copy
 //! helpers insert their own barriers; `Cmd::submit_wait` returns with device writes visible to the host.
@@ -20,7 +20,7 @@ mod shaders {
 }
 
 pub use cmd::{Cmd, Timestamps};
-pub use convert::{Rgb8Out, YuyvOut, download_rgb, upload_rgb};
+pub use convert::{PackOut, Rgb8Out, YuyvOut, download_rgb, upload_rgb};
 pub use decoder::{DecodeTimings, Decoder, ExportInfo};
 pub use gpu::Gpu;
 pub use hist::Hist;

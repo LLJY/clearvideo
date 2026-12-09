@@ -1,9 +1,12 @@
-//! `PostChain::run` and `PostChain::set_look` make no Rust heap allocation per frame after warm-up, on every path:
-//! face present (with the mask rebuilt when the box moves) and absent, toe active, the look switching between two
-//! settings. A separate test binary, so the counting allocator sees only this test's thread.
+//! `PostChain::run`, `PostChain::run_packed` and `PostChain::set_look` make no Rust heap allocation per frame after
+//! warm-up, on every path: face present (with the mask rebuilt when the box moves) and absent, toe active, the look
+//! switching between two settings, each output (the image, YUYV and rgb24 packed by the last pass). A separate test
+//! binary, so the counting allocator sees only this test's thread.
 
-use cv_gpu::{Gpu, upload_rgb};
-use cv_post::{Birth, FACE_SLOTS, FaceSlot, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, PostChain, PostParams, WIDTH};
+use cv_gpu::{Gpu, PackOut, Rgb8Out, YuyvOut, upload_rgb};
+use cv_post::{
+    Birth, FACE_SLOTS, FaceSlot, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, PostChain, PostParams, ShadowToe, WIDTH,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -84,6 +87,8 @@ fn steady_state_frames_do_not_allocate() {
             ..LookParams::default()
         },
     ];
+    let mut yuyv = YuyvOut::new(&gpu, WIDTH, HEIGHT).unwrap();
+    let mut rgb8 = Rgb8Out::new(&gpu, WIDTH, HEIGHT).unwrap();
     let mut ran = [false; 2]; // the toe, a mask rebuild
     let mut frame = |i: usize| {
         chain.set_look(&looks[(i / 6) % 2]);
@@ -95,11 +100,22 @@ fn steady_state_frames_do_not_allocate() {
             sigma: 0.004,
             scene_p95: 0.8,
         };
-        let out = chain.run(&gpu, &input, &p).unwrap();
-        std::hint::black_box((out.width(), chain.state()));
-        let t = chain.timings();
-        ran[0] |= t.toe > 0.0;
-        ran[1] |= t.face_mask > 0.0;
+        let first = match i % 3 {
+            0 => chain.run(&gpu, &input, &p).unwrap().width() as u8,
+            1 => {
+                let out = PackOut::Yuyv(&mut yuyv);
+                chain.run_packed(&gpu, &input, &p, &out).unwrap();
+                out.packed()[0]
+            }
+            _ => {
+                let out = PackOut::Rgb8(&mut rgb8);
+                chain.run_packed(&gpu, &input, &p, &out).unwrap();
+                out.packed()[0]
+            }
+        };
+        std::hint::black_box((first, chain.state()));
+        ran[0] |= chain.state().bp.is_some_and(ShadowToe::active);
+        ran[1] |= chain.timings().face_mask > 0.0;
     };
     // Warm-up: command slots and their scratch lists grow on first use; cover every path (every face pattern, the
     // look switches) a few times.

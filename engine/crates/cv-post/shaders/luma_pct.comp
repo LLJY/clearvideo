@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// LumaPercentile: histogram of x @ LUMA at stride 8 (y[::8, ::8]), for ShadowToe's 0.5th percentile.
+// LumaPercentile: histogram of x @ LUMA at stride 8 (y[::8, ::8]), for ShadowToe's 0.5th percentile (linear mode: the
+// anchor's p95). The stage the golden tests check; the chain counts it in facetone_pre.comp (svdlut_hist.comp).
 
 #include "common.glsl"
 

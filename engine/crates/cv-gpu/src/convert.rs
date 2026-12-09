@@ -1,4 +1,7 @@
 //! Working image -> packed output formats (YUYV for the loopback, rgb24 for offline output), and host transfers.
+//!
+//! A frame's producer can pack it in its own last pass instead (cv-post's sharpen): it writes the converter's buffer
+//! through [`PackOut`] in the converter's layout, which saves this module's pass and a submission.
 
 use crate::cmd::check_same_size;
 use crate::resources::{Bind, Buffer, Fmt, Image, Mem, Pipeline, Res, push_u32, spirv_words};
@@ -94,6 +97,55 @@ impl Rgb8Out {
 
     pub fn gpu_ms(&self) -> f32 {
         self.gpu_ms
+    }
+}
+
+/// The converter a frame ends in, for a producer that packs the frame in its own last pass: that pass writes
+/// `buffer` in the converter's layout (the bytes its shader would write), and `packed` reads the frame once the
+/// producer's submission completed. `convert` is the converter's own pass, for a frame no such producer made.
+pub enum PackOut<'o> {
+    Yuyv(&'o mut YuyvOut),
+    Rgb8(&'o mut Rgb8Out),
+}
+
+impl<'o> PackOut<'o> {
+    /// The frame size the converter packs.
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            PackOut::Yuyv(c) => (c.w, c.h),
+            PackOut::Rgb8(c) => (c.w, c.h),
+        }
+    }
+
+    /// The host-readable buffer the frame is packed into.
+    pub fn buffer(&self) -> &Buffer {
+        match self {
+            PackOut::Yuyv(c) => &c.out,
+            PackOut::Rgb8(c) => &c.out,
+        }
+    }
+
+    /// The frame a producer packed into `buffer`, after its submission completed. The converter ran no pass of its
+    /// own: its `gpu_ms` is 0 until its next `convert`.
+    pub fn packed(self) -> &'o [u8] {
+        match self {
+            PackOut::Yuyv(c) => {
+                c.gpu_ms = 0.0;
+                c.out.mapped()
+            }
+            PackOut::Rgb8(c) => {
+                c.gpu_ms = 0.0;
+                c.out.mapped()
+            }
+        }
+    }
+
+    /// Pack `img` with the converter's own pass (`YuyvOut::convert`, `Rgb8Out::convert`).
+    pub fn convert(self, gpu: &Gpu, img: &Image) -> Result<&'o [u8]> {
+        match self {
+            PackOut::Yuyv(c) => c.convert(gpu, img),
+            PackOut::Rgb8(c) => c.convert(gpu, img),
+        }
     }
 }
 

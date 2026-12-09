@@ -1,0 +1,7 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// FaceTone of the pre-chain output with the SVDLUT applied in the pass, plus the toe's histogram (facetone.glsl): the
+// chain's pass.
+
+#define FROM_PRE
+#include "facetone.glsl"
