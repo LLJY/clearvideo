@@ -308,9 +308,10 @@ fn check_flow(flow: &Image, w: u32, h: u32, what: &str) -> Result<()> {
 }
 
 /// Warp the history by the flow (bilinear, border replicate) and the MCTF difference statistic, in one pass:
-/// warped_y (R32f), d = 7x7 Gaussian of |warped . LUMA - y| (R16f). The flow (Rg32f) is either full resolution or a
-/// smaller dense flow in its own pixels (`Flow`'s output), upsampled bilinearly and scaled. The warped RGB is not
-/// stored: `MctfClean` re-warps the history itself.
+/// warped_y (R32f, only at the calibration sample y[::2, ::2], the half-size image of `FlowWarp::warped_y_size`:
+/// all `BandStats` reads), d = 7x7 Gaussian of |warped . LUMA - y| (R16f). The flow (Rg32f) is either full
+/// resolution or a smaller dense flow in its own pixels (`Flow`'s output), upsampled bilinearly and scaled. The
+/// warped RGB is not stored: `MctfClean` re-warps the history itself.
 pub struct FlowWarp {
     pipe: Pipeline,
     w: u32,
@@ -320,6 +321,11 @@ pub struct FlowWarp {
 impl FlowWarp {
     pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<FlowWarp> {
         Ok(FlowWarp { pipe: pipe(gpu, shaders::WARP, &[TX, TX, TX, SI, SI, SI], 8)?, w, h })
+    }
+
+    /// The size of warped_y for a `w` x `h` frame: y[::2, ::2].
+    pub fn warped_y_size(w: u32, h: u32) -> (u32, u32) {
+        (w.div_ceil(2), h.div_ceil(2))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -338,7 +344,8 @@ impl FlowWarp {
         check(prev_y, w, h, Fmt::R32f, "FlowWarp prev_y")?;
         check(y, w, h, Fmt::R32f, "FlowWarp y")?;
         check_flow(flow, w, h, "FlowWarp")?;
-        check(warped_y, w, h, Fmt::R32f, "FlowWarp warped_y")?;
+        let (sw, sh) = FlowWarp::warped_y_size(w, h);
+        check(warped_y, sw, sh, Fmt::R32f, "FlowWarp warped_y")?;
         check(d, w, h, Fmt::R16f, "FlowWarp d")?;
         cmd.dispatch(
             &self.pipe,
@@ -479,8 +486,9 @@ impl ScenePercentile {
 }
 
 /// The calibration statistics: on y[::2, ::2], flat pixels (Sobel of a sigma-2 Gaussian < 0.02) count per luma
-/// band into histograms of dy_in = y - warped_y and of d (layout in `calib`), accumulated straight into the
-/// host-readable `out` of `HIST_BYTES`. `calib::band_results` turns them into MAD sigma and median(d).
+/// band into histograms of dy_in = y - warped_y (`FlowWarp`'s, at that sample) and of d (layout in `calib`),
+/// accumulated straight into the host-readable `out` of `HIST_BYTES`. `calib::band_results` turns them into MAD
+/// sigma and median(d).
 pub struct BandStats {
     blur_p: Pipeline,
     hist_p: Pipeline,
@@ -511,11 +519,11 @@ impl BandStats {
         out: &'a Buffer,
     ) -> Result<()> {
         let (w, h) = (self.w, self.h);
+        let (sw, sh) = FlowWarp::warped_y_size(w, h);
         check(y, w, h, Fmt::R32f, "BandStats y")?;
-        check(warped_y, w, h, Fmt::R32f, "BandStats warped_y")?;
+        check(warped_y, sw, sh, Fmt::R32f, "BandStats warped_y")?;
         check(d, w, h, Fmt::R16f, "BandStats d")?;
         ensure!(out.size() >= HIST_BYTES, "BandStats: output buffer below {HIST_BYTES} bytes");
-        let (sw, sh) = (w.div_ceil(2), h.div_ceil(2));
         clear(&self.clear_p, cmd, out, (HIST_BYTES / 4) as u32);
         cmd.dispatch(
             &self.blur_p,

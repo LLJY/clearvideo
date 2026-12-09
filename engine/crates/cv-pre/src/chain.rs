@@ -66,6 +66,7 @@ pub struct PreChain {
     flow_img: Image,
     /// `flow_img` after the significance gate, at 960x540: what the warp and the MCTF read.
     flow_gated: Image,
+    /// At the calibration sample y[::2, ::2] only.
     warped_y: Image,
     d: Image,
     pre: Image,
@@ -90,6 +91,7 @@ impl PreChain {
         let half = || gpu.image(w / 2, h / 2, Fmt::R8u);
         let (fw, fh) = Flow::output_size(w, h);
         let (gw, gh) = FlowGate::output_size(w, h);
+        let (sw, sh) = FlowWarp::warped_y_size(w, h);
         let flow = Flow::new(gpu, w, h)?;
         Ok(PreChain {
             w,
@@ -115,7 +117,7 @@ impl PreChain {
             blend: [img(Fmt::Rgba16f)?, img(Fmt::Rgba16f)?],
             flow_img: gpu.image(fw, fh, Fmt::Rg32f)?,
             flow_gated: gpu.image(gw, gh, Fmt::Rg32f)?,
-            warped_y: img(Fmt::R32f)?,
+            warped_y: gpu.image(sw, sh, Fmt::R32f)?,
             d: img(Fmt::R16f)?,
             pre: img(Fmt::Rgba16f)?,
             scal: gpu.buffer(16, Mem::Readback)?,

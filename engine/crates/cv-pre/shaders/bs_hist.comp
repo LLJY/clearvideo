@@ -12,7 +12,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(binding = 0, r32f) uniform readonly image2D blur;   // subsampled
 layout(binding = 1, r32f) uniform readonly image2D y;
-layout(binding = 2, r32f) uniform readonly image2D warped_y;
+layout(binding = 2, r32f) uniform readonly image2D warped_y;   // subsampled
 layout(binding = 3, r16f) uniform readonly image2D d;
 layout(binding = 4) buffer Hist { uint hist[]; } hb;
 
@@ -42,7 +42,7 @@ void main() {
     ivec2 p = 2 * q;
     float yv = imageLoad(y, p).r;
     uint band = uint(clamp(int(yv * 8.0), 0, 7));
-    float dy = yv - imageLoad(warped_y, p).r;
+    float dy = yv - imageLoad(warped_y, q).r;
     float dv = imageLoad(d, p).r;
     int i = clamp(int(floor((asinh(dy / pc.e) + pc.u_max) * (float(pc.nb) / (2.0 * pc.u_max)))), 0, int(pc.nb) - 1);
     int j = clamp(int(floor(asinh(dv / pc.e) * (float(pc.nd) / pc.u_max))), 0, int(pc.nd) - 1);
