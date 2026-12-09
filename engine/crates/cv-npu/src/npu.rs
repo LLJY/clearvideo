@@ -68,8 +68,12 @@ type HeadsFn = unsafe extern "C" fn(*mut c_void, *mut usize) -> *const u8;
 type ErrorFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type CloseFn = unsafe extern "C" fn(*mut c_void);
 
-/// The install symlink, `~/.local/lib/clearvideo/npu`.
+/// The install symlink, `~/.local/lib/clearvideo/npu`; `$CLEARVIDEO_NPU_DIR` moves it, as for `build-npu.sh` and
+/// `npu/tests/install.py` (testing a staged version directory).
 fn install_link() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLEARVIDEO_NPU_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
     Ok(PathBuf::from(home).join(".local/lib/clearvideo/npu"))
 }
