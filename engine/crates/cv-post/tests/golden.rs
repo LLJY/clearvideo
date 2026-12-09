@@ -3,11 +3,11 @@
 
 mod common;
 
-use common::{DARK, Golden, TAKES, opt, psnr};
+use common::{DARK, Golden, MULTI, TAKES, one_face, one_gain, opt, psnr};
 use cv_gpu::{Gpu, download_rgb, upload_rgb};
 use cv_post::{
-    FaceStat, FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain, PostParams, PostState,
-    ShadowToe, Sharpen, SvdlutApply, WIDTH, face_fade,
+    Birth, FACE_SLOTS, FaceStat, FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain,
+    PostParams, PostState, ShadowToe, Sharpen, SvdlutApply, WIDTH, face_fade,
 };
 
 const STAGE_DB: f64 = 45.0;
@@ -132,14 +132,25 @@ fn chain_matches_golden() {
         for &f in &g.spatial {
             let (gtab, ltab, bias) = tables.frame(f);
             let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
-            chain.set_state(PostState { log_gain: opt(lg0[f]), bp: opt(bp0[f]), exposure: opt(exposure0[f]) });
-            let p = PostParams { gtab, ltab, bias, face: faces[f], sigma: sigma[f] as f32, scene_p95: scene[f] as f32 };
+            chain.set_state(PostState {
+                log_gain: one_gain(opt(lg0[f])),
+                bp: opt(bp0[f]),
+                exposure: opt(exposure0[f]),
+            });
+            let p = PostParams {
+                gtab,
+                ltab,
+                bias,
+                faces: one_face(faces[f]),
+                sigma: sigma[f] as f32,
+                scene_p95: scene[f] as f32,
+            };
             let out = chain.run(&gpu, &input, &p).unwrap();
             let db = psnr(&download_rgb(&gpu, out).unwrap(), &g.spatial(f, "final"));
             let s = chain.state();
             println!(
                 "{take:16} {f:5}  {db:8.2}   {:>10} ({:>10.6})   {:.6} ({:.6})",
-                s.log_gain.map_or("-".into(), |v| format!("{v:.6}")),
+                s.log_gain[0].map_or("-".into(), |v| format!("{v:.6}")),
                 lg1[f],
                 s.bp.unwrap(),
                 bp1[f]
@@ -170,10 +181,10 @@ fn ema_reproduces_golden() {
             assert!((k as f64 - exposure[i]).abs() <= 1e-6, "{take} frame {i}: exposure {k} vs golden {}", exposure[i]);
             let fade = face_fade(scene[i] as f32);
             assert!((fade - gfade[i]).abs() <= 1e-6, "{take} frame {i}: face fade {fade} vs golden {}", gfade[i]);
-            let gain = s.face_step_with(&LookParams::default(), faces[i].map(|_| median[i] as f32), fade);
+            let gain = s.face_step_with(0, &LookParams::default(), faces[i].map(|_| median[i] as f32), fade);
             assert_eq!(gain.is_some(), faces[i].is_some(), "{take} frame {i}: face pass-through");
-            assert_eq!(s.log_gain.is_some(), !lg[i].is_nan(), "{take} frame {i}: log gain initialization");
-            if let Some(v) = s.log_gain {
+            assert_eq!(s.log_gain[0].is_some(), !lg[i].is_nan(), "{take} frame {i}: log gain initialization");
+            if let Some(v) = s.log_gain[0] {
                 let e = (v as f64 - lg[i]).abs();
                 assert!(e <= 1e-4, "{take} frame {i}: log gain {v} vs golden {}", lg[i]);
                 d_lg = d_lg.max(e);
@@ -212,4 +223,75 @@ fn dark_scene_fades_the_face_lift() {
         println!("{take}: scene p95 {:.3} .. {:.3}, fade 1", g.f64s("scene_p95")[0], g.f64s("scene_p95")[g.n - 1]);
     }
     println!("{DARK}: scene p95 {:.4} .. {:.4}, worst fade {worst:.4}", scene[0], scene[dark.n - 1]);
+}
+
+/// The post-chain over the consecutive frames of a multi-face take's windows with its state carried from frame to frame
+/// (from the golden state before the window's first frame, no injection after it): per face slot the measured median
+/// and the EMA'd log gain against the golden's, and the output against the golden `final`. Covers what the stateless
+/// tests cannot: a face born with its gain ramping up from 0 (`Later`), a face held then fading out (no measurement,
+/// the gain applied times the ramp) and its slot freed and reused, two lifts in one image.
+#[test]
+fn multiface_windows_match_golden() {
+    let gpu = Gpu::new().unwrap();
+    let mut chain = PostChain::new(&gpu).unwrap();
+    for take in MULTI {
+        let g = Golden::load(take);
+        let (m, tables) = (g.multi(), Tables::load(&g));
+        let (sigma, scene) = (g.f64s("sigma"), g.f64s("scene_p95"));
+        let (bp0, exposure0) = (g.f64s("toe_bp_before"), g.f64s("anchor_k_before"));
+        let (mut worst_db, mut worst_median, mut worst_gain) = (f64::INFINITY, 0.0f64, 0.0f64);
+        let (mut measured, mut faded, mut born_later, mut two_faces) = (0, 0, 0, 0);
+        for &f in &g.spatial {
+            // a window starts from the golden state before its first frame; its frames then run on the chain's own
+            if !f.checked_sub(1).is_some_and(|prev| g.spatial.contains(&prev)) {
+                chain.set_state(PostState {
+                    log_gain: m.gains_before(f),
+                    bp: opt(bp0[f]),
+                    exposure: opt(exposure0[f]),
+                });
+            }
+            let (gtab, ltab, bias) = tables.frame(f);
+            let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
+            let faces = m.slots(f);
+            let p = PostParams { gtab, ltab, bias, faces, sigma: sigma[f] as f32, scene_p95: scene[f] as f32 };
+            let out = chain.run(&gpu, &input, &p).unwrap();
+            let db = psnr(&download_rgb(&gpu, out).unwrap(), &g.spatial(f, "final"));
+            assert!(db >= 40.0, "{take} f{f}: the output is {db:.2} dB from the golden final");
+            worst_db = worst_db.min(db);
+            let (medians, state, golden_after) = (chain.face_medians(), chain.state(), m.gains_after(f));
+            two_faces += (faces.iter().flatten().count() >= 2) as usize;
+            for i in 0..FACE_SLOTS {
+                let want = m.median[f * FACE_SLOTS + i];
+                assert_eq!(
+                    medians[i].is_some(),
+                    !want.is_nan(),
+                    "{take} f{f} slot {i}: measured or not (fading faces are not)"
+                );
+                if let Some(got) = medians[i] {
+                    let e = rel(got, want);
+                    assert!(e <= 0.01, "{take} f{f} slot {i}: median {got} vs golden {want} ({:.3} %)", e * 100.0);
+                    worst_median = worst_median.max(e);
+                    measured += 1;
+                }
+                assert_eq!(
+                    state.log_gain[i].is_some(),
+                    golden_after[i].is_some(),
+                    "{take} f{f} slot {i}: gain initialized"
+                );
+                if let (Some(got), Some(want)) = (state.log_gain[i], golden_after[i]) {
+                    let e = (got - want).abs() as f64;
+                    assert!(e <= 0.02, "{take} f{f} slot {i}: log gain {got} vs golden {want}");
+                    worst_gain = worst_gain.max(e);
+                }
+                faded += faces[i].is_some_and(|s| s.ramp < 1.0) as usize;
+                born_later += (faces[i].and_then(|s| s.birth) == Some(Birth::Later)) as usize;
+            }
+        }
+        println!(
+            "{take}: {} frames: worst output {worst_db:.2} dB, median error {:.3} %, log gain error {worst_gain:.4}; \
+             {measured} medians, {two_faces} frames with 2+ faces, {faded} fading slot-frames, {born_later} later births",
+            g.spatial.len(),
+            worst_median * 100.0
+        );
+    }
 }

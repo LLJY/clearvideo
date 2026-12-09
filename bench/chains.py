@@ -56,6 +56,12 @@ def face_of(rgb_u8):
     return cp.detect_face(small)[0]
 
 
+def faces_of(rgb_u8):
+    """Every face (up to 4) of a frame as [((x, y, w, h), score)], best first: `camera_probe.detect_faces`."""
+    small = cv2.resize(cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY), (640, 360), interpolation=cv2.INTER_AREA)
+    return cp.detect_faces(small)[0]
+
+
 FACE_EVERY = 2  # YuNet runs on every FACE_EVERY-th processed frame (15 Hz at the camera's 30 fps), first frame included
 
 # The face box in use is a One Euro filter (Casiez, Roussel, Vogel, CHI 2012) of the detections, so the lit ellipse
@@ -121,6 +127,193 @@ class FaceTrack:
         return self.box
 
 
+# The tracker for several faces: FACE_SLOTS slots, each a FaceTrack, one detection scheduler (FACE_EVERY) for all. The
+# engine's `face.rs` is the same logic in the same order of operations, and the test of both is golden.py's multi-face
+# fixture. Time is source time in ns: the frame's capture timestamp live, `frame_index * 1e9 // 30` offline; it stops
+# while the detector is down.
+FACE_SLOTS = 4
+FACE_HOLD_NS = 1_000_000_000  # a face the detector stopped finding keeps its box and gain this long...
+FACE_RAMP_NS = 500_000_000  # ...then its gain ramps linearly to 0 over this long and the slot frees
+PRIMARY_RATIO = (13, 10)  # a challenger must be at least 13/10 as wide as the primary (box widths, integers)...
+PRIMARY_NS = 2_000_000_000  # ...continuously this long to take over
+FREE, TRACKED, HELD, RAMPING = 0, 1, 2, 3  # slot states: no face, detected in the last round, missed but in its hold, fading
+
+
+def frame_ns(i):
+    """Source time of processed frame i of an offline run (30 fps)."""
+    return i * 1_000_000_000 // 30
+
+
+class Slot:
+    """One tracked face. `birth` is "first" (the session's first track: its gain starts as FaceTone's first does) or
+    "later" (its gain starts at 0 and ramps by the EMA) on the frame it was born, else None."""
+
+    def __init__(self, ident, box, now):
+        self.id, self.track, self.last_seen = ident, FaceTrack(), now
+        self.track.update(box)
+        self.missed, self.state, self.ramp, self.birth, self.score = False, TRACKED, 1.0, None, None
+
+    @property
+    def box(self):
+        return self.track.box
+
+
+class FaceTracker:
+    """Up to FACE_SLOTS faces. Per frame: `tick(now_ns, up)`, then `observe(faces)` on detection frames (`due`), then
+    `settle()`; `slots`, `primary` (the slot of the AE primary) and `switched` describe the frame.
+
+    - Association: the detections (best score first) are matched one to one with the live slots, nearest first by the
+      centre distance in units of the slot's filtered width (ties: slot, then detection), while it is at most 1; the
+      slots the last round found go first, the ones that missed it (held or fading: their box is a guess) take what is
+      left, so a face passing over a hidden one is not handed the hidden one's track. A lone detection with a lone slot
+      always matches (FaceTrack restarts on a jump, as it always did).
+    - Birth: with no live slot the first unmatched detection takes a slot at once; the others need a second detection
+      within one width of it in the next round. The slot is the lowest free one.
+    - A slot that missed a round holds its box; FACE_HOLD_NS after its last match its gain ramps down and after
+      FACE_RAMP_NS more it frees. Reacquired before that, it keeps its gain (and restarts its filter, as after any miss).
+    - Primary: the widest box among the slots not fading (ties: the oldest); a challenger (detected in the last round)
+      at least PRIMARY_RATIO wider for PRIMARY_NS in a row takes over; a primary stays the primary while it fades (a
+      face hidden for a moment, as behind someone crossing, comes back as the primary) and gives way to the widest
+      remaining at once when its slot frees. A primary that missed the last round or is fading is not taken over, whatever
+      the challenger's timer says: the timer restarts, counting from the primary's return."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.slots, self.pending = [None] * FACE_SLOTS, []
+        self.next_id, self.born_any = 1, False
+        self.eff, self.prev_ns = 0, None
+        self.primary_id, self.primary = None, None
+        self.challenger = None  # (id, since)
+        self.switched = False
+
+    def tick(self, now_ns, up=True):
+        """A new frame at source time now_ns; `up`: the detector can run (else the clock stands still)."""
+        if self.prev_ns is not None and up:
+            self.eff += now_ns - self.prev_ns
+        self.prev_ns = now_ns
+        for i, s in enumerate(self.slots):
+            if s is None:
+                continue
+            s.birth, s.score = None, None
+            dt = self.eff - s.last_seen
+            if dt >= FACE_HOLD_NS + FACE_RAMP_NS:
+                self.slots[i] = None
+            elif dt > FACE_HOLD_NS:
+                s.state, s.ramp = RAMPING, 1.0 - (dt - FACE_HOLD_NS) / FACE_RAMP_NS
+            else:
+                s.state, s.ramp = (HELD if s.missed else TRACKED), 1.0
+
+    def observe(self, faces):
+        """A detection round: `faces` = [((x, y, w, h), score)], best first, at most FACE_SLOTS."""
+        live = [i for i, s in enumerate(self.slots) if s]
+        z = [(b[0] + b[2] / 2, b[1] + b[3] / 2) for b, _ in faces]
+        matched = {}  # detection -> slot
+        if len(live) == 1 and len(faces) == 1:
+            matched[0] = live[0]
+        else:
+            for stage_missed in (False, True):  # the slots the last round found first, then the ones that missed it
+                while True:
+                    best = None
+                    for i in live:
+                        if i in matched.values() or self.slots[i].missed != stage_missed:
+                            continue
+                        cx, cy, unit = *self.slots[i].track.x[:2], self.slots[i].track.x[2]
+                        limit = BOX_JUMP * unit
+                        for d, (zx, zy) in enumerate(z):
+                            if d in matched:
+                                continue
+                            dx, dy = zx - cx, zy - cy
+                            dist2 = dx * dx + dy * dy
+                            if dist2 <= limit * limit:
+                                r = dist2 / (limit * limit)
+                                if best is None or r < best[0]:
+                                    best = (r, i, d)
+                    if best is None:
+                        break
+                    matched[best[2]] = best[1]
+        for i in live:
+            s = self.slots[i]
+            d = next((d for d, k in matched.items() if k == i), None)
+            if d is None:
+                s.track.update(None)
+                s.state = HELD if s.state == TRACKED else s.state
+                s.missed = True
+                continue
+            s.track.update(faces[d][0])
+            s.last_seen, s.missed, s.score = self.eff, False, faces[d][1]
+            s.state, s.ramp = TRACKED, 1.0
+        pending, used = [], set()
+        for d, (box, score) in enumerate(faces):
+            if d in matched:
+                continue
+            if not any(self.slots):
+                self._birth(box, score)
+                continue
+            near = None
+            for j, (px, py, pw) in enumerate(self.pending):
+                if j in used:
+                    continue
+                dx, dy = z[d][0] - px, z[d][1] - py
+                if dx * dx + dy * dy <= (BOX_JUMP * pw) * (BOX_JUMP * pw):
+                    r = (dx * dx + dy * dy) / ((BOX_JUMP * pw) * (BOX_JUMP * pw))
+                    if near is None or r < near[0]:
+                        near = (r, j)
+            if near is not None and None in self.slots:
+                used.add(near[1])
+                self._birth(box, score)
+            else:
+                if near is not None:
+                    used.add(near[1])
+                pending.append((z[d][0], z[d][1], float(box[2])))
+        self.pending = pending
+
+    def _birth(self, box, score):
+        i = self.slots.index(None)
+        s = self.slots[i] = Slot(self.next_id, box, self.eff)
+        s.score, s.birth = score, "later" if self.born_any else "first"
+        self.next_id += 1
+        self.born_any = True
+
+    def settle(self):
+        """Picks the primary (call after `observe`, every frame)."""
+        live = [i for i, s in enumerate(self.slots) if s]
+        active = [i for i in live if self.slots[i].state in (TRACKED, HELD)]
+
+        def widest(idx):  # the widest box, the oldest among equals
+            return min(idx, key=lambda i: (-self.slots[i].box[2], self.slots[i].id))
+
+        cur = next((i for i in live if self.slots[i].id == self.primary_id), None)
+        new = cur
+        if cur is None:
+            self.challenger = None
+            if active:
+                new = widest(active)
+            elif live:
+                new = widest(live)
+        elif self.slots[cur].state != TRACKED:  # held or fading: no takeover; it hands over when its slot frees
+            self.challenger = None
+        else:
+            rivals = [i for i in live if i != cur and self.slots[i].state == TRACKED]  # a missed round resets the timer
+            c = widest(rivals) if rivals else None
+            if c is not None and PRIMARY_RATIO[1] * self.slots[c].box[2] >= PRIMARY_RATIO[0] * self.slots[cur].box[2]:
+                if self.challenger is None or self.challenger[0] != self.slots[c].id:
+                    self.challenger = (self.slots[c].id, self.eff)
+                elif self.eff - self.challenger[1] >= PRIMARY_NS:
+                    new, self.challenger = c, None
+            else:
+                self.challenger = None
+        self.switched = self.primary_id is not None and new is not None and self.slots[new].id != self.primary_id
+        self.primary = new
+        self.primary_id = None if new is None else self.slots[new].id
+
+    @property
+    def face(self):
+        """The primary's box, or None."""
+        return None if self.primary is None else self.slots[self.primary].box
+
+
 # --- stages: callable(x float32 HxWx3 sRGB [0,1], ctx) -> same --------------
 class TemporalDenoise:
     """Causal motion-compensated recursive filter, the prototype of the GPU MCTF:
@@ -179,20 +372,47 @@ class FaceTone:
         self.max_gain, self.min_gain, self.global_share, self.ema = max_gain, min_gain, global_share, ema
         self.fade = fade  # (s0, s1): the largest gain fades out as ctx["scene_p95"] falls from s1 to s0; None: never
         self.log_gain = None
+        self.slot_gain = [None] * FACE_SLOTS  # the tracker slots' EMA'd log gains (`_slots`)
 
-    def __call__(self, x, ctx):
-        taps = ctx.get("taps")
-        lin = to_lin(x)
-        face = ctx.get("face")
-        if taps is not None:
-            taps["face_log_gain_before"] = taps["face_log_gain_after"] = self.log_gain
-        fade = 1.0
-        max_gain = self.max_gain
+    def _fade(self, ctx):
+        """(fade, the largest gain after it)."""
+        fade, max_gain = 1.0, self.max_gain
         if self.fade is not None:
             # a very dark scene: the lift (and the toe after it) would only glow around the head; no lift at fade 0
             if ctx.get("scene_p95") is not None:
                 fade = smoothstep((ctx["scene_p95"] - self.fade[0]) / (self.fade[1] - self.fade[0]))
             max_gain = math.exp(math.log(self.max_gain) * fade)
+        return fade, max_gain
+
+    @staticmethod
+    def _mask(face):
+        """The face's lit ellipse, feathered and normalized to a max of 1, at full resolution."""
+        fx, fy, fw, fh = face
+        s = 8  # mask at 1/8 resolution
+        m = np.zeros((H // s, W // s), np.float32)
+        cv2.ellipse(m, ((fx + fw // 2) // s, (fy + fh // 2) // s), (int(fw * 0.9) // s, int(fh * 0.9) // s),
+                    0, 0, 360, 1.0, -1)
+        m = cv2.GaussianBlur(m, (0, 0), fw * 0.35 / s)
+        return cv2.resize(m / max(float(m.max()), 1e-6), (W, H))
+
+    @staticmethod
+    def _shoulder(lin, gain):
+        l_in = lin @ LUMA
+        l_out = l_in * gain
+        knee = 0.55
+        sh = np.where(l_out > knee, knee + (1 - knee) * (1 - np.exp(-(l_out - knee) / (1 - knee))), l_out)
+        l_fin = np.maximum(np.minimum(l_out, sh), np.minimum(l_in, l_out))
+        return to_srgb(lin * (l_fin / np.maximum(l_in, 1e-5))[..., None])
+
+    def __call__(self, x, ctx):
+        if "slots" in ctx:
+            return self._slots(x, ctx)
+        taps = ctx.get("taps")
+        lin = to_lin(x)
+        face = ctx.get("face")
+        if taps is not None:
+            taps["face_log_gain_before"] = taps["face_log_gain_after"] = self.log_gain
+        fade, max_gain = self._fade(ctx)
         if taps is not None:
             taps["face_fade"] = fade
         if face is None:
@@ -206,19 +426,56 @@ class FaceTone:
             taps["face_core_median"] = med
             taps["face_log_gain_after"] = self.log_gain
             taps["face_max_gain_eff"] = max_gain
-        s = 8  # mask at 1/8 resolution
-        m = np.zeros((H // s, W // s), np.float32)
-        cv2.ellipse(m, ((fx + fw // 2) // s, (fy + fh // 2) // s), (int(fw * 0.9) // s, int(fh * 0.9) // s),
-                    0, 0, 360, 1.0, -1)
-        m = cv2.GaussianBlur(m, (0, 0), fw * 0.35 / s)
-        m = cv2.resize(m / max(float(m.max()), 1e-6), (W, H))
-        gain = np.exp(self.log_gain * (self.global_share + (1 - self.global_share) * m))
-        l_in = lin @ LUMA
-        l_out = l_in * gain
-        knee = 0.55
-        sh = np.where(l_out > knee, knee + (1 - knee) * (1 - np.exp(-(l_out - knee) / (1 - knee))), l_out)
-        l_fin = np.maximum(np.minimum(l_out, sh), np.minimum(l_in, l_out))
-        return to_srgb(lin * (l_fin / np.maximum(l_in, 1e-5))[..., None])
+        gain = np.exp(self.log_gain * (self.global_share + (1 - self.global_share) * self._mask(face)))
+        return self._shoulder(lin, gain)
+
+    def _slots(self, x, ctx):
+        """Every tracked face gets its own gain: ctx["slots"] is the tracker's FACE_SLOTS entries (None, or an object
+        with box, ramp and birth: `Slot`) and ctx["primary"] the AE primary's index. Per slot, as the single face above:
+        the core median of the face (each frame, but not while it fades: ramp < 1), the gain target with the cap faded
+        before the EMA, the EMA (a slot born "first" starts as the single face does, one born "later" from 0, a free
+        slot's gain is dropped); the gain applied is the EMA times the ramp. The image gain is exp(max over faces of
+        gain_i * mask_i) with each face's own normalized mask, so a lone face is the single face's expression, and
+        the shoulder follows once. The scalar taps are the primary's, the `mf_*` taps hold all slots (None: free, or no
+        measurement)."""
+        taps = ctx.get("taps")
+        lin = to_lin(x)
+        slots, primary = ctx["slots"], ctx.get("primary")
+        before = list(self.slot_gain)
+        fade, max_gain = self._fade(ctx)
+        meds = [None] * FACE_SLOTS
+        for i, s in enumerate(slots):
+            if s is None:
+                self.slot_gain[i] = None
+                continue
+            if s.birth is not None:
+                self.slot_gain[i] = None if s.birth == "first" else 0.0
+            if s.ramp < 1.0:
+                continue
+            fx, fy, fw, fh = s.box
+            core = lin[fy + fh // 5: fy + 4 * fh // 5, fx + fw // 5: fx + 4 * fw // 5] @ LUMA
+            meds[i] = float(np.median(core))
+            g = np.log(np.clip(self.target_lin / max(meds[i], 1e-4), self.min_gain, max_gain))
+            lg = self.slot_gain[i]
+            self.slot_gain[i] = g if lg is None else self.ema * lg + (1 - self.ema) * g
+        if taps is not None:
+            at = lambda v: None if primary is None else v[primary]  # noqa: E731
+            taps["face_fade"], taps["face_max_gain_eff"] = fade, max_gain
+            taps["face_log_gain_before"], taps["face_log_gain_after"] = at(before), at(self.slot_gain)
+            if primary is not None:
+                taps["face_core_median"] = meds[primary]
+            taps.update(mf_median=meds, mf_lg_before=before, mf_lg_after=list(self.slot_gain))
+        self.log_gain = None if primary is None else self.slot_gain[primary]
+        acc = None
+        for s, lg in zip(slots, self.slot_gain):
+            if s is None or lg is None:
+                continue
+            lg = lg * s.ramp if s.ramp < 1.0 else lg
+            t = lg * (self.global_share + (1 - self.global_share) * self._mask(s.box))
+            acc = t if acc is None else np.maximum(acc, t)
+        if acc is None:
+            return x
+        return self._shoulder(lin, np.exp(acc))
 
 
 # The look: the user's live tunables, one step -2..2 each (0 = the tuned default). The engine's look.rs mirrors this
@@ -666,13 +923,17 @@ def run_chain(name, take, start, n, clip_override=None, look=None):
         raise FileNotFoundError(src)
     frames = read_frames(src, start, n)
     stages = build_stages(name, look)
-    track, face = FaceTrack(), None
+    tracker = FaceTracker()
     tiles, noise, prev_y, t_cpu = [], [], None, 0.0
     for i, f in enumerate(frames):
+        tracker.tick(frame_ns(i))
         if i % FACE_EVERY == 0:
-            face = track.update(face_of(f))
+            tracker.observe(faces_of(f))
+        tracker.settle()
+        face = tracker.face
         x = f.astype(np.float32) / 255
-        ctx = {"face": face}  # one per frame, shared by the stages (denoise publishes sigma)
+        # one per frame, shared by the stages (denoise publishes sigma); `face` is the primary's box
+        ctx = {"face": face, "slots": tracker.slots, "primary": tracker.primary}
         c0 = time.process_time()
         for s in stages:
             x = s(x, ctx)

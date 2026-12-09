@@ -5,6 +5,7 @@
 //! reopen or a new streaming session inside a clip is just the next frame here, so the replay's frame count is the
 //! recording's (received − record_dropped) and its stage state runs on across those boundaries.
 
+use crate::face::frame_ns;
 use crate::look::Look;
 use crate::pipeline::{HEIGHT, Pipeline, WIDTH};
 use crate::stats;
@@ -73,7 +74,7 @@ impl Offline {
         rgb: &mut impl Write,
         json: &mut impl Write,
     ) -> Result<()> {
-        let img = self.pipe.process(gpu, jpeg).map_err(|e| e.into_inner())?;
+        let img = self.pipe.process(gpu, jpeg, frame_ns(index as u64)).map_err(|e| e.into_inner())?;
         rgb.write_all(self.rgb.convert(gpu, img)?)?;
         write!(json, "{{\"frame\":{index}")?;
         stats::scalars(json, &self.pipe)?;

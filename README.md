@@ -10,7 +10,8 @@ out colour. Think of it as a Linux alternative to macOS Studio Light and the Mac
 background blur or replacement.
 
 - **Virtual camera "ClearVideo"** through v4l2loopback: pick it in any app like a normal webcam.
-- **Low-light face lighting:** the face is brightened on its own, while bright walls and windows are held back.
+- **Low-light face lighting:** every face in the frame (up to four) is brightened on its own, while bright walls and
+  windows are held back.
 - **Temporal denoising:** motion-compensated, adapts to the measured camera noise, no ghosting on movement.
 - **Learned tone and colour:** SVDLUT, a portrait-retouching model, predicts a colour transform every frame.
 - **On the NPU:** ResNet-18 (tone) and YuNet (face detection), int8, sharing the NPU with other apps.
@@ -28,14 +29,15 @@ flowchart LR
   dec -->|640x360 gray, 15 Hz| npu2[NPU: YuNet face detection, int8]
   npu1 --> cpu[CPU: SVDLUT heads, smoothing]
   cpu -->|colour tables| post[Vulkan: SVDLUT apply, highlight anchor, face lift, saturation, shadow toe, sharpen]
-  npu2 -->|face box| post
+  npu2 -->|face boxes| post
   npu2 -->|exposure region| cam
   pre --> post
   post --> out[v4l2loopback camera 'ClearVideo']
 ```
 
 1. **Capture.** The camera streams MJPEG with its own sharpening off, its contrast lowered (headroom for highlights)
-   and the frame rate locked at 30 fps. Its auto-exposure is pointed at your face (UVC region of interest).
+   and the frame rate locked at 30 fps. Its auto-exposure is pointed at the main face, the largest one in the frame
+   (UVC region of interest).
 2. **Decode** on the GPU's video engine (VA-API), straight into Vulkan memory with no copy.
 3. **Clean (Vulkan).** Deblocking of the 8×8 JPEG grid, then a motion-compensated temporal filter: optical flow
    aligns the previous frame, and up to 85 % of it is blended in where it matches within the measured noise. Motion
@@ -47,9 +49,9 @@ flowchart LR
    retouching dataset (retoucher "c"), looks at a thumbnail on the NPU and predicts compact colour lookup tables,
    which the GPU applies to the full frame.
 5. **Finish (Vulkan).** A darken-only highlight anchor keeps the brightest 5 % of the frame below a target, a face
-   lift brightens only the detected face (up to 2×, following a smoothed box, fading out in very dark scenes so
-   the head doesn't glow), then saturation, a hue-preserving
-   shadow toe for real blacks, and sharpening that skips anything at the measured noise level.
+   lift brightens only the detected faces (up to four, each up to 2×, following smoothed boxes, fading out in very
+   dark scenes so heads don't glow), then saturation, a hue-preserving shadow toe for real blacks, and sharpening
+   that skips anything at the measured noise level.
 6. **Output** as YUYV to `/dev/video42`.
 
 The models stay loaded while the service runs. When no app is reading the virtual camera, the physical camera is
@@ -144,7 +146,7 @@ After editing it by hand, apply it with `systemctl --user reload clearvideo`.
 camera = "/dev/video0"          # the physical webcam
 loopback_label = "ClearVideo"   # the v4l2loopback device to publish on, by card label
 enhance = true                  # false: pass the camera through (decode, convert, publish)
-face_roi = true                 # point the camera's auto-exposure at the detected face
+face_roi = true                 # point the camera's auto-exposure at the main (largest) face
 ```
 
 ## Command line

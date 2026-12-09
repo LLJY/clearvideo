@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Golden, opt, psnr};
+use common::{Golden, one_face, one_gain, opt, psnr};
 use cv_gpu::{Gpu, download_rgb, upload_rgb};
 use cv_post::{
     FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain, PostParams, PostState, ShadowToe,
@@ -112,8 +112,15 @@ fn look_chain_matches_golden() {
     for &f in &g.spatial {
         let (gtab, ltab, bias) = frame_tables(&gt, &lt, &bi, f);
         let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
-        chain.set_state(PostState { log_gain: opt(lg0[f]), bp: opt(bp0[f]), exposure: opt(ex0[f]) });
-        let p = PostParams { gtab, ltab, bias, face: faces[f], sigma: sigma[f] as f32, scene_p95: scene[f] as f32 };
+        chain.set_state(PostState { log_gain: one_gain(opt(lg0[f])), bp: opt(bp0[f]), exposure: opt(ex0[f]) });
+        let p = PostParams {
+            gtab,
+            ltab,
+            bias,
+            faces: one_face(faces[f]),
+            sigma: sigma[f] as f32,
+            scene_p95: scene[f] as f32,
+        };
         let out = chain.run(&gpu, &input, &p).unwrap();
         let db = psnr(&download_rgb(&gpu, out).unwrap(), &g.spatial(f, "final"));
         println!("f{f}: chain {db:.2} dB");
@@ -141,10 +148,10 @@ fn look_ema_reproduces_golden() {
         let e = (k as f64 - exposure[i]).abs();
         assert!(e <= 1e-6, "frame {i}: exposure {k} vs golden {} (raw {})", exposure[i], k_raw[i]);
         d_k = d_k.max(e);
-        let gain = s.face_step_with(&look, faces[i].map(|_| median[i] as f32), face_fade(scene[i] as f32));
+        let gain = s.face_step_with(0, &look, faces[i].map(|_| median[i] as f32), face_fade(scene[i] as f32));
         assert_eq!(gain.is_some(), faces[i].is_some(), "frame {i}: face pass-through");
-        assert_eq!(s.log_gain.is_some(), !lg[i].is_nan(), "frame {i}: log gain initialization");
-        if let Some(v) = s.log_gain {
+        assert_eq!(s.log_gain[0].is_some(), !lg[i].is_nan(), "frame {i}: log gain initialization");
+        if let Some(v) = s.log_gain[0] {
             let e = (v as f64 - lg[i]).abs();
             assert!(e <= 1e-4, "frame {i}: log gain {v} vs golden {}", lg[i]);
             d_lg = d_lg.max(e);
@@ -173,14 +180,15 @@ fn set_look_keeps_the_ema_state_and_the_ramp() {
         gtab,
         ltab,
         bias,
-        face: g.faces()[f],
+        faces: one_face(g.faces()[f]),
         sigma: g.f64s("sigma")[f] as f32,
         scene_p95: g.f64s("scene_p95")[f] as f32,
     };
     let mut chain = PostChain::new(&gpu).unwrap();
-    chain.set_state(PostState { log_gain: Some(0.5), bp: Some(0.1), exposure: Some(0.8) });
+    let state = PostState { log_gain: one_gain(Some(0.5)), bp: Some(0.1), exposure: Some(0.8) };
+    chain.set_state(state);
     chain.set_look(&look);
-    assert_eq!(chain.state(), PostState { log_gain: Some(0.5), bp: Some(0.1), exposure: Some(0.8) });
+    assert_eq!(chain.state(), state);
     chain.run(&gpu, &input, &p).unwrap();
     // This frame's linear-luma p95 does not depend on the look (it is measured before the tone stage).
     let k_new = (look.anchor_target / g.f64s("anchor_p95")[f]).max(look.anchor_floor).min(1.0);

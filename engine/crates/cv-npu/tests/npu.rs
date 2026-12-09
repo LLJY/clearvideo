@@ -73,11 +73,13 @@ fn percentile(sorted: &[Duration], p: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize].as_secs_f64() * 1e3
 }
 
-/// `Npu::face` on every reference frame: heads bit-exact, decode equal to `yunet_ref.decode`.
+/// `Npu::face` on every reference frame: heads bit-exact, the best face equal to `yunet_ref.decode`'s (the multi-face
+/// decode puts the old winner first unless it is an empty box or narrower than 40 % of another face).
 fn check_face(npu: &mut Npu, refs: &FaceRef) {
     let (mut exact, mut same, mut faces) = (0, 0, 0);
     for i in 0..refs.frames {
-        let got = npu.face(&refs.luma[i * FACE_LUMA_LEN..][..FACE_LUMA_LEN]).unwrap();
+        let got =
+            npu.face(&refs.luma[i * FACE_LUMA_LEN..][..FACE_LUMA_LEN]).unwrap().first().map(|f| (f.rect, f.score));
         let heads_ok = npu.face_heads()[..] == refs.heads[i * FACE_HEADS_LEN..][..FACE_HEADS_LEN];
         exact += heads_ok as usize;
         let d = &refs.decode[i * 6..][..6];

@@ -231,7 +231,7 @@ fn frames(
         }
         // The frame boundary: a look change is in force before this frame is processed.
         ctl.apply_hup(signals, &mut e.pipe);
-        match e.pipe.process(&e.gpu, frame.jpeg) {
+        match e.pipe.process(&e.gpu, frame.jpeg, ts_ns) {
             Ok(img) => {
                 bad = 0;
                 let out = e.yuyv.convert(&e.gpu, img)?;

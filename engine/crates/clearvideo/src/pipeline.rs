@@ -1,17 +1,17 @@
 //! The per-frame image path shared by `run` and `offline`: camera JPEG in, final working image out.
 //!
-//! decode → `PreChain` → NPU face detection on the 640×360 luma (every 2nd frame, 15 Hz; the smoothed box holds
-//! between detections and through misses) and backbone on the 224² input → `Svdlut` (heads, EMA 0.8, tables) →
-//! `PostChain` with the tables, the face box in use and the pre-chain's sigma. One frame at a time; every buffer is
-//! created in `new`.
+//! decode → `PreChain` → NPU face detection on the 640×360 luma (every 2nd frame, 15 Hz: up to four faces, tracked in
+//! slots that hold their box between detections and through misses, one of them the AE primary) and backbone on the
+//! 224² input → `Svdlut` (heads, EMA 0.8, tables) → `PostChain` with the tables, the faces in use and the pre-chain's
+//! sigma. One frame at a time; every buffer is created in `new`.
 
-use crate::face::FaceTrack;
+use crate::face::{FaceTracker, SlotState};
 use crate::look::Look;
 use crate::signals;
 use anyhow::{Context, Result};
 use cv_gpu::{DecodeTimings, Decoder, Gpu, Image, Timestamps};
 use cv_npu::{FACE_LUMA_LEN, Npu, Svdlut};
-use cv_post::{LookParams, PostChain, PostParams, PostState, PostTimings};
+use cv_post::{FACE_SLOTS, LookParams, PostChain, PostParams, PostState, PostTimings};
 use cv_pre::{PreChain, RGB224_BYTES};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -53,6 +53,22 @@ pub struct Timings<'a> {
     pub face_ms: Option<f32>,
 }
 
+/// One tracked face after the last frame (`Scalars::faces`).
+#[derive(Clone, Copy, Debug)]
+pub struct FaceInfo {
+    /// The track's id: 1, 2, ... in order of birth, never reused.
+    pub id: u32,
+    /// The filtered box the post-chain used.
+    pub rect: [u32; 4],
+    pub state: SlotState,
+    /// 1 while found or held, then falling to 0 as the face fades out.
+    pub ramp: f64,
+    /// FaceTone's face-core median (linear luma) of this face; None while it fades out.
+    pub median: Option<f32>,
+    /// This face's EMA'd log gain (before the ramp); None before its first measurement.
+    pub log_gain: Option<f32>,
+}
+
 /// The scalar state after the last frame (enhance only).
 #[derive(Clone, Copy, Debug)]
 pub struct Scalars {
@@ -70,12 +86,18 @@ pub struct Scalars {
     /// The calibration after this frame: noise sigma and rejection scale per luma band.
     pub nlf: [f32; 8],
     pub rej: [f32; 8],
-    /// The face box the post-chain used.
+    /// The AE primary's face box the post-chain used.
     pub face: Option<[u32; 4]>,
-    /// This frame's face detection: None = not run (not its turn, or the NPU is down), Some(None) = no face scored
-    /// ≥ 0.6, Some(Some(score)) = the box found.
+    /// Every tracked face by slot: id, box, state, gain ramp, face-core median and EMA'd log gain.
+    pub faces: [Option<FaceInfo>; FACE_SLOTS],
+    /// The AE primary's slot, and whether it changed to another face on this frame.
+    pub primary: Option<usize>,
+    pub primary_switch: bool,
+    /// This frame's face detection: None = not run (not its turn, or the NPU is down), Some(None) = the primary was
+    /// not matched (no face scored >= 0.6, or only others), Some(Some(score)) = the score of its detection.
     pub detection: Option<Option<f32>>,
-    /// FaceTone's face-core median (linear luma) on this frame; None without a face box.
+    /// FaceTone's face-core median (linear luma) of the primary on this frame; None without a primary or while it
+    /// fades out.
     pub face_median: Option<f32>,
     /// FaceTone's and ShadowToe's EMA state.
     pub post: PostState,
@@ -125,15 +147,16 @@ impl Pipeline {
         self.enhance.as_ref().is_some_and(|e| e.npu.down)
     }
 
-    /// Processes one camera JPEG. The image is valid until the next call.
-    pub fn process(&mut self, gpu: &Gpu, jpeg: &[u8]) -> Result<&Image, FrameError> {
+    /// Processes one camera JPEG captured at `ts_ns` (source time, ns: the capture timestamp live, the frame index at
+    /// 30 fps offline; the face tracker's holds and the primary's 2 s run on it). The image is valid until the next call.
+    pub fn process(&mut self, gpu: &Gpu, jpeg: &[u8], ts_ns: u64) -> Result<&Image, FrameError> {
         let img = self.decoder.decode(gpu, jpeg).map_err(|e| match gpu.is_poisoned() {
             true => FrameError::Fatal(e.context("the GPU is unusable")),
             false => FrameError::Skip(e),
         })?;
         match &mut self.enhance {
             None => Ok(img),
-            Some(e) => e.frame(gpu, img).map_err(FrameError::Fatal),
+            Some(e) => e.frame(gpu, img, ts_ns).map_err(FrameError::Fatal),
         }
     }
 
@@ -151,9 +174,9 @@ impl Pipeline {
         }
     }
 
-    /// The face box in use (None in the bypass).
+    /// The AE primary's face box in use (None in the bypass, or without a face).
     pub fn face(&self) -> Option<[u32; 4]> {
-        self.enhance.as_ref().and_then(|e| e.face.current())
+        self.enhance.as_ref().and_then(|e| e.face.primary_rect())
     }
 
     /// The NPU install directory the engine pinned at start (None in the bypass).
@@ -165,6 +188,18 @@ impl Pipeline {
         let e = self.enhance.as_ref()?;
         let (deblock_sigma, deblock_t) = e.pre.deblock_sigma_t();
         let calib = e.pre.calib();
+        let (medians, post) = (e.post.face_medians(), e.post.state());
+        let faces = std::array::from_fn(|i| {
+            e.face.slots()[i].as_ref().map(|s| FaceInfo {
+                id: s.id(),
+                rect: s.rect(),
+                state: s.state(),
+                ramp: s.ramp(),
+                median: medians[i],
+                log_gain: post.log_gain[i],
+            })
+        });
+        let primary = e.face.primary();
         Some(Scalars {
             sigma: e.sigma,
             scene_p95: e.scene_p95,
@@ -175,9 +210,12 @@ impl Pipeline {
             nlf: calib.nlf,
             rej: calib.rej,
             face: e.face_used,
+            faces,
+            primary,
+            primary_switch: e.face.switched(),
             detection: e.detection,
-            face_median: e.post.face_median(),
-            post: e.post.state(),
+            face_median: primary.and_then(|p| medians[p]),
+            post,
             look: *e.post.look(),
             npu_ok: e.backbone_ms.is_some(),
         })
@@ -194,7 +232,7 @@ struct Enhance {
     post: PostChain,
     svdlut: Svdlut,
     npu: NpuLink,
-    face: FaceTrack,
+    face: FaceTracker,
     /// `svdlut` holds tables from a successful dispatch. Never cleared: a reset only restarts the EMA, and the
     /// tables stay the last good ones for an NPU outage.
     tables: bool,
@@ -214,7 +252,7 @@ impl Enhance {
             post: PostChain::new(gpu)?,
             svdlut,
             npu,
-            face: FaceTrack::default(),
+            face: FaceTracker::default(),
             tables: false,
             sigma: 0.0,
             scene_p95: 1.0,
@@ -225,16 +263,21 @@ impl Enhance {
         })
     }
 
-    fn frame(&mut self, gpu: &Gpu, input: &Image) -> Result<&Image> {
+    fn frame(&mut self, gpu: &Gpu, input: &Image, ts_ns: u64) -> Result<&Image> {
         let pre = self.pre.run(gpu, input)?;
-        // The prototype's `face = track.update(face_of(f))` before the stages run: this frame already uses a new box.
-        (self.detection, self.face_ms) = (None, None);
+        // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.
+        self.face.tick(ts_ns, !self.npu.down);
+        self.face_ms = None;
+        let mut ran = false;
         if self.face.due()
-            && let Some((found, ms)) = self.npu.dispatch(self.tables, |npu| npu.face(pre.face_luma))?
+            && let Some((faces, ms)) = self.npu.dispatch(self.tables, |npu| npu.face(pre.face_luma))?
         {
-            self.face.observe(found.map(|(b, _)| b));
-            (self.detection, self.face_ms) = (Some(found.map(|(_, score)| score)), Some(ms));
+            self.face.observe(faces.as_slice());
+            (ran, self.face_ms) = (true, Some(ms));
         }
+        self.face.settle();
+        // The primary's detection score, if this round matched it.
+        self.detection = ran.then(|| self.face.primary().and_then(|p| self.face.slots()[p].as_ref()?.score()));
         self.backbone_ms = None;
         if let Some((feat, ms)) = self.npu.dispatch(self.tables, |npu| npu.backbone(pre.rgb224))? {
             self.svdlut.update(&feat, SVDLUT_EMA);
@@ -243,10 +286,11 @@ impl Enhance {
         }
         self.sigma = pre.sigma;
         self.scene_p95 = pre.scene_p95;
-        self.face_used = self.face.current();
+        self.face_used = self.face.primary_rect();
+        let faces = self.face.post_faces();
         self.face.advance();
         let (gtab, ltab, bias) = self.svdlut.tables();
-        let params = PostParams { gtab, ltab, bias, face: self.face_used, sigma: pre.sigma, scene_p95: pre.scene_p95 };
+        let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95 };
         self.post.run(gpu, pre.image, &params)
     }
 }

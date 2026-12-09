@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::Golden;
+use common::{Golden, one_face};
 use cv_gpu::{Gpu, upload_rgb};
-use cv_post::{GTAB_LEN, HEIGHT, LTAB_LEN, PostChain, PostParams, PostTimings, WIDTH};
+use cv_post::{FaceSlot, GTAB_LEN, HEIGHT, LTAB_LEN, PostChain, PostParams, PostTimings, WIDTH};
 use std::time::Instant;
 
 const WARMUP: usize = 10;
@@ -24,7 +24,7 @@ fn post_chain_gpu_ms() {
         gtab: &gtab[f * GTAB_LEN..(f + 1) * GTAB_LEN],
         ltab: &ltab[f * LTAB_LEN..(f + 1) * LTAB_LEN],
         bias: [bias[f * 3], bias[f * 3 + 1], bias[f * 3 + 2]],
-        face: Some(face),
+        faces: one_face(Some(face)),
         sigma: g.f64s("sigma")[f] as f32,
         scene_p95: g.f64s("scene_p95")[f] as f32,
     };
@@ -67,12 +67,74 @@ fn post_chain_gpu_ms() {
     let other = [face[0] + 8, face[1], face[2], face[3]];
     let mut mask = 0.0;
     for i in 0..20 {
-        p.face = Some(if i % 2 == 0 { other } else { face });
+        p.faces = one_face(Some(if i % 2 == 0 { other } else { face }));
         chain.run(&gpu, &input, &p).unwrap();
         mask += chain.timings().face_mask;
     }
     println!("face mask rebuild (when the box changes) {:.3} ms", mask / 20.0);
     assert!(mean.iter().enumerate().all(|(i, &v)| i == 1 || v > 0.0), "a stage did not run: {mean:?}");
+}
+
+/// GPU ms by the number of faces (0 to 4) on the 4-face frame of the multi-face take `multi-synth-c`: the stages that
+/// scale with it (the face masks when their boxes change, the face-core histograms, the tone pass's mask taps) and the
+/// total, steady state and with every box moving (all masks rebuilt).
+#[test]
+fn post_chain_gpu_ms_per_face() {
+    let g = Golden::load("multi-synth-c");
+    let f = g.spatial[g.spatial.len() / 2];
+    let m = g.multi();
+    let all = m.slots(f);
+    assert_eq!(all.iter().flatten().count(), 4, "frame {f} of multi-synth-c holds four faces");
+    let gpu = Gpu::new().unwrap();
+    let mut chain = PostChain::new(&gpu).unwrap();
+    let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
+    let (gtab, ltab, bias) = (g.f32s("gtab"), g.f32s("ltab"), g.f32s("bias"));
+    let mut p = PostParams {
+        gtab: &gtab[f * GTAB_LEN..(f + 1) * GTAB_LEN],
+        ltab: &ltab[f * LTAB_LEN..(f + 1) * LTAB_LEN],
+        bias: [bias[f * 3], bias[f * 3 + 1], bias[f * 3 + 2]],
+        faces: [None; 4],
+        sigma: g.f64s("sigma")[f] as f32,
+        scene_p95: g.f64s("scene_p95")[f] as f32,
+    };
+    println!("faces  steady total  face_stat  facetone | masks moving: total  face_mask   (GPU ms, mean of {FRAMES})");
+    let mut steady = Vec::new();
+    for n in 0..=4 {
+        p.faces = std::array::from_fn(|i| if i < n { all[i] } else { None });
+        for _ in 0..WARMUP {
+            chain.run(&gpu, &input, &p).unwrap();
+        }
+        let (mut total, mut stat, mut tone) = (0.0, 0.0, 0.0);
+        for _ in 0..FRAMES {
+            chain.run(&gpu, &input, &p).unwrap();
+            let t = chain.timings();
+            (total, stat, tone) = (total + t.total(), stat + t.face_stat, tone + t.facetone);
+        }
+        let moved = |shift: u32| {
+            p.faces.map(|f| f.map(|f| FaceSlot { rect: [f.rect[0] + shift, f.rect[1], f.rect[2], f.rect[3]], ..f }))
+        };
+        let (mut total_m, mut mask_m) = (0.0, 0.0);
+        for i in 0..FRAMES {
+            let q = PostParams { gtab: p.gtab, ltab: p.ltab, bias: p.bias, faces: moved(8 * (i as u32 % 2)), ..p };
+            chain.run(&gpu, &input, &q).unwrap();
+            let t = chain.timings();
+            (total_m, mask_m) = (total_m + t.total(), mask_m + t.face_mask);
+        }
+        let k = FRAMES as f32;
+        println!(
+            "{n}      {:>12.3}  {:>9.3}  {:>8.3} |               {:>12.3}  {:>9.3}",
+            total / k,
+            stat / k,
+            tone / k,
+            total_m / k,
+            mask_m / k
+        );
+        steady.push(total / k);
+    }
+    println!(
+        "steady-state GPU ms added per face (1 to 4 faces, against no face): {:.3?}",
+        (1..=4).map(|n| (steady[n] - steady[0]) / n as f32).collect::<Vec<_>>()
+    );
 }
 
 fn fields(t: &PostTimings) -> [f32; 7] {

@@ -113,3 +113,90 @@ fn steady_state_frames_do_not_allocate() {
     assert!(lines.iter().enumerate().all(|(i, l)| l.starts_with(&format!("{{\"seq\":{i},"))), "in order");
     assert!(lines.iter().skip(3).all(|l| l.contains("\"face_detect\":") && l.ends_with('}')), "with the scalars");
 }
+
+/// The same through the multi-face takes: zero to four faces, simultaneous mask changes, births, a slot freed and
+/// taken by a new face, faces fading out, primary switches and expiry, and the stats lines at their longest. The
+/// first half of `multi-synth-c` (up to four faces) is the warm-up; the rest of it and all of `a` and `b` after it (one
+/// continuous stream: `b` starts on `a`'s leftovers) are measured.
+#[test]
+fn multi_face_frames_do_not_allocate() {
+    let packets = |take: &str| {
+        let path = PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+            .join(format!(".cache/clearvideo/golden/{take}/{take}.mjpeg"));
+        let data = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("{}: {e}; render with bench/golden.py --multi", path.display()));
+        split_mjpeg(&data).unwrap().into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>()
+    };
+    let takes = ["multi-synth-c", "multi-synth-a", "multi-synth-b"].map(packets);
+    let gpu = Gpu::new().unwrap();
+    let mut off = Offline::new(&gpu, true).unwrap_or_else(|e| panic!("{e:#}"));
+    let (mut rgb, mut json) = (BufWriter::with_capacity(1 << 20, sink()), Vec::with_capacity(8 << 20));
+    let stats_path = std::env::temp_dir().join(format!("cv-alloc-multi-{}.jsonl", std::process::id()));
+    let rec = Recorder::create(&stats_path).unwrap();
+    let (warm, total) = (takes[0].len() / 2, takes.iter().map(Vec::len).sum::<usize>());
+    let mut index = 0usize;
+    loop_frames(&takes, &mut index, warm, &gpu, &mut off, &mut rgb, &mut json, &rec);
+    let (measured_from, counted) = (json.len(), ALLOCATIONS.with(Cell::get));
+    loop_frames(&takes, &mut index, total - warm, &gpu, &mut off, &mut rgb, &mut json, &rec);
+    let allocations = ALLOCATIONS.with(Cell::get) - counted;
+    let text = std::str::from_utf8(&json[measured_from..]).unwrap();
+    let records: Vec<&str> = text.lines().collect();
+    let faces_in = |r: &str| r.matches("\"slot\":").count();
+    let mut by_count = [0usize; 5];
+    records.iter().for_each(|r| by_count[faces_in(r)] += 1);
+    let slots_used: Vec<bool> = (0..4).map(|s| records.iter().any(|r| r.contains(&format!("\"slot\":{s},")))).collect();
+    let (switches, ramping) = (
+        records.iter().filter(|r| r.contains("\"primary_switch\":true")).count(),
+        records.iter().filter(|r| r.contains("\"state\":\"ramping\"")).count(),
+    );
+    println!(
+        "{allocations} heap allocations in {} measured frames: frames with 0..4 faces {by_count:?}, slots used \
+         {slots_used:?}, {switches} primary switches, {ramping} frames with a fading face",
+        records.len()
+    );
+    assert!(by_count.iter().all(|&n| n > 0), "0 to 4 faces must all occur: {by_count:?}");
+    assert!(slots_used.iter().all(|&u| u) && switches > 0 && ramping > 0);
+    assert_eq!(allocations, 0);
+    let longest = records.iter().map(|r| r.len()).max().unwrap();
+    assert_eq!(rec.dropped(), 0, "every stats line fits the spool slot (longest scalar part {longest} bytes)");
+    drop(rec);
+    let stats = std::fs::read_to_string(&stats_path).unwrap();
+    std::fs::remove_file(&stats_path).unwrap();
+    assert_eq!(stats.lines().count(), total, "a stats line per frame");
+    println!("longest stats line {} bytes", stats.lines().map(str::len).max().unwrap());
+}
+
+/// Runs `n` frames of the concatenated `takes` from `*index`.
+#[allow(clippy::too_many_arguments)]
+fn loop_frames(
+    takes: &[Vec<Vec<u8>>],
+    index: &mut usize,
+    n: usize,
+    gpu: &Gpu,
+    off: &mut Offline,
+    rgb: &mut BufWriter<std::io::Sink>,
+    json: &mut Vec<u8>,
+    rec: &Recorder,
+) {
+    for _ in 0..n {
+        let (mut at, mut take) = (*index, 0);
+        while at >= takes[take].len() {
+            at -= takes[take].len();
+            take += 1;
+        }
+        off.frame(gpu, *index, &takes[take][at], rgb, json).unwrap();
+        let t = *index as u64 * 33_333_333;
+        let f = FrameRecord {
+            sequence: *index as u32,
+            ts_ns: t,
+            epoch: 0,
+            dequeue_ns: t + 1_000_000,
+            write_ns: t + 20_000_000,
+            cpu_ms: 1.0,
+            yuyv_ms: 0.5,
+            record_dropped: Some(0),
+        };
+        rec.frame(&f, off.pipeline());
+        *index += 1;
+    }
+}

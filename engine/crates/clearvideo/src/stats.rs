@@ -1,7 +1,7 @@
 //! Per-session frame statistics (fixed-size histograms, so a days-long session costs no memory), the `run --stats`
 //! JSONL recorder, and the per-frame scalar fields `run --stats` and `offline` share.
 
-use crate::pipeline::Pipeline;
+use crate::pipeline::{FaceInfo, Pipeline};
 use crate::spool::{Spec, Spool};
 use anyhow::Result;
 use cv_gpu::Timestamps;
@@ -337,12 +337,14 @@ fn stages(w: &mut impl Write, name: &str, ts: &Timestamps) -> io::Result<()> {
 /// The last frame's scalars as JSON fields, each with a leading comma (nothing in the bypass): `sigma` (sigma_med),
 /// `scene_p95` (the deblocked luma's p95, sRGB [0, 1]), `face_fade` (the face lift's fade for it: 1 lit, 0 in a
 /// near-black scene) and `face_max_gain` (the largest face gain it leaves),
-/// `deblock_sigma`, `deblock_t`, `nlf` and `rej` (8 luma bands), `face` (the `[x, y, w, h]` box the post-chain used,
-/// or null), `face_detect` (detection ran on this frame), `face_score` (null: not run, or no face ≥ 0.6),
-/// `face_median` (the face-core median, linear luma), `log_gain`, `exposure` (the EMA-smoothed linear anchor
-/// multiplier; null before the first frame), `toe_bp` (ShadowToe's black point), `look` (the tunables in force:
-/// anchor target, face target and largest gain, saturation, sharpen amount and the linear warmth gains), `npu_ok` (the
-/// tables come from this frame's backbone dispatch), `bias`, and `gtab`/`ltab` as {min, max, mean}.
+/// `deblock_sigma`, `deblock_t`, `nlf` and `rej` (8 luma bands), `face` (the `[x, y, w, h]` box of the AE primary
+/// the post-chain used, or null), `face_detect` (detection ran on this frame), `faces` (every tracked face, see
+/// [`faces`]), `primary` (its id) and `primary_switch`, `face_score` (the primary's detection score; null: not run,
+/// or not matched), `face_median` (the primary's face-core median, linear luma), `log_gain` (its EMA'd log gain),
+/// `exposure` (the EMA-smoothed linear anchor multiplier; null before the first frame), `toe_bp` (ShadowToe's black
+/// point), `look` (the tunables in force: anchor target, face target and largest gain, saturation, sharpen amount and
+/// the linear warmth gains), `npu_ok` (the tables come from this frame's backbone dispatch), `bias`, and `gtab`/`ltab`
+/// as {min, max, mean}.
 pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
     let (Some(s), Some((gtab, ltab, bias))) = (pipe.scalars(), pipe.tables()) else {
         return Ok(());
@@ -361,10 +363,11 @@ pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
         None => w.write_all(b",\"face\":null")?,
     }
     write!(w, ",\"face_detect\":{}", s.detection.is_some())?;
+    faces(w, &s.faces, s.primary, s.primary_switch)?;
     let fields = [
         ("face_score", s.detection.flatten()),
         ("face_median", s.face_median),
-        ("log_gain", s.post.log_gain),
+        ("log_gain", s.primary.and_then(|p| s.post.log_gain[p])),
         ("exposure", s.post.exposure),
         ("toe_bp", s.post.bp),
     ];
@@ -394,6 +397,35 @@ pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
         write!(w, ",\"{key}\":{{\"min\":{min},\"max\":{max},\"mean\":{mean}}}")?;
     }
     Ok(())
+}
+
+/// `,"faces":[{...}, ...],"primary":id,"primary_switch":bool`: the tracked faces (at most 4, by slot) with their id,
+/// box, state (`tracked`, `held`, `ramping`), gain ramp, face-core median and EMA'd log gain (null: not measured), and
+/// the primary's id (null: none). At most about 150 bytes per face.
+fn faces(w: &mut impl Write, faces: &[Option<FaceInfo>], primary: Option<usize>, switched: bool) -> io::Result<()> {
+    w.write_all(b",\"faces\":[")?;
+    for (n, (slot, f)) in faces.iter().enumerate().filter_map(|(i, f)| Some((i, f.as_ref()?))).enumerate() {
+        let [x, y, fw, fh] = f.rect;
+        write!(
+            w,
+            "{}{{\"id\":{},\"slot\":{slot},\"box\":[{x},{y},{fw},{fh}],\"state\":\"{}\",\"ramp\":{}",
+            if n == 0 { "" } else { "," },
+            f.id,
+            f.state.name(),
+            f.ramp as f32
+        )?;
+        for (key, v) in [("median", f.median), ("log_gain", f.log_gain)] {
+            match v {
+                Some(v) => write!(w, ",\"{key}\":{v}")?,
+                None => write!(w, ",\"{key}\":null")?,
+            }
+        }
+        w.write_all(b"}")?;
+    }
+    match primary.and_then(|p| faces[p].as_ref()) {
+        Some(f) => write!(w, "],\"primary\":{},\"primary_switch\":{switched}", f.id),
+        None => write!(w, "],\"primary\":null,\"primary_switch\":{switched}"),
+    }
 }
 
 #[cfg(test)]
@@ -459,5 +491,27 @@ mod tests {
             s.written(0, 0, 2_000_000_000 + i * 33_333_333);
         }
         assert!((s.fps() - 30.0).abs() < 1e-3, "{}", s.fps());
+    }
+
+    /// Four faces at their longest (an f32 that decayed to a denormal prints 47 characters) add under 1 KB to a frame
+    /// line that is about 1.2 KB without them: it fits the 4096-byte slot of the stats spool (a longer line is dropped).
+    #[test]
+    fn four_faces_fit_the_spool_slot() {
+        let face = |n: u32| {
+            Some(FaceInfo {
+                id: u32::MAX - n,
+                rect: [1920, 1080, 1920, 1080],
+                state: crate::face::SlotState::Ramping,
+                ramp: 0.123_456_78,
+                median: Some(-1e-45),
+                log_gain: Some(-1e-45),
+            })
+        };
+        let mut out = Vec::new();
+        faces(&mut out, &[face(0), face(1), face(2), face(3)], Some(3), true).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.len() < 1_000, "{} bytes: {text}", text.len());
+        assert!(1_800 + text.len() < SPEC.slot_bytes);
+        assert!(text.ends_with("\"primary\":4294967292,\"primary_switch\":true"), "{text}");
     }
 }

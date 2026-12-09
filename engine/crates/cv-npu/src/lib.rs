@@ -11,5 +11,5 @@
 mod npu;
 mod svdlut;
 
-pub use npu::{FACE_HEADS_LEN, FACE_LUMA_LEN, HEAD_OFFSETS, Npu, install_dir};
+pub use npu::{FACE_HEADS_LEN, FACE_LUMA_LEN, Face, Faces, HEAD_OFFSETS, MAX_FACES, Npu, install_dir};
 pub use svdlut::{FEATURES, GTAB_LEN, HEADS_FILE, LTAB_LEN, Params, Svdlut};

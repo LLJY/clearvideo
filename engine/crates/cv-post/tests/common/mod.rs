@@ -3,6 +3,7 @@
 //! required: a missing or incomplete one fails the test.
 #![allow(dead_code)] // each test binary uses a subset
 
+use cv_post::{Birth, FACE_SLOTS, FaceSlot};
 use half::f16;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -10,6 +11,8 @@ use std::path::PathBuf;
 pub const TAKES: [&str; 3] = ["20261206-143831", "20261206-145214", "empty-window"];
 /// The lights-off take: its golden fixtures hold a faded-out face lift (`bench/golden.py`: the scene p95 is below 0.15).
 pub const DARK: &str = "dark-20261208-015240";
+/// The synthetic multi-face takes (`bench/golden.py --multi`, made by `bench/multiface_synth.py`).
+pub const MULTI: [&str; 3] = ["multi-synth-a", "multi-synth-b", "multi-synth-c"];
 
 pub struct Golden {
     pub take: &'static str,
@@ -102,11 +105,78 @@ impl Golden {
         self.f32s(&format!("f{frame:02}/{name}"))
     }
 
-    /// The face box in use at each frame, or None.
+    /// The face box in use at each frame (the AE primary's), or None.
     pub fn faces(&self) -> Vec<Option<[u32; 4]>> {
         let (present, b) = (self.f64s("face_present"), self.f64s("face_box"));
         (0..self.n).map(|i| (present[i] != 0.0).then(|| [0, 1, 2, 3].map(|k| b[i * 4 + k] as u32))).collect()
     }
+
+    /// The tracker's face slots at every frame (the `mf_*` arrays).
+    pub fn multi(&self) -> Multi {
+        let a = |name: &str| self.f64s(name);
+        Multi {
+            present: a("mf_present"),
+            id: a("mf_id"),
+            rect: a("mf_box"),
+            ramp: a("mf_ramp"),
+            median: a("mf_median"),
+            lg_before: a("mf_lg_before"),
+            lg_after: a("mf_lg_after"),
+            primary: a("mf_primary"),
+        }
+    }
+}
+
+/// The golden's four face slots per frame, flattened `[frame][slot]` (`[frame][slot][x, y, w, h]` for `rect`).
+pub struct Multi {
+    present: Vec<f64>,
+    id: Vec<f64>,
+    rect: Vec<f64>,
+    ramp: Vec<f64>,
+    pub median: Vec<f64>,
+    pub lg_before: Vec<f64>,
+    pub lg_after: Vec<f64>,
+    /// The primary's slot at each frame, -1 for none.
+    pub primary: Vec<f64>,
+}
+
+impl Multi {
+    pub fn present(&self, f: usize, slot: usize) -> bool {
+        self.present[f * FACE_SLOTS + slot] != 0.0
+    }
+
+    /// The faces the post-chain gets at frame `f`: a slot whose id differs from the previous frame's was born on it
+    /// (`First` for the session's first face, id 1, `Later` for any other).
+    pub fn slots(&self, f: usize) -> [Option<FaceSlot>; FACE_SLOTS] {
+        std::array::from_fn(|i| {
+            let k = f * FACE_SLOTS + i;
+            self.present(f, i).then(|| {
+                let prev = if f == 0 { 0.0 } else { self.id[k - FACE_SLOTS] };
+                let birth = (self.id[k] != prev).then(|| if self.id[k] == 1.0 { Birth::First } else { Birth::Later });
+                FaceSlot { rect: [0, 1, 2, 3].map(|c| self.rect[k * 4 + c] as u32), ramp: self.ramp[k], birth }
+            })
+        })
+    }
+
+    /// The slots' log gains before frame `f` (None: not initialized).
+    pub fn gains_before(&self, f: usize) -> [Option<f32>; FACE_SLOTS] {
+        std::array::from_fn(|i| opt(self.lg_before[f * FACE_SLOTS + i]))
+    }
+
+    /// The slots' log gains after frame `f`.
+    pub fn gains_after(&self, f: usize) -> [Option<f32>; FACE_SLOTS] {
+        std::array::from_fn(|i| opt(self.lg_after[f * FACE_SLOTS + i]))
+    }
+}
+
+/// One face in slot 0, as the single-face fixtures have it.
+pub fn one_face(face: Option<[u32; 4]>) -> [Option<FaceSlot>; FACE_SLOTS] {
+    [face.map(FaceSlot::new), None, None, None]
+}
+
+/// One gain in slot 0.
+pub fn one_gain(v: Option<f32>) -> [Option<f32>; FACE_SLOTS] {
+    [v, None, None, None]
 }
 
 /// golden.psnr for float images: peak 1, over all elements.

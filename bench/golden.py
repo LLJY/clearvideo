@@ -185,6 +185,9 @@ GOLDEN_DENOISE = Path.home() / ".cache/clearvideo/golden-denoise"
 CLIPS = Path.home() / ".local/share/clearvideo/clips"
 DARK = "dark-20261208-015240"
 TAKES = ("20261206-143831", "20261206-145214", "empty-window", DARK)
+# The synthetic multi-face takes (bench/multiface_synth.py): their `events.json` names the frames and the spatial window.
+MULTI = ("multi-synth-a", "multi-synth-b", "multi-synth-c")
+MULTI_SPATIAL = ("pre", "final")
 CLIP, START, FRAMES = "tuned_flat", 5, 60
 # The dark take is rendered from the middle of its still segment (it is still 0-15 s; the head moves 15-30 s), source frames 300-359
 # (10-12 s): its first seconds hold the camera's exposure settling. Every other take starts at START.
@@ -218,7 +221,16 @@ _DET += [("det_found", "uint8", (), 0), ("det_box", "int32", (4,), 0), ("det_sco
          ("det_raw", "float64", (5,), 0)]
 _OUT = [("out_face_luma", "float64", (), 0), ("out_clipped_pct", "float64", (), 0), ("out_p", "float64", (3,), 0),
         ("out_noise", "float64", (), 1)]
-SEQ = {n: (dt, shape, ff) for n, dt, shape, ff in _PRE + _BACKBONE + _POST + _DET + _OUT}
+# the multi-face arrays, (N, 4) per slot (chains.FACE_SLOTS): det_* are this frame's detection (every frame), mf_* the
+# tracker's slots as the post-chain used them
+_MF = [("det_count", "uint8", (), 0), ("det_above", "int32", (), 0), ("det_faces_box", "int32", (4, 4), 0),
+       ("det_faces_score", "float64", (4,), 0),
+       ("mf_present", "uint8", (4,), 0), ("mf_id", "int32", (4,), 0), ("mf_box", "int32", (4, 4), 0),
+       ("mf_state", "uint8", (4,), 0), ("mf_ramp", "float64", (4,), 0), ("mf_score", "float64", (4,), 0),
+       ("mf_median", "float64", (4,), 0), ("mf_lg_before", "float64", (4,), 0), ("mf_lg_after", "float64", (4,), 0),
+       ("mf_primary", "int32", (), 0), ("mf_primary_id", "int32", (), 0), ("mf_switch", "uint8", (), 0),
+       ("mf_out_luma", "float64", (4,), 0)]
+SEQ = {n: (dt, shape, ff) for n, dt, shape, ff in _PRE + _BACKBONE + _POST + _DET + _OUT + _MF}
 
 # name, dtype, shape, needs history (absent on frame 0)
 _RGB, _GRAY, _HALF = (H, W, 3), (H, W), (H // 2, W // 2)
@@ -259,8 +271,18 @@ class Golden:
         return self[f"f{frame:02d}/{name}"]
 
     def face(self, i):
-        """The face box in use at processed frame i as (x, y, w, h), or None."""
+        """The face box in use at processed frame i as (x, y, w, h), or None: the AE primary's."""
         return tuple(int(v) for v in self.seq("face_box")[i]) if self.seq("face_present")[i] else None
+
+    def faces(self, i):
+        """The tracker's slots at processed frame i: [{slot, id, box, state, ramp, median, lg_after, out_luma}] for the
+        slots in use, and the primary's slot (None without one)."""
+        s = {k: self.seq(k)[i] for k in ("mf_present", "mf_id", "mf_box", "mf_state", "mf_ramp", "mf_median",
+                                         "mf_lg_after", "mf_out_luma", "mf_primary")}
+        return [{"slot": k, "id": int(s["mf_id"][k]), "box": tuple(int(v) for v in s["mf_box"][k]),
+                 "state": int(s["mf_state"][k]), "ramp": float(s["mf_ramp"][k]), "median": float(s["mf_median"][k]),
+                 "lg_after": float(s["mf_lg_after"][k]), "out_luma": float(s["mf_out_luma"][k])}
+                for k in range(4) if s["mf_present"][k]], (int(s["mf_primary"]) if s["mf_primary"] >= 0 else None)
 
     def packets(self):
         data = (self.root / self.meta["mjpeg"]).read_bytes()
@@ -301,6 +323,12 @@ def _frame_noise(prev_y, y):
     d = np.abs(y - prev_y).ravel()
     d = d[d <= np.percentile(d, 90)]
     return float(d.mean() * np.sqrt(np.pi / 2) / np.sqrt(2))
+
+
+def _core_mean(lum, face):
+    """Mean of `lum` over the face core, the inner 60 % of the box."""
+    fx, fy, fw, fh = face
+    return float(lum[fy + fh // 5: fy + 4 * fh // 5, fx + fw // 5: fx + 4 * fw // 5].mean())
 
 
 def _stats(out, lum, face):
@@ -356,41 +384,35 @@ def _proto():
 
 
 def detect(small):
-    """camera_probe.detect_face on a 640x360 gray frame, keeping the raw outputs. Returns (record, box or None)."""
+    """camera_probe.detect_faces on a 640x360 gray frame, keeping the raw outputs. Returns (record, faces): the faces
+    as [((x, y, w, h), score rounded to 3 decimals)], best first. `det_found`, `det_box` and `det_score` are the best
+    face's (`camera_probe.detect_face`); `det_raw` is the best cell whatever its score."""
     cp = _proto()[1]
-    s = cp._yunet()
-    h, w = small.shape
     g = small.astype(np.float32)
     stretch = 255 / max(float(np.percentile(g, 99.5)), 16.0)
     g *= stretch
-    x = np.zeros((1, 3, 640, 640), np.float32)
-    x[0, :, :h, :w] = np.minimum(g, 255)
-    out = dict(zip((o.name for o in s.get_outputs()), s.run(None, {s.get_inputs()[0].name: x})))
-    best = (0.0, None)
-    for st in _YUNET:
-        score = np.sqrt(np.clip(out[f"cls_{st}"][0, :, 0], 0, 1) * np.clip(out[f"obj_{st}"][0, :, 0], 0, 1))
-        i = int(np.argmax(score))
-        if score[i] > best[0]:
-            r, c = divmod(i, 640 // st)
-            b = out[f"bbox_{st}"][0, i]
-            best = (float(score[i]), ((c + b[0]) * st, (r + b[1]) * st, np.exp(b[2]) * st, np.exp(b[3]) * st))
-    score, box = best
+    out = cp.yunet_outputs(small)
+    faces, info = cp.decode_faces(out, *small.shape)
+    score, cell = info["best"], info["best_cell"]
+    box = None
+    if cell is not None:
+        st, i = cell
+        r, c = divmod(i, 640 // st)
+        b = out[f"bbox_{st}"][0, i]
+        box = ((c + b[0]) * st, (r + b[1]) * st, np.exp(b[2]) * st, np.exp(b[3]) * st)
+    best = faces[0] if faces else None
     rec = {"det_gray": small, "det_stretch": np.float32(stretch),
            "det_luma": (np.minimum(g, 255) + 0.5).astype(np.uint8),
-           "det_raw": [score, *(box if box else [np.nan] * 4)], "det_found": score >= 0.6, "det_score": round(score, 3),
-           "det_box": [0, 0, 0, 0]}
+           "det_raw": [score, *(box if box else [np.nan] * 4)], "det_found": best is not None,
+           "det_score": round(best[1] if best else score, 3), "det_box": list(best[0]) if best else [0, 0, 0, 0],
+           "det_count": len(faces), "det_above": info["above"],
+           "det_faces_box": [list(f[0]) for f in faces] + [[0] * 4] * (4 - len(faces)),
+           "det_faces_score": [f[1] for f in faces] + [0.0] * (4 - len(faces))}
     for st in _YUNET:
         for k in ("cls", "obj", "bbox"):
             rec[f"yunet_{k}_{st}"] = out[f"{k}_{st}"][0]
-    found = None
-    if score >= 0.6:
-        cx, cy, bw, bh = box
-        x0, y0 = max(0.0, cx - bw / 2), max(0.0, cy - bh / 2)
-        x1, y1 = min(w, cx + bw / 2), min(h, cy + bh / 2)
-        k = W / w
-        found = (int(x0 * k), int(y0 * k), int((x1 - x0) * k), int((y1 - y0) * k))
-        rec["det_box"] = list(found)
-    assert (found, round(score, 3)) == cp.detect_face(small), "detect() diverged from camera_probe.detect_face"
+    found = [(f[0], round(f[1], 3)) for f in faces]
+    assert (found[0] if found else (None, round(score, 3))) == cp.detect_face(small), "detect() diverged from detect_face"
     return rec, found
 
 
@@ -434,7 +456,7 @@ def _nan(v):
     return float("nan") if v is None else float(v)
 
 
-def run_pass(frames, capture=(), out=None, recompose=False, label="", look=None):
+def run_pass(frames, capture=(), out=None, recompose=False, label="", look=None, keep_finals=0):
     """One run of the chain over `frames` (N, H, W, 3 u8). Returns (sequence arrays, final u8 frames or None).
     Frames in `capture` write their spatial fixtures to `out` (a Writer). `look`: steps for AdaptiveDenoise, MafTone
     and AdaptiveSharpen (None: the default look, the chain exactly as `chains.CHAINS` builds it)."""
@@ -444,15 +466,18 @@ def run_pass(frames, capture=(), out=None, recompose=False, label="", look=None)
     den, model, tone, toe, sharp = stages
     e = model.e
     seq, face, prev_y, prev_pre_y, prev_after, finals = defaultdict(list), None, None, None, None, []
-    track = chains.FaceTrack()
+    tracker = chains.FaceTracker()
     t0 = time.time()
     for i, f in enumerate(frames):
         small = cv2.resize(cv2.cvtColor(f, cv2.COLOR_RGB2GRAY), (640, 360), interpolation=cv2.INTER_AREA)
-        det, box = detect(small)
+        det, faces = detect(small)
+        tracker.tick(chains.frame_ns(i))
         if i % chains.FACE_EVERY == 0:
-            face = track.update(box)
+            tracker.observe(faces)
+        tracker.settle()
+        face = tracker.face
         taps = {}
-        ctx = {"face": face, "taps": taps}
+        ctx = {"face": face, "slots": tracker.slots, "primary": tracker.primary, "taps": taps}
         inp = f.astype(np.float32) / 255
         x = inp
         outs = []
@@ -470,6 +495,15 @@ def run_pass(frames, capture=(), out=None, recompose=False, label="", look=None)
                    toe_b=taps["toe_b"], toe_active=taps["toe_active"], sharp_thr=taps["sharp_thr"],
                    deblock_sigma=taps["pre_sigma_deblock"], deblock_t=taps["pre_deblock_t"], sigma=taps["pre_sigma"],
                    scene_p95=ctx["scene_p95"], face_fade=taps["face_fade"])
+        rec.update(mf_present=[s is not None for s in tracker.slots], mf_id=[s.id if s else 0 for s in tracker.slots],
+                   mf_box=[list(s.box) if s else [0] * 4 for s in tracker.slots],
+                   mf_state=[s.state if s else chains.FREE for s in tracker.slots],
+                   mf_ramp=[s.ramp if s else float("nan") for s in tracker.slots],
+                   mf_score=[_nan(s.score) if s else float("nan") for s in tracker.slots],
+                   mf_median=[_nan(v) for v in taps["mf_median"]], mf_lg_before=[_nan(v) for v in taps["mf_lg_before"]],
+                   mf_lg_after=[_nan(v) for v in taps["mf_lg_after"]],
+                   mf_primary=-1 if tracker.primary is None else tracker.primary,
+                   mf_primary_id=tracker.primary_id or 0, mf_switch=tracker.switched)
         for w in ("before", "after"):
             for n in ("nlf", "rej", "seen"):
                 rec[f"{n}_{w}"] = taps[f"pre_{n}_{w}"]
@@ -508,10 +542,11 @@ def run_pass(frames, capture=(), out=None, recompose=False, label="", look=None)
         y = out_u8 @ LUMA
         st = _stats(out_u8, y, face)
         rec.update(out_face_luma=st["face_luma"], out_clipped_pct=st["clipped_hi_pct"], out_p=st["p1_p50_p99"])
+        rec["mf_out_luma"] = [_core_mean(y, s.box) if s else float("nan") for s in tracker.slots]
         if prev_y is not None:
             rec["out_noise"] = _frame_noise(prev_y, y)
         prev_y = y
-        if recompose:
+        if recompose or len(finals) < keep_finals:
             finals.append(out_u8)
         for name, v in rec.items():
             seq[name].append(np.asarray(v, SEQ[name][0]))
@@ -582,8 +617,10 @@ def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
         print(f"{take}: complete, skipped (--force to re-render)", file=sys.stderr)
         return
     d.mkdir(parents=True, exist_ok=True)
-    start = STARTS.get(take, START)
+    start = 0 if take in MULTI else STARTS.get(take, START)
     src = CLIPS / take / f"{CLIP}.mkv"
+    if take in MULTI:
+        frames_wanted = json.loads((CLIPS / take / "events.json").read_text())["frames"]
     frames = chains.read_frames(src, start, frames_wanted)
     n = len(frames)
     sizes = _packet_sizes(src)[start:start + n]
@@ -607,26 +644,37 @@ def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
     if look is not None:
         meta["look"] = {"steps": look, "params": chains.look_params(look), "denoise": chains.denoise_params(look)}
 
-    # pass 1: sequence data and the motion of every frame -> which frames get spatial fixtures
     t0 = time.time()
-    seq1, _ = run_pass(frames, label=f"{take} 1/2", look=look)
-    if look is None:
-        mag = seq1["flow_mag_mean"]  # row r = frame r + 1
-        motion = next(int(r) + 1 for r in np.argsort(-mag, kind="stable") if int(r) + 1 not in SPATIAL_FIXED)
-        spatial, names = sorted({*SPATIAL_FIXED, motion}), None
-        meta.update(motion_frame=motion)
-        note = f"motion frame {motion} (|flow| {mag[motion - 1]:.2f} px)"
+    wr = None
+    if take in MULTI:
+        # one pass (a take is long): sequence data everywhere, spatial fixtures on the manifest's window only
+        ev = json.loads((CLIPS / take / "events.json").read_text())
+        spatial = [f for lo, hi in ev["golden"]["spatial"] for f in range(lo, hi)]
+        names = MULTI_SPATIAL
+        meta.update(events=ev, spatial_frames=spatial, arrays=_planned(n, spatial, names))
+        (d / "index.json").write_text(json.dumps(meta, indent=1))
+        wr = Writer(d, names)
+        seq2, finals = run_pass(frames, set(spatial), wr, label=f"{take} 1/1", look=look, keep_finals=30)
     else:
-        spatial, names, note = sorted({0, 1, n - 1}), look_spatial(look), f"look {look}"
-    meta.update(spatial_frames=spatial, arrays=_planned(n, spatial, names))
-    (d / "index.json").write_text(json.dumps(meta, indent=1))  # schema is readable while pass 2 renders
-    print(f"{take}: pass 1 {time.time() - t0:.0f}s, {note}, spatial {spatial}", file=sys.stderr, flush=True)
+        # pass 1: sequence data and the motion of every frame -> which frames get spatial fixtures
+        seq1, _ = run_pass(frames, label=f"{take} 1/2", look=look)
+        if look is None:
+            mag = seq1["flow_mag_mean"]  # row r = frame r + 1
+            motion = next(int(r) + 1 for r in np.argsort(-mag, kind="stable") if int(r) + 1 not in SPATIAL_FIXED)
+            spatial, names = sorted({*SPATIAL_FIXED, motion}), None
+            meta.update(motion_frame=motion)
+            note = f"motion frame {motion} (|flow| {mag[motion - 1]:.2f} px)"
+        else:
+            spatial, names, note = sorted({0, 1, n - 1}), look_spatial(look), f"look {look}"
+        meta.update(spatial_frames=spatial, arrays=_planned(n, spatial, names))
+        (d / "index.json").write_text(json.dumps(meta, indent=1))  # schema is readable while pass 2 renders
+        print(f"{take}: pass 1 {time.time() - t0:.0f}s, {note}, spatial {spatial}", file=sys.stderr, flush=True)
 
-    # pass 2: the same run again, now writing the spatial fixtures and checking the recomposed SVDLUT output
-    wr = Writer(d, names)
-    seq2, finals = run_pass(frames, set(spatial), wr, recompose=True, label=f"{take} 2/2", look=look)
-    bad = _mismatch(seq1, seq2)
-    assert not bad, f"{take}: the two passes differ in {bad}: not deterministic"
+        # pass 2: the same run again, now writing the spatial fixtures and checking the recomposed SVDLUT output
+        wr = Writer(d, names)
+        seq2, finals = run_pass(frames, set(spatial), wr, recompose=True, label=f"{take} 2/2", look=look)
+        bad = _mismatch(seq1, seq2)
+        assert not bad, f"{take}: the two passes differ in {bad}: not deterministic"
     for k in SEQ:
         wr.seq(k, seq2[k])
     k30 = min(30, n)
@@ -680,7 +728,8 @@ def parse_look(text):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--take", help="one take name (default: all three; with --look: " + LOOK_TAKE + ")")
+    ap.add_argument("--take", help="one take name (default: all four; with --look: " + LOOK_TAKE + ")")
+    ap.add_argument("--multi", action="store_true", help="the synthetic multi-face takes " + ", ".join(MULTI) + " instead")
     ap.add_argument("--check", action="store_true", help="print the frame-30 metrics per take from the stored arrays")
     ap.add_argument("--force", action="store_true", help="re-render a complete take")
     ap.add_argument("--frames", type=int, help=f"processed frames per take (default {FRAMES}; with --look {LOOK_FRAMES})")
@@ -691,7 +740,7 @@ def main():
     a = ap.parse_args()
     look = a.look
     take = a.take or (LOOK_TAKE if look is not None else None)
-    takes = [take] if take else list(TAKES)
+    takes = [take] if take else list(MULTI if a.multi else TAKES)
     out = a.out or (look_root(look) if look is not None else GOLDEN)
     frames = a.frames or (LOOK_FRAMES if look is not None else FRAMES)
     if a.check:
