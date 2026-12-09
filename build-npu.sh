@@ -136,7 +136,7 @@ for cmd in g++ sha256sum curl tar; do
     command -v "$cmd" &>/dev/null || { echo "Missing build command: $cmd" >&2; exit 1; }
 done
 
-# The int8 calibration (`npu/oracle.py calibrate`, `npu/longpipe.py calibrate`, written to $WORK/<net>_q.npz) needs
+# The integer calibration (`npu/oracle.py calibrate`, `npu/longpipe.py calibrate`, written to $WORK/<net>_q.npz) needs
 # recorded takes. Without a local one, use the published calibration: the same files this project's NPU builds use
 # (c2 = c1's resnet18_q.npz and yunet640x640_q.npz, byte for byte, plus longpipe_q.npz).
 CALIB_URL=https://github.com/LLJY/clearvideo/releases/download/npu-calib-c2/clearvideo-npu-calib-c2.tar.gz
