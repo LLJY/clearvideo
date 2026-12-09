@@ -32,6 +32,7 @@ use std::ptr::NonNull;
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 
+use crate::seg::{SEG_FILES, SegFns, SegLib};
 use crate::svdlut::FEATURES;
 
 const LIBRARY: &str = "libcv_video_npu.so";
@@ -60,13 +61,13 @@ const NMS_IOU: f64 = 0.3;
 const FRAME: (f64, f64) = (640.0, 360.0);
 const TO_1080P: f64 = 3.0;
 
-type OpenFn = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> *mut c_void;
+pub(crate) type OpenFn = unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> *mut c_void;
 type BackboneFn = unsafe extern "C" fn(*mut c_void, *const u8, *mut f32) -> c_int;
 type FaceFn = unsafe extern "C" fn(*mut c_void, *const u8, *mut i16, usize) -> c_int;
 type ScalesFn = unsafe extern "C" fn() -> *const f32;
 type HeadsFn = unsafe extern "C" fn(*mut c_void, *mut usize) -> *const u8;
-type ErrorFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
-type CloseFn = unsafe extern "C" fn(*mut c_void);
+pub(crate) type ErrorFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+pub(crate) type CloseFn = unsafe extern "C" fn(*mut c_void);
 
 /// The install symlink, `~/.local/lib/clearvideo/npu`; a non-empty `$CLEARVIDEO_NPU_DIR` moves it, as for
 /// `build-npu.sh` and `npu/tests/install.py` (an empty one is unset). It must name the symlink, never a version
@@ -145,6 +146,8 @@ struct Shim {
     heads: HeadsFn,
     error: ErrorFn,
     close: CloseFn,
+    /// `cvv_seg_*`; None for a shim from before segmentation (background unavailable).
+    seg: Option<SegFns>,
 }
 
 impl Shim {
@@ -168,22 +171,24 @@ impl Shim {
                 heads: *library.get::<HeadsFn>(c"cvv_npu_heads").context("the NPU shim lacks cvv_npu_heads")?,
                 error: *library.get::<ErrorFn>(c"cvv_npu_error").context("the NPU shim lacks cvv_npu_error")?,
                 close: *library.get::<CloseFn>(c"cvv_npu_close").context("the NPU shim lacks cvv_npu_close")?,
+                seg: SegFns::resolve(&library),
             })
         }
     }
+}
 
-    /// A new handle on the design in `dir` (the shim verifies the artifact hash).
-    fn open_handle(&self, dir: &CStr, shown: &Path) -> Result<NonNull<c_void>> {
-        let mut error = [0 as c_char; ERROR_LEN];
-        // SAFETY: dir and error outlive the call, and error's length is passed.
-        let handle = unsafe { (self.open)(dir.as_ptr(), error.as_mut_ptr(), ERROR_LEN) };
-        NonNull::new(handle).ok_or_else(|| {
-            error[ERROR_LEN - 1] = 0;
-            // SAFETY: NUL-terminated within the buffer (the last byte forced to NUL above).
-            let reason = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
-            anyhow!("NPU open failed ({}): {reason}", shown.display())
-        })
-    }
+/// A new handle from a `cvv_*_open` entry point on the design in `dir` (the shim verifies the artifact hash); `what`
+/// names the open in the error.
+pub(crate) fn open_handle(open: OpenFn, dir: &CStr, shown: &Path, what: &str) -> Result<NonNull<c_void>> {
+    let mut error = [0 as c_char; ERROR_LEN];
+    // SAFETY: dir and error outlive the call, and error's length is passed.
+    let handle = unsafe { open(dir.as_ptr(), error.as_mut_ptr(), ERROR_LEN) };
+    NonNull::new(handle).ok_or_else(|| {
+        error[ERROR_LEN - 1] = 0;
+        // SAFETY: NUL-terminated within the buffer (the last byte forced to NUL above).
+        let reason = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+        anyhow!("{what} failed ({}): {reason}", shown.display())
+    })
 }
 
 /// One hardware context on the NPU with the resident design loaded, from one pinned version directory.
@@ -210,7 +215,7 @@ impl Npu {
         let dir = pin(&install_link()?)?;
         let shim = Shim::load(&dir.join(LIBRARY))?;
         let dir_c = c_path(&dir)?;
-        let handle = shim.open_handle(&dir_c, &dir)?;
+        let handle = open_handle(shim.open, &dir_c, &dir, "NPU open")?;
         // SAFETY: cvv_face_scales returns 18 floats in static storage of the never-unloaded shim.
         let flat = unsafe { std::slice::from_raw_parts((shim.face_scales)(), 18) };
         let scales = std::array::from_fn(|k| std::array::from_fn(|c| flat[6 * k + c]));
@@ -230,7 +235,7 @@ impl Npu {
             // SAFETY: the handle came from cvv_npu_open and is closed exactly once (taken out above).
             unsafe { (self.shim.close)(handle.as_ptr()) }
         }
-        self.handle = Some(self.shim.open_handle(&self.dir_c, &self.dir)?);
+        self.handle = Some(open_handle(self.shim.open, &self.dir_c, &self.dir, "NPU open")?);
         self.failed = false;
         Ok(())
     }
@@ -244,6 +249,18 @@ impl Npu {
     /// [`crate::Svdlut::from_bytes`]. Copied at [`Npu::open`]; unchanged by [`Npu::reopen`].
     pub fn heads(&self) -> &[u8] {
         &self.svdlut_heads
+    }
+
+    /// The segmentation entry points of this shim on the pinned directory, for [`crate::Seg::open`] (on any thread),
+    /// if the build has segmentation: the shim exports `cvv_seg_*` and the directory holds the segmentation design
+    /// files ([`SEG_FILES`]). Decided from the loaded shim and the files alone (no hardware context); the error is
+    /// the reason it has not, for the whole run (background blur and replacement are unavailable).
+    pub fn seg_lib(&self) -> Result<SegLib> {
+        let fns = self.shim.seg.ok_or_else(|| anyhow!("the NPU shim has no segmentation (rerun ./build-npu.sh)"))?;
+        if let Some(missing) = SEG_FILES.iter().find(|f| !self.dir.join(f).is_file()) {
+            bail!("the NPU build has no {missing} (rerun ./build-npu.sh)");
+        }
+        Ok(SegLib::new(fns, &self.dir, &self.dir_c))
     }
 
     /// ResNet-18 backbone of SVDLUT PPR10K-a on a 224×224 RGB u8 HWC image: the 512 features.
