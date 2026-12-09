@@ -1,11 +1,14 @@
 #!/usr/bin/python3
-"""ClearVideo tray: status, on/off and the live look tunables of the ClearVideo engine.
+"""ClearVideo tray: status, on/off, the live look tunables and the background of the ClearVideo engine.
 
-The tray owns $XDG_CONFIG_HOME/clearvideo/look.toml (five steps from -2 to 2). A change is written atomically and
-the engine's main process gets SIGHUP (`systemctl --user kill`), so the new look applies without a restart. The
-status comes from the unit's state (systemd's D-Bus signals) plus the engine's state file in
-$XDG_RUNTIME_DIR/clearvideo/state (an inotify directory monitor). Nothing polls: everything is read once at start
-and then updated only by events.
+The tray owns $XDG_CONFIG_HOME/clearvideo/look.toml (five steps from -2 to 2 per tunable, plus the background: off,
+blur or image, its blur strength, its picture and the segmentation rate). A change is written atomically and the
+engine's main process gets SIGHUP (`systemctl --user kill`), so the new look applies without a restart. The status
+comes from the unit's state (systemd's D-Bus signals) plus the engine's files in $XDG_RUNTIME_DIR/clearvideo/
+(`state`, and `background` where the engine says whether it can blur or replace the background), through an inotify
+directory monitor. Nothing polls: everything is read once at start and then updated only by events.
+
+Background pictures are converted to the engine's .cvbg by cvbg.py (beside this script), in its own process.
 
 Try it against another unit: python3 tray/clearvideo-tray.py --unit clearvideo-try
 """
@@ -18,7 +21,6 @@ import re
 import signal
 import subprocess
 import sys
-import tempfile
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,7 +29,8 @@ from typing import NamedTuple
 import gi
 
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, GLib, Gio
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gtk, GLib, Gio, GdkPixbuf
 
 try:
     gi.require_version("AyatanaAppIndicator3", "0.1")
@@ -43,6 +46,11 @@ except (ValueError, ImportError):
     except (ValueError, ImportError):
         HAS_APPINDICATOR = False
 
+# cvbg.py: beside this script in a checkout; the package puts it in /usr/lib/clearvideo (no modules in /usr/bin).
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE if (_HERE / "cvbg.py").is_file() else Path("/usr/lib/clearvideo")))
+import cvbg  # noqa: E402
+
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -53,6 +61,7 @@ DEFAULT_UNIT = "clearvideo.service"
 STEP_MIN, STEP_MAX = -2, 2
 ACTION_TIMEOUT = 15  # enable/disable --now start or stop the engine
 QUERY_TIMEOUT = 1.5  # `systemctl is-active` before a SIGHUP; anything slower is a hang
+CONVERT_TIMEOUT = 180  # converting one picture (a large HEIC or TIFF takes a few seconds)
 DBUS_TIMEOUT_MS = 5000
 
 SYSTEMD = "org.freedesktop.systemd1"  # the user manager, on the session bus
@@ -62,6 +71,7 @@ UNIT_IFACE = "org.freedesktop.systemd1.Unit"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
 LOOK_HEADER = "# Written by clearvideo-tray. Each value is a step from -2 to 2; 0 is the tuned default.\n"
+BACKGROUND_HEADER = "# Background: off, blur or image; blur is a step; segmentation full (30 fps) or light (15 fps).\n"
 
 # (look.toml key, submenu title, labels for steps -2..2)
 CONTROLS = (
@@ -72,6 +82,14 @@ CONTROLS = (
     ("sharpness", "Sharpness", ("Off", "Soft", "Default", "Crisp", "Maximum")),
     ("denoise", "Noise reduction", ("Minimum", "Less", "Default", "More", "Maximum")),
 )
+
+# The background (look.toml keys background, blur, background_image, segmentation).
+BACKGROUND_MODES = (("off", "Off"), ("blur", "Blur"), ("image", "Image"))
+BLUR_LABELS = ("Lightest", "Light", "Default", "Strong", "Strongest")  # blur = -2..2
+SEGMENTATION = (("full", "Full (30 fps)"), ("light", "Light (15 fps, less power)"))
+BACKGROUND_KEYS = ("background", "blur", "background_image", "segmentation")
+CHOICES = {"background": tuple(v for v, _ in BACKGROUND_MODES), "segmentation": tuple(v for v, _ in SEGMENTATION)}
+RECENT_LABEL_MAX = 40
 
 # First installed name wins; the last is the fallback when none is in the theme.
 ICON_CANDIDATES = {
@@ -94,6 +112,10 @@ class Look(NamedTuple):
     sharpness: int = 0
     warmth: int = 0
     denoise: int = 0
+    background: str = "off"
+    blur: int = 0
+    background_image: str = ""  # an absolute path to a .cvbg, or empty
+    segmentation: str = "full"
 
 
 DEFAULT_LOOK = Look()
@@ -116,14 +138,25 @@ def state_path() -> Path:
     return runtime_dir() / APP_ID / "state"
 
 
+def background_status_path() -> Path:
+    return runtime_dir() / APP_ID / "background"
+
+
 def parse_look(text: str) -> Look:
-    """The contract's rules: a missing key is 0; an unknown key, a non-integer or a value outside -2..2 is invalid."""
+    """The contract's rules: a missing key is its default; an unknown key, or a value of the wrong type or outside
+    its range or set, is invalid. Steps are integers from -2 to 2, background_image an absolute path or empty."""
     table = tomllib.loads(text)
     unknown = sorted(set(table) - set(Look._fields))
     if unknown:
         raise ValueError(f"unknown key {unknown[0]!r}")
     for key, value in table.items():
-        if type(value) is not int or not STEP_MIN <= value <= STEP_MAX:
+        if key in CHOICES:
+            if type(value) is not str or value not in CHOICES[key]:
+                raise ValueError(f"{key} must be one of {', '.join(CHOICES[key])}, got {value!r}")
+        elif key == "background_image":
+            if type(value) is not str or value and not value.startswith("/"):
+                raise ValueError(f"background_image must be an absolute path or empty, got {value!r}")
+        elif type(value) is not int or not STEP_MIN <= value <= STEP_MAX:
             raise ValueError(f"{key} must be an integer from {STEP_MIN} to {STEP_MAX}, got {value!r}")
     return Look(**table)
 
@@ -139,33 +172,35 @@ def load_look(path: Path) -> Look:
         return DEFAULT_LOOK
 
 
+def _toml(value) -> str:
+    """An int, or a string as a TOML basic string."""
+    if isinstance(value, int):
+        return str(value)
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + re.sub(r"[\x00-\x1f\x7f]", lambda m: f"\\u{ord(m.group()):04x}", escaped) + '"'
+
+
 def format_look(look: Look) -> str:
-    return LOOK_HEADER + "".join(f"{key} = {value}\n" for key, value in look._asdict().items())
+    """The six tunables, then the four background keys unless they are all at their defaults: a look that never
+    used the background is written exactly as before the background existed."""
+    keys = [k for k in Look._fields if k not in BACKGROUND_KEYS]
+    text = LOOK_HEADER + "".join(f"{key} = {_toml(getattr(look, key))}\n" for key in keys)
+    if any(getattr(look, k) != getattr(DEFAULT_LOOK, k) for k in BACKGROUND_KEYS):
+        text += BACKGROUND_HEADER + "".join(f"{key} = {_toml(getattr(look, key))}\n" for key in BACKGROUND_KEYS)
+    return text
 
 
 def write_look(path: Path, look: Look) -> None:
-    """Atomic replace: a unique temp file in the same directory (trays of several units may write at once), fsync,
-    rename, fsync the directory. A failure leaves the old file and no temp."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o644)  # mkstemp creates 0600
-            f.write(format_look(look))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-    try:  # make the rename itself durable; not every filesystem supports fsync on a directory
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError:
-        pass
+    """Atomic replace (cvbg.write_atomic): trays of several units may write at once; a failure leaves the old file."""
+    cvbg.write_atomic(path, (format_look(look).encode("utf-8"),))
+
+
+def choose_mode(look: Look, mode: str) -> Look | None:
+    """The look with background `mode`; None for "image" while the look has no usable picture (the tray then asks
+    for one first)."""
+    if mode == "image" and not (look.background_image and cvbg.is_background(Path(look.background_image))):
+        return None
+    return look._replace(background=mode)
 
 
 # ── systemd: actions (systemctl, on the action thread) ────────────────────────
@@ -246,6 +281,39 @@ def apply_look(path: Path, look: Look, unit: str, run=subprocess.run) -> str | N
     return reload_engine(unit, run)
 
 
+# ── Background pictures (converted on the converter thread, by cvbg.py in its own process) ─────────────────────
+
+
+def convert_command(src: Path) -> list[str]:
+    return [sys.executable, str(Path(cvbg.__file__).resolve()), str(src)]
+
+
+def convert_image(src: Path, run=subprocess.run) -> tuple[Path | None, str | None]:
+    """(the .cvbg of the picture at `src`, None), or (None, an error message for the user). A decoder's memory,
+    crash or hang stays in the converter's process."""
+    try:
+        r = run(convert_command(src), capture_output=True, text=True, timeout=CONVERT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return None, f"{src.name}: converting took longer than {CONVERT_TIMEOUT} s"
+    except OSError as e:
+        return None, f"cannot run the picture converter: {e.strerror or e}"
+    if r.returncode == 0:
+        return Path(r.stdout.strip()), None
+    if r.returncode < 0:
+        return None, f"{src.name}: the picture converter crashed (signal {-r.returncode})"
+    lines = [ln.strip() for ln in r.stderr.splitlines() if ln.strip()]  # warnings first, the error last
+    return None, lines[-1] if lines else f"{src.name}: the picture converter failed (exit {r.returncode})"
+
+
+def touch_background(path: Path) -> str | None:
+    """Mark a recent background as used, so it moves to the top of the list. An error message, or None."""
+    try:
+        cvbg.touch(path)
+    except OSError as e:
+        return f"cannot use {path.name}: {e.strerror or e}"
+    return None
+
+
 # ── systemd: events (D-Bus signals, mapped here without D-Bus) ────────────────
 
 # "transient": a unit made by systemd-run (the test unit) lives exactly as long as it runs.
@@ -303,7 +371,8 @@ class Status(NamedTuple):
 
 
 def read_engine_state(path: Path) -> str | None:
-    """The engine state file's one line (`idle`, `streaming`, `error <message>`); None if missing."""
+    """The one line of an engine file (`state`: `idle`, `streaming`, `error <message>`; `background`); None if
+    missing."""
     try:
         return path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
@@ -340,6 +409,42 @@ def compute_status(active: str, engine_state: str | None) -> Status:
     if active == "failed":
         return Status("error", "Error: service failed")
     return Status("stopped", "Stopped")
+
+
+class BackgroundStatus(NamedTuple):
+    available: bool  # False: Blur and Image cannot work with this engine
+    message: str = ""  # why not, or the engine's latest background error; "" when there is nothing to say
+
+
+def parse_background_status(line: str | None) -> BackgroundStatus:
+    """The engine's `background` file: `available`; `unavailable <why>` for the life of the engine (no segmentation
+    in its NPU build or shim); `error <why>` while the NPU fails (the engine retries, and meanwhile treats the whole
+    frame as background). No file (the engine is stopped, or predates the file) says nothing: everything stays on,
+    and the engine falls back by itself."""
+    word, _, rest = (line or "").partition(" ")
+    if word == "unavailable":
+        return BackgroundStatus(False, _one_line(rest) or "not supported by this engine")
+    if word == "error":
+        return BackgroundStatus(True, _one_line(rest) or "engine error")
+    return BackgroundStatus(True)
+
+
+class BackgroundMenu(NamedTuple):
+    note: str  # an insensitive first line; "" hides it
+    modes: dict[str, bool]  # mode -> its radio item is sensitive
+    options: bool  # Blur strength and Quality are sensitive
+    pictures: bool  # "Choose image…" and the recent pictures are sensitive
+    choose: str  # the label of "Choose image…"
+
+
+def background_menu(status: BackgroundStatus, converting: str | None) -> BackgroundMenu:
+    """Off always stays selectable; an engine without background support greys out everything else, and a picture
+    being converted greys out the picture items."""
+    on = status.available
+    note = f"{'Error' if on else 'Unavailable'}: {status.message}" if status.message else ""
+    choose = f"Converting {_one_line(converting, RECENT_LABEL_MAX)}…" if converting else "Choose image…"
+    modes = {mode: on or mode == "off" for mode, _ in BACKGROUND_MODES}
+    return BackgroundMenu(note, modes, on, on and not converting, choose)
 
 
 # ── Single instance ───────────────────────────────────────────────────────────
@@ -605,6 +710,8 @@ class ClearVideoTray:
         self.unit_name = full_unit_name(unit)
         self.look_file = look_path()
         self.state_file = state_path()
+        self.background_file = background_status_path()
+        self.backgrounds = cvbg.backgrounds_dir()
         self.look = load_look(self.look_file)  # nothing is written until the user changes something
 
         self._actions = ThreadPoolExecutor(max_workers=1, thread_name_prefix="action")  # FIFO: last click wins
@@ -621,6 +728,13 @@ class ClearVideoTray:
         self._reload_when_active = False
         self._systemd = SystemdWatcher(self.unit_name, self._render, self._on_systemd_lost)
         self._state_monitor: Gio.FileMonitor | None = None
+        self._background = BackgroundStatus(True)  # the engine's `background` file
+
+        # Pictures are converted on their own thread (one at a time), so look changes never wait for one.
+        self._converter = ThreadPoolExecutor(max_workers=1, thread_name_prefix="convert")
+        self._converting: str | None = None  # the name of the picture being converted
+        self._chooser: Gtk.FileChooserNative | None = None
+        self._picture_folder: str | None = None  # where the last picture came from
 
         icon = self._icons["stopped"]
         if HAS_APPINDICATOR:
@@ -664,21 +778,11 @@ class ClearVideoTray:
 
         m.append(Gtk.SeparatorMenuItem())
 
-        self._radios: dict[str, list[tuple[Gtk.RadioMenuItem, int]]] = {}
+        self._radios: dict[str, list[tuple[object, Gtk.RadioMenuItem, int]]] = {}
+        self._build_background_menu(m)
+        m.append(Gtk.SeparatorMenuItem())
         for key, title, labels in CONTROLS:
-            parent = Gtk.MenuItem(label=title)
-            sub = Gtk.Menu()
-            parent.set_submenu(sub)
-            m.append(parent)
-            first = None
-            items = []
-            for step, label in zip(range(STEP_MIN, STEP_MAX + 1), labels):
-                ri = Gtk.RadioMenuItem(label=label, group=first)
-                first = first or ri
-                handler = ri.connect("toggled", self._on_step, key, step)
-                sub.append(ri)
-                items.append((ri, handler))
-            self._radios[key] = items
+            self._add_radios(self._submenu(m, title).get_submenu(), key, zip(range(STEP_MIN, STEP_MAX + 1), labels))
         self._sync_radios()
 
         mi_reset = Gtk.MenuItem(label="Reset look to defaults")
@@ -692,29 +796,117 @@ class ClearVideoTray:
         m.append(mi_quit)
 
         m.show_all()
+        self._render_background()
         if self.indicator:
             self.indicator.set_menu(m)
         self.menu = m
 
+    def _build_background_menu(self, m: Gtk.Menu):
+        """A note when the engine cannot do it, the mode, blur strength and quality, then "Choose image…" and the
+        recent pictures."""
+        sub = self._submenu(m, "Background").get_submenu()
+        self._mi_bg_note = Gtk.MenuItem(label="")
+        self._mi_bg_note.set_sensitive(False)
+        self._mi_bg_note.set_no_show_all(True)  # shown only when the engine has something to say
+        sub.append(self._mi_bg_note)
+        self._add_radios(sub, "background", BACKGROUND_MODES)
+        sub.append(Gtk.SeparatorMenuItem())
+        self._mi_strength = self._submenu(sub, "Blur strength")
+        self._add_radios(self._mi_strength.get_submenu(), "blur", zip(range(STEP_MIN, STEP_MAX + 1), BLUR_LABELS))
+        self._mi_quality = self._submenu(sub, "Quality")
+        self._add_radios(self._mi_quality.get_submenu(), "segmentation", SEGMENTATION)
+        sub.append(Gtk.SeparatorMenuItem())
+        self._mi_choose = Gtk.MenuItem(label="Choose image…")
+        self._mi_choose.connect("activate", self._on_choose)
+        sub.append(self._mi_choose)
+        self._bg_menu = sub
+        self._recent_items: list[Gtk.MenuItem] = []
+        self._show_recent()
+
+    @staticmethod
+    def _submenu(menu: Gtk.Menu, title: str) -> Gtk.MenuItem:
+        parent = Gtk.MenuItem(label=title)
+        parent.set_submenu(Gtk.Menu())
+        menu.append(parent)
+        return parent
+
+    def _add_radios(self, menu: Gtk.Menu, key: str, options):
+        """One radio group for a look.toml key, from (value, label) pairs."""
+        first = None
+        items = []
+        for value, label in options:
+            ri = Gtk.RadioMenuItem(label=label, group=first)
+            first = first or ri
+            items.append((value, ri, ri.connect("toggled", self._on_step, key, value)))
+            menu.append(ri)
+        self._radios[key] = items
+
+    def _show_recent(self):
+        """The recent pictures under "Choose image…", the look's own first, the rest most recently used first."""
+        for item in self._recent_items:
+            item.destroy()
+        current = Path(self.look.background_image) if self.look.background_image else None
+        paths = cvbg.recent(self.backgrounds)
+        paths.sort(key=lambda p: p != current)
+        self._recent_items = [self._recent_item(p) for p in paths]
+        for item in self._recent_items:
+            self._bg_menu.append(item)
+            item.show()
+        self._render_background()
+
+    def _recent_item(self, path: Path) -> Gtk.MenuItem:
+        """The picture's source file name and thumbnail, from the PNG the converter wrote beside the .cvbg. An image
+        menu item is the only kind whose icon reaches an AppIndicator menu; its properties are set at construction,
+        since its setters warn that they are deprecated."""
+        label = _one_line(cvbg.thumbnail_title(path) or path.stem, RECENT_LABEL_MAX)
+        try:
+            image = Gtk.Image.new_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file(str(cvbg.thumbnail_path(path))))
+        except GLib.Error:
+            image = None
+        item = Gtk.ImageMenuItem(label=label, image=image, always_show_image=True)
+        item.connect("activate", self._on_recent, path)
+        return item
+
+    def _render_background(self):
+        state = background_menu(self._background, self._converting)
+        self._mi_bg_note.set_label(state.note)
+        self._mi_bg_note.set_visible(bool(state.note))
+        for mode, item, _ in self._radios["background"]:
+            item.set_sensitive(state.modes[mode])
+        self._mi_strength.set_sensitive(state.options)
+        self._mi_quality.set_sensitive(state.options)
+        self._mi_choose.set_label(state.choose)
+        for item in (self._mi_choose, *self._recent_items):
+            item.set_sensitive(state.pictures)
+
     def _sync_radios(self):
         """Select the radio items of self.look without firing their handlers."""
         for key, items in self._radios.items():
-            item, handler = items[getattr(self.look, key) - STEP_MIN]
-            item.handler_block(handler)
-            item.set_active(True)
-            item.handler_unblock(handler)
+            current = getattr(self.look, key)
+            for value, item, handler in items:
+                if value == current:
+                    item.handler_block(handler)
+                    item.set_active(True)
+                    item.handler_unblock(handler)
 
     def _on_popup(self, icon, button, timestamp):
         self.menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, timestamp)
 
     # ── Actions (subprocesses and file writes run on the action thread, never on the GTK thread) ──
 
-    def _on_step(self, item, key, step):
-        if item.get_active():
-            self._set_look(self.look._replace(**{key: step}))
+    def _on_step(self, item, key, value):
+        if not item.get_active():
+            return
+        look = choose_mode(self.look, value) if key == "background" else self.look._replace(**{key: value})
+        if look is None:  # Image, but no picture yet: stay on the current mode and ask for one
+            self._sync_radios()
+            self._on_choose()
+            return
+        self._set_look(look)
 
     def _on_reset(self, _item):
-        self._set_look(DEFAULT_LOOK)
+        """The six tunables; the background has its own submenu and stays."""
+        self._set_look(DEFAULT_LOOK._replace(**{key: getattr(self.look, key) for key in BACKGROUND_KEYS}))
 
     def _set_look(self, look: Look):
         self.look = look
@@ -767,11 +959,67 @@ class ClearVideoTray:
         dialog.destroy()
         self._error_dialog = None
 
-    # ── Engine state file (inotify) ──
+    # ── Background pictures (converted on the converter thread) ──
+
+    def _on_choose(self, _item=None):
+        if self._chooser is not None or self._converting:  # one picture at a time
+            return
+        chooser = Gtk.FileChooserNative.new(
+            "Choose a background picture", None, Gtk.FileChooserAction.OPEN, "_Use", "_Cancel"
+        )
+        pictures = Gtk.FileFilter()
+        pictures.set_name("Pictures")
+        for mime in cvbg.MIME_TYPES:
+            pictures.add_mime_type(mime)
+        chooser.add_filter(pictures)
+        folder = self._picture_folder or GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
+        if folder:
+            chooser.set_current_folder(folder)
+        chooser.connect("response", self._on_chosen)
+        self._chooser = chooser
+        chooser.show()
+
+    def _on_chosen(self, chooser, response):
+        self._chooser = None
+        filename = chooser.get_filename() if response == Gtk.ResponseType.ACCEPT else None
+        chooser.destroy()
+        if not filename:
+            return
+        src = Path(filename)
+        self._picture_folder = str(src.parent)
+        self._converting = src.name
+        self._render_background()
+        fut = self._converter.submit(convert_image, src)
+        fut.add_done_callback(lambda f: GLib.idle_add(self._converted, f))
+
+    def _converted(self, fut):
+        self._converting = None
+        try:
+            path, error = fut.result()
+        except Exception as e:  # a bug in the conversion must show up, not vanish in the pool
+            log.exception("conversion failed")
+            path, error = None, _one_line(str(e)) or type(e).__name__
+        if error:
+            log.warning("%s", error)
+            self._show_error(error)
+        else:
+            self._use_picture(path)
+        self._render_background()
+        return GLib.SOURCE_REMOVE
+
+    def _on_recent(self, _item, path: Path):
+        self._submit(False, touch_background, path)
+        self._use_picture(path)
+
+    def _use_picture(self, path: Path):
+        self._set_look(self.look._replace(background="image", background_image=str(path)))
+        self._show_recent()
+
+    # ── Engine state files (inotify) ──
 
     def _watch_engine_state(self):
         """Monitor the engine's own directory, not $XDG_RUNTIME_DIR, which every desktop service churns. The engine
-        only ever removes the file, never the directory, so the watch stays valid across engine restarts."""
+        only ever removes its files, never the directory, so the watch stays valid across engine restarts."""
         d = self.state_file.parent
         try:
             d.mkdir(mode=0o700)  # the engine's create_dir_all reuses it
@@ -789,6 +1037,8 @@ class ClearVideoTray:
         self._state_monitor.connect("changed", self._on_state_dir_event)
         # Read after the watch is in place, so a write in between is not lost. One line from tmpfs does not block.
         self._engine = read_engine_state(self.state_file)
+        self._background = parse_background_status(read_engine_state(self.background_file))
+        self._render_background()
 
     def _on_state_dir_event(self, _monitor, file, other_file, event):
         name = file.get_basename() if file else None
@@ -797,6 +1047,9 @@ class ClearVideoTray:
         if state_event_affects(event.value_nick, name, other):
             self._engine = read_engine_state(self.state_file)
             self._render()
+        if state_event_affects(event.value_nick, name, other, self.background_file.name):
+            self._background = parse_background_status(read_engine_state(self.background_file))
+            self._render_background()
 
     # ── Showing ──
 
@@ -839,9 +1092,10 @@ class ClearVideoTray:
         Gtk.main_quit()  # the engine keeps running; only the tray goes away
 
     def shutdown(self):
-        """After the main loop: queued actions are dropped, so a SIGTERM does not wait for them; the one that is
-        running finishes (its own timeout bounds it)."""
+        """After the main loop: queued actions and conversions are dropped, so a SIGTERM does not wait for them; the
+        ones that are running finish (their own timeouts bound them)."""
         self._actions.shutdown(wait=False, cancel_futures=True)
+        self._converter.shutdown(wait=False, cancel_futures=True)
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────

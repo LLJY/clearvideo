@@ -1,10 +1,14 @@
 """Tests of the tray's GTK-free logic. Run: python3 -m pytest tray/test_clearvideo_tray.py (or python3 -m unittest)."""
 
+import gzip
+import hashlib
 import importlib.util
 import itertools
 import os
+import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import types
@@ -13,9 +17,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
+from PIL import ExifTags, Image, ImageDraw, PngImagePlugin, features
+
 _spec = importlib.util.spec_from_file_location("clearvideo_tray", Path(__file__).with_name("clearvideo-tray.py"))
 tray = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tray)
+cvbg = tray.cvbg
 
 Look = tray.Look
 UNIT = "clearvideo-try.service"
@@ -50,7 +57,7 @@ class TempDirCase(unittest.TestCase):
 
 class LookFileTest(TempDirCase):
     def test_round_trip_every_step(self):
-        for values in itertools.product(range(-2, 3), repeat=len(Look._fields)):
+        for values in itertools.product(range(-2, 3), repeat=len(tray.CONTROLS)):
             look = Look(*values)
             self.assertEqual(tray.parse_look(tray.format_look(look)), look)
 
@@ -152,11 +159,13 @@ class LookFileTest(TempDirCase):
             self.assertEqual(tray.look_path(), Path("/home/x/.config/clearvideo/look.toml"))
 
     def test_menu_table_matches_the_look_fields(self):
-        self.assertEqual(sorted(key for key, _, _ in tray.CONTROLS), sorted(Look._fields))
+        tunables = [f for f in Look._fields if f not in tray.BACKGROUND_KEYS]
+        self.assertEqual(sorted(key for key, _, _ in tray.CONTROLS), sorted(tunables))
         self.assertEqual([key for key, _, _ in tray.CONTROLS][3], "warmth")  # right after Colour
         self.assertEqual([key for key, _, _ in tray.CONTROLS][-1], "denoise")  # last: Noise reduction
         for _, _, labels in tray.CONTROLS:
             self.assertEqual(len(labels), 5)
+        self.assertEqual(len(tray.BLUR_LABELS), 5)
 
 
 class ApplyTest(TempDirCase):
@@ -430,22 +439,22 @@ class InstanceLockTest(TempDirCase):
 
 
 class ShutdownTest(unittest.TestCase):
-    def test_quit_drops_queued_actions_and_lets_the_running_one_finish(self):
-        pool = ThreadPoolExecutor(max_workers=1)
-        started, release = threading.Event(), threading.Event()
+    def test_quit_drops_queued_actions_and_conversions_and_lets_the_running_ones_finish(self):
+        actions, converter = ThreadPoolExecutor(max_workers=1), ThreadPoolExecutor(max_workers=1)
+        started, release = threading.Barrier(3), threading.Event()
 
         def running():
-            started.set()
+            started.wait(5)
             release.wait(5)
             return "done"
 
-        first = pool.submit(running)
-        queued = pool.submit(lambda: "never")
-        self.assertTrue(started.wait(5))
-        tray.ClearVideoTray.shutdown(types.SimpleNamespace(_actions=pool))
-        self.assertTrue(queued.cancelled())
+        first = [actions.submit(running), converter.submit(running)]
+        queued = [actions.submit(lambda: "never"), converter.submit(lambda: "never")]
+        started.wait(5)
+        tray.ClearVideoTray.shutdown(types.SimpleNamespace(_actions=actions, _converter=converter))
+        self.assertTrue(all(f.cancelled() for f in queued))
         release.set()
-        self.assertEqual(first.result(5), "done")
+        self.assertEqual([f.result(5) for f in first], ["done", "done"])
 
 
 class FakeReply:
@@ -595,6 +604,502 @@ class WatcherTest(unittest.TestCase):
         (on_props,) = conn.handlers("PropertiesChanged")
         on_props(conn, ":1.1", "/old/object", tray.PROPS_IFACE, "PropertiesChanged", self.props(ActiveState="inactive"))
         self.assertEqual(self.watcher.active, "active")
+
+
+# ── Background: look.toml keys, the engine's background file, menu state ────────────────────────────────────────
+
+IMAGE = "/home/u/.local/share/clearvideo/backgrounds/0123456789abcdef.cvbg"
+
+
+class BackgroundLookTest(TempDirCase):
+    def test_round_trip_of_the_background_keys(self):
+        images = ["", IMAGE, '/tmp/a "quoted" \\ name\twith tab/ünïcödé ☃.cvbg', "/x/\x7fdel\x01.cvbg"]
+        modes, qualities = tray.CHOICES["background"], tray.CHOICES["segmentation"]
+        for mode, blur, image, quality in itertools.product(modes, range(-2, 3), images, qualities):
+            look = Look(room=-1, denoise=2, background=mode, blur=blur, background_image=image, segmentation=quality)
+            with self.subTest(look=look):
+                self.assertEqual(tray.parse_look(tray.format_look(look)), look)
+        tray.write_look(self.file, look)
+        self.assertEqual(tray.load_look(self.file), look)
+
+    def test_a_look_that_never_used_the_background_is_written_as_before(self):
+        self.assertEqual(
+            tray.format_look(Look(room=1, denoise=-2)),
+            "# Written by clearvideo-tray. Each value is a step from -2 to 2; 0 is the tuned default.\n"
+            "room = 1\nface = 0\ncolor = 0\nsharpness = 0\nwarmth = 0\ndenoise = -2\n",
+        )
+
+    def test_background_keys_are_written_together_once_one_is_set(self):
+        self.assertTrue(
+            tray.format_look(Look(blur=1)).endswith(
+                tray.BACKGROUND_HEADER + 'background = "off"\nblur = 1\nbackground_image = ""\nsegmentation = "full"\n'
+            )
+        )
+        tray.write_look(self.file, Look(background="image", background_image=IMAGE, segmentation="light"))
+        self.assertIn(
+            f'denoise = 0\n{tray.BACKGROUND_HEADER}background = "image"\nblur = 0\nbackground_image = "{IMAGE}"\n'
+            'segmentation = "light"\n',
+            self.file.read_text(),
+        )
+
+    def test_missing_background_keys_are_their_defaults(self):
+        self.assertEqual(tray.parse_look('room = 1\nbackground = "blur"\n'), Look(room=1, background="blur"))
+        self.assertEqual(tray.parse_look("blur = -2\n"), Look(blur=-2))
+
+    def test_invalid_background_values_invalidate_the_file(self):
+        invalid = {
+            "unknown mode": 'background = "replace"\n',
+            "mode in capitals": 'background = "Blur"\n',
+            "mode as a number": "background = 1\n",
+            "mode as a bool": "background = true\n",
+            "blur too strong": "blur = 3\n",
+            "blur too light": "blur = -3\n",
+            "blur as a string": 'blur = "1"\n',
+            "blur float": "blur = 0.5\n",
+            "unknown quality": 'segmentation = "half"\n',
+            "quality as a number": "segmentation = 15\n",
+            "relative picture": 'background_image = "backgrounds/a.cvbg"\n',
+            "picture as a number": "background_image = 1\n",
+            "picture as a list": 'background_image = ["/a.cvbg"]\n',
+        }
+        self.file.parent.mkdir(parents=True)
+        for name, text in invalid.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    tray.parse_look(text)
+                self.file.write_text("room = 2\n" + text)
+                self.assertEqual(tray.load_look(self.file), Look())
+
+    def test_reset_keeps_the_background(self):
+        looks = []
+        background = dict(background="image", blur=2, background_image=IMAGE, segmentation="light")
+        fake = types.SimpleNamespace(look=Look(room=2, warmth=-1, **background), _set_look=looks.append)
+        tray.ClearVideoTray._on_reset(fake, None)
+        self.assertEqual(looks, [Look(**background)])
+
+    def test_image_mode_needs_a_usable_picture(self):
+        picture = self.dir / "a.cvbg"
+        with_picture = Look(blur=1, background_image=str(picture))
+        self.assertIsNone(tray.choose_mode(Look(), "image"))
+        self.assertIsNone(tray.choose_mode(with_picture, "image"))  # the file is gone
+        picture.write_bytes(bytes(cvbg.FILE_SIZE))  # the right size without the header
+        self.assertIsNone(tray.choose_mode(with_picture, "image"))
+        picture.write_bytes(cvbg.HEADER + bytes(100))  # cut short
+        self.assertIsNone(tray.choose_mode(with_picture, "image"))
+        picture.write_bytes(cvbg.HEADER + bytes(cvbg.FILE_SIZE - len(cvbg.HEADER)))
+        self.assertEqual(tray.choose_mode(with_picture, "image"), with_picture._replace(background="image"))
+        for mode in ("off", "blur"):
+            self.assertEqual(tray.choose_mode(Look(background="image"), mode), Look(background=mode))
+
+    def test_paths_follow_xdg(self):
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/data", "XDG_RUNTIME_DIR": "/run/u"}):
+            self.assertEqual(cvbg.backgrounds_dir(), Path("/data/clearvideo/backgrounds"))
+            self.assertEqual(tray.background_status_path(), Path("/run/u/clearvideo/background"))
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": "", "HOME": "/home/x"}):
+            self.assertEqual(cvbg.backgrounds_dir(), Path("/home/x/.local/share/clearvideo/backgrounds"))
+
+
+class BackgroundStatusTest(TempDirCase):
+    def test_engine_background_lines(self):
+        cases = [
+            (None, (True, "")),  # no file: stopped, or an engine from before the file
+            ("available", (True, "")),
+            ("unavailable no segmentation in this NPU build", (False, "no segmentation in this NPU build")),
+            ("unavailable", (False, "not supported by this engine")),
+            ("error NPU reset, retrying", (True, "NPU reset, retrying")),
+            ("error", (True, "engine error")),
+            ("a word from a newer engine", (True, "")),
+        ]
+        for line, expected in cases:
+            with self.subTest(line):
+                self.assertEqual(tray.parse_background_status(line), expected)
+
+    def test_menu_state(self):
+        every = {"off": True, "blur": True, "image": True}
+        cases = [
+            ("available", None, ("", every, True, True, "Choose image…")),
+            (
+                "unavailable no segmentation in this NPU build",
+                None,
+                (
+                    "Unavailable: no segmentation in this NPU build",
+                    {"off": True, "blur": False, "image": False},
+                    False,
+                    False,
+                    "Choose image…",
+                ),
+            ),
+            ("error NPU reset", None, ("Error: NPU reset", every, True, True, "Choose image…")),
+            ("available", "IMG_0042.HEIC", ("", every, True, False, "Converting IMG_0042.HEIC…")),
+        ]
+        for line, converting, expected in cases:
+            with self.subTest(line=line, converting=converting):
+                self.assertEqual(tray.background_menu(tray.parse_background_status(line), converting), expected)
+        long = tray.background_menu(tray.BackgroundStatus(True), "x" * 200).choose
+        self.assertLessEqual(len(long), len("Converting …") + tray.RECENT_LABEL_MAX)
+
+    def test_hand_written_background_file_through_its_events(self):
+        """The engine publishes `background` like `state`: a temp file renamed over it, removed on a clean exit."""
+        path = self.dir / "background"
+
+        def replay(events):
+            return [
+                tray.parse_background_status(tray.read_engine_state(path))
+                for event, name, other in events
+                if tray.state_event_affects(event, name, other, path.name)
+            ]
+
+        tmp = self.dir / "background.tmp"
+        tmp.write_text("unavailable no segmentation in this NPU build\n")
+        os.rename(tmp, path)
+        events = [("created", "background.tmp", None), ("renamed", "background.tmp", "background")]
+        events += [("renamed", "state.tmp", "state")]
+        self.assertEqual(replay(events), [(False, "no segmentation in this NPU build")])
+        self.assertFalse(tray.state_event_affects("renamed", "background.tmp", "background"))  # not the status
+        path.write_text("error NPU reset\n")
+        self.assertEqual(replay([("changed", "background", None)]), [(True, "NPU reset")])
+        path.unlink()
+        self.assertEqual(replay([("deleted", "background", None)]), [(True, "")])
+
+
+class ConvertImageTest(TempDirCase):
+    """The tray's side: cvbg.py in its own process, its outcome as a path or one message."""
+
+    @staticmethod
+    def fake(returncode=0, stdout="", stderr="", raises=None):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if raises:
+                raise raises
+            return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+        return run, calls
+
+    def test_command_line_and_result(self):
+        out = "/d/clearvideo/backgrounds/0123456789abcdef.cvbg"
+        run, calls = self.fake(stdout=out + "\n", stderr="ignoring the colour profile, reading the picture as sRGB\n")
+        self.assertEqual(tray.convert_image(Path("/pics/beach.jpg"), run), (Path(out), None))
+        ((cmd, kwargs),) = calls
+        self.assertEqual(cmd, [sys.executable, str(Path(cvbg.__file__).resolve()), "/pics/beach.jpg"])
+        self.assertEqual(kwargs["timeout"], tray.CONVERT_TIMEOUT)
+
+    def test_failures_become_one_message(self):
+        heic = "beach.heic: HEIC/HEIF needs heif-dec: install it with `sudo pacman -S libheif`"
+        missing = FileNotFoundError(2, "No such file or directory")
+        cases = [
+            (dict(returncode=1, stderr=f"a warning first\n{heic}\n"), heic),
+            (dict(returncode=1), "beach.heic: the picture converter failed (exit 1)"),
+            (dict(returncode=-11), "beach.heic: the picture converter crashed (signal 11)"),
+            (dict(raises=subprocess.TimeoutExpired("python3", 180)), "beach.heic: converting took longer than 180 s"),
+            (dict(raises=missing), "cannot run the picture converter: No such file or directory"),
+        ]
+        for outcome, message in cases:
+            with self.subTest(message):
+                run, _ = self.fake(**outcome)
+                self.assertEqual(tray.convert_image(Path("/pics/beach.heic"), run), (None, message))
+
+    def test_real_conversion_in_its_own_process(self):
+        src = self.dir / "beach.png"
+        Image.new("RGB", (32, 18), (10, 200, 30)).save(src)
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.dir / "data")}):
+            path, error = tray.convert_image(src)
+            self.assertIsNone(error)
+            self.assertEqual(path.parent, cvbg.backgrounds_dir())
+        self.assertTrue(cvbg.is_background(path))
+        self.assertEqual(cvbg.recent(path.parent), [path])
+        self.assertEqual(tray.convert_image(self.dir / "gone.png")[1], "gone.png: No such file or directory")
+
+    def test_touching_a_vanished_background_is_an_error(self):
+        self.assertEqual(tray.touch_background(self.dir / "a.cvbg"), "cannot use a.cvbg: No such file or directory")
+
+
+# ── The converter: fixtures are generated here, small ─────────────────────────────────────────────────────────────
+
+BG = (128, 64, 32)
+P3_ICC = cvbg.rgb_profile("Display P3", cvbg.PRIMARIES[12], cvbg.SRGB_TRC)
+T = Image.Transpose
+# The stored pixels that EXIF orientation N turns into the card (the inverse of what it applies).
+STORED_FOR = {2: T.FLIP_LEFT_RIGHT, 3: T.ROTATE_180, 4: T.FLIP_TOP_BOTTOM, 5: T.TRANSPOSE, 6: T.ROTATE_90}
+STORED_FOR |= {7: T.TRANSVERSE, 8: T.ROTATE_270}
+# Points of the output: a 160x90 card scales by 12 and is not cropped.
+SAMPLES = {"red": (240, 180), "green": (1680, 180), "blue": (240, 900), "corner": (1680, 900), "bg": (960, 540)}
+
+
+def card(corner=(255, 255, 0, 255), size=(160, 90)):
+    """The picture as it is meant to be seen: BG with red top-left, green top-right, blue bottom-left, `corner`
+    bottom-right (three corners pin every rotation and mirroring)."""
+    w, h = size
+    im = Image.new("RGBA", size, BG + (255,))
+    d = ImageDraw.Draw(im)
+    bw, bh = w // 4, h // 3
+    d.rectangle((0, 0, bw - 1, bh - 1), fill=(255, 0, 0, 255))
+    d.rectangle((w - bw, 0, w - 1, bh - 1), fill=(0, 255, 0, 255))
+    d.rectangle((0, h - bh, bw - 1, h - 1), fill=(0, 0, 255, 255))
+    d.rectangle((w - bw, h - bh, w - 1, h - 1), fill=corner)
+    return im
+
+
+def p3_to_srgb(rgb):
+    """Display P3 to sRGB by the published linear matrix, independent of lcms."""
+    m = ((1.2249, -0.2247, 0.0), (-0.0420, 1.0419, 0.0), (-0.0197, -0.0786, 1.0979))
+    lin = [(c / 255 / 12.92) if c / 255 <= 0.04045 else ((c / 255 + 0.055) / 1.055) ** 2.4 for c in rgb]
+    out = [min(max(sum(m[i][k] * lin[k] for k in range(3)), 0.0), 1.0) for i in range(3)]
+    return tuple(255 * (12.92 * v if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055) for v in out)
+
+
+def exif(orientation):
+    e = Image.Exif()
+    e[ExifTags.Base.Orientation] = orientation
+    return e.tobytes()
+
+
+class ConvertCase(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        self.out = self.dir / "backgrounds"
+
+    def convert(self, src):
+        """The converted pixels (RGBA), after checking the file's header and size."""
+        path = cvbg.convert(src, self.out)
+        raw = path.read_bytes()
+        self.assertEqual(raw[:16], b"CVBG\x01\x00\x00\x00\x80\x07\x00\x00\x38\x04\x00\x00")
+        self.assertEqual(len(raw), 16 + 1920 * 1080 * 4)
+        return Image.frombytes("RGBA", (1920, 1080), raw[16:])
+
+    def assert_upright(self, im):
+        """Red top-left, green top-right, blue bottom-left (lossy codecs and wide gamut only shift the shades)."""
+        dominant = [max(range(3), key=im.getpixel(SAMPLES[k]).__getitem__) for k in ("red", "green", "blue")]
+        self.assertEqual(dominant, [0, 1, 2])
+
+    def assert_colour(self, im, point, expected, tolerance):
+        got = im.getpixel(SAMPLES[point])[:3]
+        self.assertTrue(all(abs(g - e) <= tolerance for g, e in zip(got, expected)), f"{got} vs {expected}")
+
+    def save(self, im, name, **params):
+        path = self.dir / name
+        im.save(path, **params)
+        return path
+
+
+class ConverterTest(ConvertCase):
+    def test_header_rows_and_opaque_alpha(self):
+        im = self.convert(self.save(card(), "card.png"))
+        self.assert_upright(im)  # rows top to bottom
+        self.assert_colour(im, "bg", BG, 0)
+        self.assertEqual(im.getchannel("A").getextrema(), (255, 255))
+
+    def test_exif_orientation_is_applied(self):
+        for orientation in range(1, 9):
+            with self.subTest(orientation=orientation):
+                stored = card().transpose(STORED_FOR[orientation]) if orientation > 1 else card()
+                self.assert_upright(self.convert(self.save(stored, f"o{orientation}.png", exif=exif(orientation))))
+
+    def test_large_phone_jpeg_upright_in_srgb(self):
+        """A portrait-stored 8 MP JPEG with orientation 6 and a Display P3 profile, as phones write them."""
+        stored = card(size=(3840, 2160)).convert("RGB").transpose(T.ROTATE_90)
+        im = self.convert(self.save(stored, "phone.jpg", quality=95, exif=exif(6), icc_profile=P3_ICC))
+        self.assert_upright(im)
+        self.assert_colour(im, "bg", p3_to_srgb(BG), 3)
+
+    def test_colour_profile_is_converted_to_srgb(self):
+        im = self.convert(self.save(card(), "p3.png", icc_profile=P3_ICC))
+        self.assert_colour(im, "bg", p3_to_srgb(BG), 1)
+        self.assertNotEqual(im.getpixel(SAMPLES["bg"])[:3], BG)
+
+    def test_a_broken_profile_is_ignored(self):
+        im = self.convert(self.save(card(), "broken.png", icc_profile=b"not a profile" * 10))
+        self.assert_colour(im, "bg", BG, 0)
+
+    def test_png_cicp_is_converted_to_srgb(self):
+        info = PngImagePlugin.PngInfo()
+        info.add(b"cICP", bytes((12, 13, 0, 1)))  # Display P3, sRGB transfer
+        im = self.convert(self.save(card(), "cicp.png", pnginfo=info))
+        self.assert_colour(im, "bg", p3_to_srgb(BG), 1)
+
+    @unittest.skipUnless(features.check("avif"), "Pillow without AVIF")
+    def test_avif_nclx_colour_and_hdr(self):
+        src = self.save(card().convert("RGB"), "srgb.avif", quality=100)
+        self.assert_colour(self.convert(src), "bg", BG, 3)
+        data = bytearray(src.read_bytes())
+        colr = data.find(b"colrnclx")
+        data[colr + 8 : colr + 10] = (12).to_bytes(2, "big")  # primaries: Display P3
+        (p3 := self.dir / "p3.avif").write_bytes(data)
+        self.assert_colour(self.convert(p3), "bg", p3_to_srgb(BG), 3)
+        data[colr + 10 : colr + 12] = (16).to_bytes(2, "big")  # transfer: PQ
+        (pq := self.dir / "pq.avif").write_bytes(data)
+        with self.assertRaisesRegex(cvbg.ConvertError, "HDR"):
+            cvbg.convert(pq, self.out)
+
+    def test_transparency_is_flattened_over_white(self):
+        rgba = card(corner=(0, 0, 0, 0))
+        ImageDraw.Draw(rgba).rectangle((60, 35, 99, 54), fill=(0, 0, 0, 128))  # half-transparent black
+        for name, im in [("rgba.png", rgba), ("grey.png", rgba.convert("LA")), ("palette.gif", rgba)]:
+            with self.subTest(name):
+                out = self.convert(self.save(im, name))
+                self.assert_colour(out, "corner", (255, 255, 255), 0)
+                if name != "palette.gif":  # GIF transparency is all or nothing
+                    self.assert_colour(out, "bg", (127, 127, 127), 1)
+                self.assertEqual(out.getchannel("A").getextrema(), (255, 255))
+
+    def test_cover_fit_crops_the_long_side_evenly(self):
+        """Bands that the crop must remove (red), keep at the very edge (green), and the short side kept whole."""
+        tall = Image.new("RGB", (160, 120), "blue")  # 4:3: scale 12, 15 rows cut at the top and at the bottom
+        d = ImageDraw.Draw(tall)
+        for top, colour in ((0, "red"), (10, "lime"), (100, "lime"), (110, "red")):
+            d.rectangle((0, top, 159, top + 9), fill=colour)
+        d.rectangle((0, 20, 9, 99), fill="yellow")
+        im = self.convert(self.save(tall, "tall.png"))
+        self.assertEqual(im.getpixel((960, 0))[:3], (0, 255, 0))
+        self.assertEqual(im.getpixel((960, 1079))[:3], (0, 255, 0))
+        self.assertEqual(im.getpixel((5, 540))[:3], (255, 255, 0))
+        wide = Image.new("RGB", (320, 90), "blue")  # 32:9: scale 12, 80 columns cut on each side
+        d = ImageDraw.Draw(wide)
+        for left, width, colour in ((0, 70, "red"), (70, 20, "lime"), (230, 20, "lime"), (250, 70, "red")):
+            d.rectangle((left, 0, left + width - 1, 89), fill=colour)
+        d.rectangle((90, 0, 229, 9), fill="yellow")
+        im = self.convert(self.save(wide, "wide.png"))
+        self.assertEqual(im.getpixel((0, 540))[:3], (0, 255, 0))
+        self.assertEqual(im.getpixel((1919, 540))[:3], (0, 255, 0))
+        self.assertEqual(im.getpixel((960, 5))[:3], (255, 255, 0))
+        self.assertEqual(im.getpixel((960, 540))[:3], (0, 0, 255))
+
+    def test_same_source_same_file(self):
+        src = self.save(card(), "card.png")
+        twin = self.dir / "copy of card.png"
+        shutil.copyfile(src, twin)
+        a = cvbg.convert(src, self.dir / "a")
+        b = cvbg.convert(twin, self.dir / "b")
+        self.assertEqual(a.name, hashlib.sha256(src.read_bytes()).hexdigest()[:16] + ".cvbg")
+        self.assertEqual(a.name, b.name)
+        self.assertEqual(a.read_bytes(), b.read_bytes())
+        self.assertEqual(cvbg.thumbnail_title(b), "copy of card.png")  # same pixels, its own source's name
+        os.utime(a, (1, 1))
+        self.assertEqual(cvbg.convert(src, self.dir / "a"), a)  # converted once, reused and marked as used
+        self.assertGreater(a.stat().st_mtime, 1)
+        other = cvbg.convert(self.save(card(corner=(9, 9, 9, 255)), "other.png"), self.dir / "a")
+        self.assertNotEqual(other, a)
+        self.assertEqual(sorted(p.name for p in (self.dir / "a").iterdir()), sorted(
+            [a.name, other.name, cvbg.thumbnail_path(a).name, cvbg.thumbnail_path(other).name]
+        ))  # no temp files
+
+    def test_damaged_and_unknown_files_are_clear_errors_and_leave_nothing(self):
+        jpeg = self.save(card().convert("RGB"), "good.jpg").read_bytes()
+        cases = {
+            "truncated.jpg": (jpeg[: len(jpeg) // 2], "it may be damaged"),
+            "garbage.jpg": (b"\xff\xd8\xff" + bytes(range(256)) * 8, "it may be damaged"),
+            "zeros.png": (b"\x89PNG\r\n\x1a\n" + bytes(100), "it may be damaged"),
+            "notes.txt": (b"hello\n", "not a picture format"),
+            "empty.webp": (b"", "not a picture format"),
+            "movie.mp4": (b"\0\0\0\x18ftypisom\0\0\0\0isomavc1" + bytes(64), "not a picture format"),
+        }
+        for name, (data, message) in cases.items():
+            with self.subTest(name):
+                (src := self.dir / name).write_bytes(data)
+                with self.assertRaisesRegex(cvbg.ConvertError, message):
+                    cvbg.convert(src, self.out)
+        self.assertEqual(list(self.out.iterdir()) if self.out.exists() else [], [])
+
+    def test_a_format_without_its_decoder_says_what_to_install(self):
+        (src := self.dir / "photo.heic").write_bytes(b"\0\0\0\x18ftypheic\0\0\0\0mif1heic" + bytes(64))
+        with mock.patch.object(cvbg.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(cvbg.ConvertError, "heif-dec.*sudo pacman -S libheif"):
+                cvbg.convert(src, self.out)
+
+    def test_thumbnail_carries_the_source_name(self):
+        path = cvbg.convert(self.save(card(), "Plage à Biarritz ☀.png"), self.out)
+        self.assertEqual(cvbg.thumbnail_title(path), "Plage à Biarritz ☀.png")
+        pixbuf = tray.GdkPixbuf.Pixbuf.new_from_file(str(cvbg.thumbnail_path(path)))  # the tray's menu icon
+        self.assertEqual((pixbuf.get_width(), pixbuf.get_height()), (64, 36))
+        self.assertIsNone(cvbg.thumbnail_title(self.dir / "none.cvbg"))
+
+    def test_recent_order_touch_and_prune(self):
+        self.out.mkdir()
+        paths = []
+        for i in range(7):
+            p = self.out / f"{i:016x}.cvbg"
+            p.write_bytes(b"x")
+            cvbg.thumbnail_path(p).write_bytes(b"png")
+            os.utime(p, (1000 + i, 1000 + i))
+            paths.append(p)
+        self.assertEqual(cvbg.recent(self.out), paths[:1:-1])  # newest first, five of them
+        cvbg.touch(paths[0])
+        kept = [paths[0], *paths[:1:-1][:4]]
+        self.assertEqual(cvbg.recent(self.out), kept)
+        cvbg.prune(self.out)
+        names = sorted(p.name for p in self.out.iterdir())
+        self.assertEqual(names, sorted([p.name for p in kept] + [cvbg.thumbnail_path(p).name for p in kept]))
+
+    def test_sniffing(self):
+        svg = b'<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>'
+        cases = [
+            (b"\xff\xd8\xff\xe1", "JPEG"),
+            (b"\x89PNG\r\n\x1a\n", "PNG"),
+            (b"GIF89a", "GIF"),
+            (b"BM\0\0", "BMP"),
+            (b"II*\0", "TIFF"),
+            (b"MM\0*", "TIFF"),
+            (b"RIFF\0\0\0\0WEBPVP8 ", "WebP"),
+            (b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf", "AVIF"),
+            (b"\0\0\0\x1cftypmif1\0\0\0\0mif1avifmiaf", "AVIF"),
+            (b"\0\0\0\x18ftypheic\0\0\0\0mif1heic", "HEIF"),
+            (b"\0\0\0\x18ftypmif1\0\0\0\0mif1heic", "HEIF"),
+            (b"\xff\x0a", "JXL"),
+            (b"\0\0\0\x0cJXL \r\n\x87\n", "JXL"),
+            (svg, "SVG"),
+            (b"\xef\xbb\xbf  <svg width='1'/>", "SVG"),
+            (gzip.compress(svg), "SVG"),
+            (b"<html><body>no</body></html>", None),
+            (b"\0\0\0\x18ftypisom\0\0\0\0isomavc1", None),
+            (b"", None),
+        ]
+        for data, key in cases:
+            with self.subTest(data[:12]):
+                self.assertEqual(cvbg.sniff(data), key)
+
+
+class ExternalDecoderTest(ConvertCase):
+    """HEIF, JPEG XL and SVG go through command-line decoders; each test needs its encoder for the fixture."""
+
+    @unittest.skipUnless(shutil.which("heif-enc") and shutil.which("heif-dec"), "needs libheif")
+    def test_heic_rotation_property_without_a_second_exif_turn(self):
+        """iPhone style: the pixels stored sideways, an irot that turns them upright, and an EXIF orientation that
+        says the same and must be ignored."""
+        stored = self.save(card().transpose(T.ROTATE_90), "stored.png", exif=exif(6), icc_profile=P3_ICC)
+        heic = self.dir / "photo.heic"
+        subprocess.run(["heif-enc", "-q", "95", "--rotate-cw", "90", "-o", str(heic), str(stored)], check=True,
+                       capture_output=True)
+        im = self.convert(heic)
+        self.assert_upright(im)
+        self.assert_colour(im, "bg", p3_to_srgb(BG), 4)
+        self.assert_colour(im, "corner", (255, 255, 0), 6)
+
+    @unittest.skipUnless(shutil.which("cjxl") and shutil.which("djxl"), "needs libjxl")
+    def test_jpeg_xl_orientation_and_colour(self):
+        stored = self.save(card().transpose(T.ROTATE_90), "stored.png", exif=exif(6), icc_profile=P3_ICC)
+        jxl = self.dir / "photo.jxl"
+        subprocess.run(["cjxl", "-d", "0", str(stored), str(jxl)], check=True, capture_output=True)
+        im = self.convert(jxl)
+        self.assert_upright(im)
+        self.assert_colour(im, "bg", p3_to_srgb(BG), 1)
+
+    @unittest.skipUnless(shutil.which("rsvg-convert"), "needs librsvg")
+    def test_svg_is_rendered_to_cover(self):
+        """A 4:3 drawing: the bands at the top and bottom edge that the cover crop must cut and keep."""
+        (svg := self.dir / "drawing.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120" viewBox="0 0 160 120">'
+            '<rect width="160" height="120" fill="#0000ff"/>'
+            '<rect width="160" height="10" fill="#ff0000"/><rect y="10" width="160" height="10" fill="#00ff00"/>'
+            '<rect y="100" width="160" height="10" fill="#00ff00"/><rect y="110" width="160" height="10" fill="#f00"/>'
+            '<rect y="20" width="10" height="80" fill="#ffff00"/>'
+            "</svg>"
+        )
+        im = self.convert(svg)
+        self.assertEqual(im.getpixel((960, 2))[:3], (0, 255, 0))
+        self.assertEqual(im.getpixel((960, 1077))[:3], (0, 255, 0))
+        self.assertEqual(im.getpixel((5, 540))[:3], (255, 255, 0))
+        self.assertEqual(im.getpixel((960, 540))[:3], (0, 0, 255))
 
 
 if __name__ == "__main__":
