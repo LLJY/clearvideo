@@ -16,6 +16,11 @@
 // cvv_layout.h comes with the xclbin (npu/design.py --export); cvv_build.h (build-npu.sh) holds the SHA-256 of the
 // installed artifacts, checked at open over the very bytes then loaded; svdlut_heads.bin's bytes are kept with the
 // handle (cvv_npu_heads), so the CPU side parses what was checked rather than reading the file again.
+//
+// The segmentation handle (cvv_seg_*) is the same machinery on a second xclbin (npu/lp_design.py, <dir>/seg) in a
+// hardware context of its own: arguments X (RGBX rows), W (longpipe.weights), S (the layers' DDR scratch), O (the u8
+// alpha), dispatched as its entries seg_a, seg_b, ... in order. It is compiled in when build-npu.sh generated
+// cvv_seg_layout.h (and SEG_ARTIFACTS / SEG_BUILD_ID in cvv_build.h); otherwise cvv_seg_open reports that.
 #include <algorithm>
 #include <chrono>
 #include <cstdarg>
@@ -32,6 +37,10 @@
 #include "cv_video_npu.h"
 #include "cvv_build.h"
 #include "cvv_layout.h"
+#if __has_include("cvv_seg_layout.h")
+#include "cvv_seg_layout.h"
+#define CVV_SEG 1
+#endif
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_hw_context.h"
@@ -148,21 +157,14 @@ public:
 // leaked. Both exercise the failure path without hanging the device.
 enum class Fault { NONE, TIMEOUT, STUCK };
 
-struct Npu {
-  xrt::device device{0};
-  xrt::hw_context context;
-  xrt::kernel kernel;
-  xrt::bo insts[N_ENTRIES], x, w, s, yin, yout;
-  xrt::run runs[N_ENTRIES];
-  uint8_t *xm = nullptr, *yin_m = nullptr;
-  const char *sm = nullptr, *yout_m = nullptr;
-  std::vector<char> heads;  // svdlut_heads.bin as hashed at open
+// What both kinds of handle share: the error state and the bounded dispatch described at the top of this file.
+struct Handle {
   char error[512] = "";
-  bool failed = false;  // after any error the handle only serves cvv_npu_error and cvv_npu_close
+  bool failed = false;  // after any error the handle only serves its error and close calls (and cvv_npu_heads)
   bool leaked = false;  // a run never reached a terminal state: nothing of the handle may be destroyed
   Fault fault = Fault::NONE;
 
-  explicit Npu(const std::string &dir) {
+  Handle() {
     if (const char *f = std::getenv("CVV_NPU_FAULT"); f && *f) {
       if (std::strcmp(f, "timeout") == 0)
         fault = Fault::TIMEOUT;
@@ -170,70 +172,6 @@ struct Npu {
         fault = Fault::STUCK;
       else
         throw std::runtime_error(std::string("unknown CVV_NPU_FAULT ") + f);
-    }
-    // The artifacts, hashed in build-npu.sh's order; the xclbin, the instruction streams and the weights are loaded
-    // from these same bytes below and the SVDLUT heads kept (the files are never read twice).
-    std::vector<char> xclbin_data, weights, stream[N_ENTRIES];
-    Sha256 sha;
-    for (const char *name : ARTIFACTS) {
-      std::vector<char> data = read_file(dir + "/" + name);
-      sha.update(data.data(), data.size());
-      const std::string file = name;
-      if (file == "clearvideo.xclbin")
-        xclbin_data = std::move(data);
-      else if (file == "backbone.weights")
-        weights = std::move(data);
-      else if (file == "svdlut_heads.bin")
-        heads = std::move(data);
-      for (int i = 0; i < N_ENTRIES; i++)
-        if (file == std::string(ENTRIES[i]) + ".insts")
-          stream[i] = std::move(data);
-    }
-    if (sha.hex() != BUILD_ID)
-      throw std::runtime_error(dir + " holds NPU artifacts from another build; rerun build-npu.sh");
-    if (weights.size() != W_BYTES)
-      throw std::runtime_error("unexpected backbone.weights size in " + dir);
-    if (heads.empty())
-      throw std::runtime_error("missing svdlut_heads.bin in " + dir);
-    for (int i = 0; i < N_ENTRIES; i++)
-      if (stream[i].empty() || stream[i].size() % 4)
-        throw std::runtime_error(std::string("missing or malformed ") + ENTRIES[i] + ".insts in " + dir);
-
-    xrt::xclbin xclbin{xclbin_data};
-    std::string name;
-    for (auto &k : xclbin.get_kernels())
-      if (k.get_name().rfind("MLIR_AIE", 0) == 0)
-        name = k.get_name();
-    device.register_xclbin(xclbin);
-    context = xrt::hw_context(device, xclbin.get_uuid(), xrt::hw_context::cfg_param_type{{"priority", PRIORITY_NORMAL}});
-    kernel = xrt::kernel(context, name);
-
-    x = xrt::bo(device, X_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
-    w = xrt::bo(device, W_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
-    s = xrt::bo(device, S_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
-    yin = xrt::bo(device, YN_IN_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(6));
-    yout = xrt::bo(device, YN_OUT_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(7));
-    xm = x.map<uint8_t *>();
-    sm = s.map<const char *>();
-    yin_m = yin.map<uint8_t *>();
-    yout_m = yout.map<const char *>();
-    std::memset(xm, 0, X_BYTES);  // the X lanes and the slack past the last row stay zero
-    x.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-    std::memcpy(w.map<char *>(), weights.data(), W_BYTES);
-    w.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-    for (int i = 0; i < N_ENTRIES; i++) {
-      insts[i] = xrt::bo(device, stream[i].size(), XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
-      std::memcpy(insts[i].map<char *>(), stream[i].data(), stream[i].size());
-      insts[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
-      runs[i] = xrt::run(kernel);
-      runs[i].set_arg(0, 3u);
-      runs[i].set_arg(1, insts[i]);
-      runs[i].set_arg(2, static_cast<uint32_t>(stream[i].size() / 4));
-      runs[i].set_arg(3, x);
-      runs[i].set_arg(4, w);
-      runs[i].set_arg(5, s);
-      runs[i].set_arg(6, yin);
-      runs[i].set_arg(7, yout);
     }
   }
 
@@ -267,44 +205,44 @@ struct Npu {
     return false;
   }
 
-  // Runs entry e to completion. On failure the handle is poisoned and, if the run was submitted, it has reached a
-  // terminal state by the time this returns (or the handle is marked leaked).
-  bool dispatch(Entry e) noexcept {
+  // Runs `run` (entry `name`) to completion. On failure the handle is poisoned and, if the run was submitted, it has
+  // reached a terminal state by the time this returns (or the handle is marked leaked).
+  bool dispatch(xrt::run &run, const char *name) noexcept {
     try {
-      runs[e].start();
+      run.start();
     } catch (const std::exception &ex) {
-      fail("NPU dispatch %s could not be submitted: %s", ENTRIES[e], ex.what());
+      fail("NPU dispatch %s could not be submitted: %s", name, ex.what());
       return false;  // XRT keeps a run whose submission failed in its done state
     } catch (...) {
-      fail("NPU dispatch %s could not be submitted: unknown exception", ENTRIES[e]);
+      fail("NPU dispatch %s could not be submitted: unknown exception", name);
       return false;
     }
     try {
-      const ert_cmd_state state = fault != Fault::NONE ? ERT_CMD_STATE_TIMEOUT : runs[e].wait(DISPATCH_TIMEOUT);
+      const ert_cmd_state state = fault != Fault::NONE ? ERT_CMD_STATE_TIMEOUT : run.wait(DISPATCH_TIMEOUT);
       if (state == ERT_CMD_STATE_COMPLETED)
         return true;
       // ERT_CMD_STATE_TIMEOUT is also what the wait returns when it times out.
-      fail("NPU dispatch %s did not complete within %lld ms (state %d%s)", ENTRIES[e],
+      fail("NPU dispatch %s did not complete within %lld ms (state %d%s)", name,
            static_cast<long long>(DISPATCH_TIMEOUT.count()), static_cast<int>(state),
            fault != Fault::NONE ? ", injected by CVV_NPU_FAULT" : "");
     } catch (const std::exception &ex) {
-      fail("waiting for NPU dispatch %s failed: %s", ENTRIES[e], ex.what());
+      fail("waiting for NPU dispatch %s failed: %s", name, ex.what());
     } catch (...) {
-      fail("waiting for NPU dispatch %s failed: unknown exception", ENTRIES[e]);
+      fail("waiting for NPU dispatch %s failed: unknown exception", name);
     }
-    quiesce(e);
+    quiesce(run);
     return false;
   }
 
-  // Waits up to QUIESCE_TIMEOUT for run e to reach a terminal state (>= ERT_CMD_STATE_COMPLETED: completed, or
+  // Waits up to QUIESCE_TIMEOUT for the run to reach a terminal state (>= ERT_CMD_STATE_COMPLETED: completed, or
   // ended by the driver), after which the device no longer touches the handle's buffers and the run may be
   // destroyed (XRT marks it done when it reads the state). Otherwise the handle is leaked.
-  void quiesce(Entry e) noexcept {
+  void quiesce(xrt::run &run) noexcept {
     using namespace std::chrono;
     const auto start = steady_clock::now(), deadline = start + QUIESCE_TIMEOUT;
     while (fault != Fault::STUCK) {
       try {
-        const ert_cmd_state state = runs[e].state();
+        const ert_cmd_state state = run.state();
         if (state >= ERT_CMD_STATE_COMPLETED) {
           append("; the run stopped (state %d) %lld ms later", static_cast<int>(state),
                  static_cast<long long>(duration_cast<milliseconds>(steady_clock::now() - start).count()));
@@ -316,7 +254,7 @@ struct Npu {
       if (left.count() <= 0)
         break;
       try {
-        runs[e].wait(std::clamp(left, milliseconds{1}, milliseconds{100}));  // 0 would wait without a bound
+        run.wait(std::clamp(left, milliseconds{1}, milliseconds{100}));  // 0 would wait without a bound
       } catch (...) {
         std::this_thread::sleep_for(milliseconds{10});
       }
@@ -325,6 +263,91 @@ struct Npu {
     append("; the run did not stop within %lld ms, so this handle (its runs, buffers and hardware context) is "
            "leaked",
            static_cast<long long>(fault == Fault::STUCK ? 0 : QUIESCE_TIMEOUT.count()));
+  }
+};
+
+// A hardware context (priority NORMAL) on the xclbin `data`, and its kernel.
+void open_context(xrt::device &device, const std::vector<char> &data, xrt::hw_context &context, xrt::kernel &kernel) {
+  xrt::xclbin xclbin{data};
+  std::string name;
+  for (auto &k : xclbin.get_kernels())
+    if (k.get_name().rfind("MLIR_AIE", 0) == 0)
+      name = k.get_name();
+  device.register_xclbin(xclbin);
+  context = xrt::hw_context(device, xclbin.get_uuid(), xrt::hw_context::cfg_param_type{{"priority", PRIORITY_NORMAL}});
+  kernel = xrt::kernel(context, name);
+}
+
+struct Npu : Handle {
+  xrt::device device{0};
+  xrt::hw_context context;
+  xrt::kernel kernel;
+  xrt::bo insts[N_ENTRIES], x, w, s, yin, yout;
+  xrt::run runs[N_ENTRIES];
+  uint8_t *xm = nullptr, *yin_m = nullptr;
+  const char *sm = nullptr, *yout_m = nullptr;
+  std::vector<char> heads;  // svdlut_heads.bin as hashed at open
+
+  bool dispatch(Entry e) noexcept { return Handle::dispatch(runs[e], ENTRIES[e]); }
+
+  explicit Npu(const std::string &dir) {
+    // The artifacts, hashed in build-npu.sh's order; the xclbin, the instruction streams and the weights are loaded
+    // from these same bytes below and the SVDLUT heads kept (the files are never read twice).
+    std::vector<char> xclbin_data, weights, stream[N_ENTRIES];
+    Sha256 sha;
+    for (const char *name : ARTIFACTS) {
+      std::vector<char> data = read_file(dir + "/" + name);
+      sha.update(data.data(), data.size());
+      const std::string file = name;
+      if (file == "clearvideo.xclbin")
+        xclbin_data = std::move(data);
+      else if (file == "backbone.weights")
+        weights = std::move(data);
+      else if (file == "svdlut_heads.bin")
+        heads = std::move(data);
+      for (int i = 0; i < N_ENTRIES; i++)
+        if (file == std::string(ENTRIES[i]) + ".insts")
+          stream[i] = std::move(data);
+    }
+    if (sha.hex() != BUILD_ID)
+      throw std::runtime_error(dir + " holds NPU artifacts from another build; rerun build-npu.sh");
+    if (weights.size() != W_BYTES)
+      throw std::runtime_error("unexpected backbone.weights size in " + dir);
+    if (heads.empty())
+      throw std::runtime_error("missing svdlut_heads.bin in " + dir);
+    for (int i = 0; i < N_ENTRIES; i++)
+      if (stream[i].empty() || stream[i].size() % 4)
+        throw std::runtime_error(std::string("missing or malformed ") + ENTRIES[i] + ".insts in " + dir);
+
+    open_context(device, xclbin_data, context, kernel);
+
+    x = xrt::bo(device, X_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
+    w = xrt::bo(device, W_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
+    s = xrt::bo(device, S_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
+    yin = xrt::bo(device, YN_IN_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(6));
+    yout = xrt::bo(device, YN_OUT_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(7));
+    xm = x.map<uint8_t *>();
+    sm = s.map<const char *>();
+    yin_m = yin.map<uint8_t *>();
+    yout_m = yout.map<const char *>();
+    std::memset(xm, 0, X_BYTES);  // the X lanes and the slack past the last row stay zero
+    x.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    std::memcpy(w.map<char *>(), weights.data(), W_BYTES);
+    w.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    for (int i = 0; i < N_ENTRIES; i++) {
+      insts[i] = xrt::bo(device, stream[i].size(), XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
+      std::memcpy(insts[i].map<char *>(), stream[i].data(), stream[i].size());
+      insts[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      runs[i] = xrt::run(kernel);
+      runs[i].set_arg(0, 3u);
+      runs[i].set_arg(1, insts[i]);
+      runs[i].set_arg(2, static_cast<uint32_t>(stream[i].size() / 4));
+      runs[i].set_arg(3, x);
+      runs[i].set_arg(4, w);
+      runs[i].set_arg(5, s);
+      runs[i].set_arg(6, yin);
+      runs[i].set_arg(7, yout);
+    }
   }
 
   int backbone(const uint8_t *rgb, float *feat) noexcept {
@@ -378,6 +401,95 @@ struct Npu {
   }
 };
 
+#ifdef CVV_SEG
+static_assert(SEG_W == CVV_SEG_W && SEG_H == CVV_SEG_H && SEG_X_ROW == CVV_SEG_IN_ROW, "segmentation input layout");
+static_assert(SEG_O_BYTES == CVV_SEG_ALPHA_BYTES, "segmentation output layout");
+
+struct Seg : Handle {
+  xrt::device device{0};
+  xrt::hw_context context;
+  xrt::kernel kernel;
+  xrt::bo insts[SEG_N_ENTRIES], x, w, s, o;
+  xrt::run runs[SEG_N_ENTRIES];
+  uint8_t *xm = nullptr;
+  const uint8_t *om = nullptr;
+
+  explicit Seg(const std::string &dir) {
+    // The artifacts, hashed in build-npu.sh's order and loaded from those same bytes.
+    std::vector<char> xclbin_data, weights, stream[SEG_N_ENTRIES];
+    Sha256 sha;
+    for (const char *name : SEG_ARTIFACTS) {
+      std::vector<char> data = read_file(dir + "/" + name);
+      sha.update(data.data(), data.size());
+      const std::string file = name;
+      if (file == "seg/longpipe.xclbin")
+        xclbin_data = std::move(data);
+      else if (file == "seg/longpipe.weights")
+        weights = std::move(data);
+      for (size_t i = 0; i < SEG_N_ENTRIES; i++)
+        if (file == std::string("seg/") + SEG_ENTRIES[i] + ".insts")
+          stream[i] = std::move(data);
+    }
+    if (sha.hex() != SEG_BUILD_ID)
+      throw std::runtime_error(dir + " holds segmentation artifacts from another build; rerun build-npu.sh");
+    if (weights.size() != SEG_W_BYTES)
+      throw std::runtime_error("unexpected seg/longpipe.weights size in " + dir);
+    for (size_t i = 0; i < SEG_N_ENTRIES; i++)
+      if (stream[i].empty() || stream[i].size() % 4)
+        throw std::runtime_error(std::string("missing or malformed seg/") + SEG_ENTRIES[i] + ".insts in " + dir);
+
+    open_context(device, xclbin_data, context, kernel);
+    x = xrt::bo(device, SEG_X_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
+    w = xrt::bo(device, SEG_W_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
+    s = xrt::bo(device, SEG_S_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
+    o = xrt::bo(device, SEG_O_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(6));
+    xm = x.map<uint8_t *>();
+    om = o.map<const uint8_t *>();
+    std::memset(xm, 0, SEG_X_BYTES);  // the slack past the last row stays zero
+    x.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    std::memcpy(w.map<char *>(), weights.data(), SEG_W_BYTES);
+    w.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    for (size_t i = 0; i < SEG_N_ENTRIES; i++) {
+      insts[i] = xrt::bo(device, stream[i].size(), XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
+      std::memcpy(insts[i].map<char *>(), stream[i].data(), stream[i].size());
+      insts[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      runs[i] = xrt::run(kernel);
+      runs[i].set_arg(0, 3u);
+      runs[i].set_arg(1, insts[i]);
+      runs[i].set_arg(2, static_cast<uint32_t>(stream[i].size() / 4));
+      runs[i].set_arg(3, x);
+      runs[i].set_arg(4, w);
+      runs[i].set_arg(5, s);
+      runs[i].set_arg(6, o);
+    }
+  }
+
+  int seg(const uint8_t *rgbx, size_t pitch, uint8_t *alpha) noexcept {
+    if (failed)
+      return -1;
+    if (pitch < SEG_X_ROW) {
+      fail("cvv_seg: the row pitch %zu is below %d bytes", pitch, CVV_SEG_IN_ROW);
+      return -1;
+    }
+    bool ok = guarded("writing the segmentation input", [&] {
+      if (pitch == SEG_X_ROW)
+        std::memcpy(xm, rgbx, SEG_H * SEG_X_ROW);
+      else
+        for (size_t r = 0; r < SEG_H; r++)
+          std::memcpy(xm + r * SEG_X_ROW, rgbx + r * pitch, SEG_X_ROW);
+      x.sync(XCL_BO_SYNC_BO_TO_DEVICE, SEG_H * SEG_X_ROW, 0);
+    });
+    for (size_t i = 0; ok && i < SEG_N_ENTRIES; i++)
+      ok = dispatch(runs[i], SEG_ENTRIES[i]);
+    if (!ok || !guarded("reading the alpha", [&] { o.sync(XCL_BO_SYNC_BO_FROM_DEVICE); }))
+      return -1;
+    std::memcpy(alpha, om, SEG_O_BYTES);
+    error[0] = 0;
+    return 0;
+  }
+};
+#endif
+
 void set_error(char *err, size_t len, const char *what) noexcept {
   if (err && len)
     std::snprintf(err, len, "%s", what);
@@ -423,5 +535,41 @@ CVV_API void cvv_npu_close(void *h) noexcept {
   if (n && !n->leaked)  // a leaked handle may still be in use by the device: it is never destroyed
     delete n;
 }
+
+#ifdef CVV_SEG
+CVV_API void *cvv_seg_open(const char *dir, char *err, size_t err_len) noexcept {
+  try {
+    return new Seg(dir);
+  } catch (const std::exception &e) {
+    set_error(err, err_len, e.what());
+  } catch (...) {
+    set_error(err, err_len, "unknown exception");
+  }
+  return nullptr;
+}
+
+CVV_API int cvv_seg(void *h, const uint8_t *rgbx, size_t pitch, uint8_t *alpha) noexcept {
+  return static_cast<Seg *>(h)->seg(rgbx, pitch, alpha);
+}
+
+CVV_API const char *cvv_seg_error(void *h) noexcept { return h ? static_cast<Seg *>(h)->error : ""; }
+
+CVV_API void cvv_seg_close(void *h) noexcept {
+  Seg *n = static_cast<Seg *>(h);
+  if (n && !n->leaked)
+    delete n;
+}
+#else
+CVV_API void *cvv_seg_open(const char *, char *err, size_t err_len) noexcept {
+  set_error(err, err_len, "this NPU build has no segmentation design (build-npu.sh without npu/lp_design.py)");
+  return nullptr;
+}
+
+CVV_API int cvv_seg(void *, const uint8_t *, size_t, uint8_t *) noexcept { return -1; }
+
+CVV_API const char *cvv_seg_error(void *) noexcept { return "this NPU build has no segmentation design"; }
+
+CVV_API void cvv_seg_close(void *) noexcept {}
+#endif
 
 }  // extern "C"
