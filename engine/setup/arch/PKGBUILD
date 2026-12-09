@@ -26,6 +26,12 @@ depends=(
   'python-gobject'      # the tray
   'gtk3'                # the tray
   'libayatana-appindicator'   # the tray icon (it falls back to Gtk.StatusIcon without a host)
+  # The tray's background pictures (tray/cvbg.py): Pillow reads JPEG, PNG, AVIF, GIF, BMP and TIFF itself
+  'python-pillow'
+  'libwebp'             # WebP, in Pillow
+  'libheif'             # heif-dec: HEIC/HEIF
+  'libjxl'              # djxl: JPEG XL
+  'librsvg'             # rsvg-convert: SVG
 )
 makedepends=('cargo' 'shaderc')   # shaderc: glslc compiles the compute shaders at build time
 install=clearvideo.install
@@ -60,6 +66,7 @@ package() {
   # The tray, as ClearVoice's: one entry in the application menu, one in the XDG autostart of every user's
   # graphical session. The script's shebang is /usr/bin/python3 on purpose: a venv or pyenv python has no gi.
   install -Dm755 tray/clearvideo-tray.py "$pkgdir/usr/bin/clearvideo-tray"
+  install -Dm644 tray/cvbg.py "$pkgdir/usr/lib/clearvideo/cvbg.py"   # the tray's picture converter
   install -Dm644 tray/clearvideo-tray.desktop "$pkgdir/usr/share/applications/clearvideo-tray.desktop"
   install -Dm644 tray/clearvideo-tray.desktop "$pkgdir/etc/xdg/autostart/clearvideo-tray.desktop"
 }
