@@ -1,6 +1,7 @@
 //! ClearVideo pre-chain on Vulkan: the prototype's `AdaptiveDenoise` (bench/chains.py: deblock, noise-level
-//! calibration, optical flow with its significance gate, motion-compensated temporal filter, guided clean) plus the two NPU inputs, the 224²
-//! backbone input from the pre output and the 640x360 face-detection luma from the decoded input.
+//! calibration, optical flow with its significance gate, motion-compensated temporal filter, guided clean) plus the NPU
+//! inputs: the 224² backbone input and the 512x320 person-segmentation input from the pre output, the 640x360
+//! face-detection luma from the decoded input.
 //!
 //! The stage structs record into a caller's `cv_gpu::Cmd` and keep no state (a frame's `FlowPyramid` is the
 //! caller's, as its y8 is); `PreChain` owns the state and composes them. Working images are Rgba16f sRGB-encoded
@@ -16,8 +17,9 @@ mod shaders {
 }
 
 pub use calib::{BandResult, Calib, D_BINS, DY_BINS, HIST_BYTES, HIST_E, HIST_RANGE, MIN_FLAT, band_results};
-pub use chain::{PreA, PreChain, PreOut};
+pub use chain::{PreA, PreChain, PreOut, SegWork};
 pub use stages::{
     Analysis224, BandStats, Deblock, DenoiseParams, FACE_BYTES, FACE_H, FACE_W, FLOW_GATE_K, FLOW_GATE_SCALE, FaceLuma,
-    Flow, FlowGate, FlowPyramid, FlowWarp, MctfClean, RGB224_BYTES, ScenePercentile, Sigma,
+    Flow, FlowGate, FlowPyramid, FlowWarp, MctfClean, RGB224_BYTES, SEG_H, SEG_INPUT_BYTES, SEG_W, ScenePercentile,
+    SegInput, Sigma,
 };

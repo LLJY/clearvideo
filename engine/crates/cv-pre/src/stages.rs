@@ -685,6 +685,87 @@ impl Analysis224 {
     }
 }
 
+/// The person-segmentation input size: the whole frame stretched to 512 x 320.
+pub const SEG_W: u32 = 512;
+pub const SEG_H: u32 = 320;
+/// Bytes of the segmentation input: SEG_W x SEG_H pixels R, G, B, X (u8), rows of SEG_W * 4 bytes.
+pub const SEG_INPUT_BYTES: usize = (SEG_W * SEG_H * 4) as usize;
+/// Most source pixels one output pixel covers along an axis (a 3.75 or 3.375 px cell touches at most 5).
+const SEG_TAPS: usize = 5;
+/// Words per tap entry of `seg_input.comp`: the first source index and the count, then the weights.
+const SEG_STRIDE: usize = 1 + SEG_TAPS;
+
+/// OpenCV's `computeResizeAreaTab` for one axis, `ssize` -> `dsize` at cv::resize's scale `1 / (dsize / ssize)`, in
+/// f64 as OpenCV computes it: per output index, its first source index and the float32 weights of its consecutive
+/// taps (a fractional head, whole pixels, a fractional tail).
+fn area_taps(ssize: u32, dsize: u32) -> Result<Vec<(u32, Vec<f32>)>> {
+    let scale = 1.0 / (f64::from(dsize) / f64::from(ssize));
+    let last = i64::from(ssize) - 1;
+    (0..dsize)
+        .map(|d| {
+            let fs1 = f64::from(d) * scale;
+            let fs2 = fs1 + scale;
+            let cell = scale.min(f64::from(ssize) - fs1);
+            let s2 = (fs2.floor() as i64).min(last);
+            let s1 = (fs1.ceil() as i64).min(s2);
+            let mut first = s1;
+            let mut weights = Vec::with_capacity(SEG_TAPS);
+            if s1 as f64 - fs1 > 1e-3 {
+                first = s1 - 1;
+                weights.push(((s1 as f64 - fs1) / cell) as f32);
+            }
+            weights.extend((s1..s2).map(|_| (1.0 / cell) as f32));
+            if fs2 - s2 as f64 > 1e-3 {
+                weights.push(((fs2 - s2 as f64).min(1.0).min(cell) / cell) as f32);
+            }
+            ensure!(weights.len() <= SEG_TAPS, "{ssize} -> {dsize}: {} taps for output {d}", weights.len());
+            Ok((first as u32, weights))
+        })
+        .collect()
+}
+
+/// The person-segmentation input from the unclipped pre-chain output (1920x1080 Rgba16f): OpenCV INTER_AREA to
+/// 512x320 (`cv2.resize`, area average with fractional edge weights) of its u8 values `trunc(clip(v, 0, 1) * 255 +
+/// 0.5)`, byte-identical to cv2 on the same u8 image, as RGBX (X = 255) rows of 2048 bytes straight into a
+/// host-readable buffer (the shim's `cvv_seg` input at its tightest pitch).
+pub struct SegInput {
+    pipe: Pipeline,
+    /// `seg_input.comp`'s tap table (the 512 output columns, then the 320 output rows).
+    taps: Buffer,
+    w: u32,
+    h: u32,
+}
+
+impl SegInput {
+    /// For a `w` x `h` source.
+    pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<SegInput> {
+        ensure!(w >= SEG_W && h >= SEG_H && w < 1 << 16 && h < 1 << 16, "SegInput: cannot downscale {w}x{h}");
+        let entries: Vec<(u32, Vec<f32>)> = area_taps(w, SEG_W)?.into_iter().chain(area_taps(h, SEG_H)?).collect();
+        let mut taps = gpu.buffer(entries.len() * SEG_STRIDE * 4, Mem::Upload)?;
+        let words = taps.mapped_mut().as_chunks_mut::<4>().0;
+        for (entry, (first, weights)) in words.as_chunks_mut::<SEG_STRIDE>().0.iter_mut().zip(&entries) {
+            entry.fill([0; 4]);
+            entry[0] = (first | ((weights.len() as u32) << 16)).to_le_bytes();
+            for (word, a) in entry[1..].iter_mut().zip(weights) {
+                *word = a.to_bits().to_le_bytes();
+            }
+        }
+        Ok(SegInput { pipe: pipe(gpu, shaders::SEG_INPUT, &[SI, SB, SB], 0)?, taps, w, h })
+    }
+
+    pub fn record<'a>(&'a self, cmd: &mut Cmd<'a>, src: &'a Image, out: &'a Buffer) -> Result<()> {
+        check(src, self.w, self.h, Fmt::Rgba16f, "SegInput source")?;
+        ensure!(out.size() >= SEG_INPUT_BYTES, "SegInput: output buffer below {SEG_INPUT_BYTES} bytes");
+        cmd.dispatch(
+            &self.pipe,
+            &[Res::Image(src), Res::Buffer(&self.taps), Res::Buffer(out)],
+            &[],
+            [SEG_W / 16, SEG_H / 16, 1], // 16 x 16 of seg_input.comp
+        );
+        Ok(())
+    }
+}
+
 pub const FACE_W: u32 = 640;
 pub const FACE_H: u32 = 360;
 /// Bytes of the face-detection input: 640 x 360 u8.
