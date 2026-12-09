@@ -1242,6 +1242,358 @@ def stage_videos(args):
         os.sync()
 
 
+# --- stage: motion (the background stage's mask timing: bench/background.py) ---------------------------------------
+SYNTH = ["multi-synth-a", "multi-synth-b", "multi-synth-c"]
+MOTION_TAKES = PERSON_TAKES + [DARK] + SYNTH
+MOTION_START = {DARK: DARK_RANGE[0]}  # where the pre-chain run starts: the frame cache's start
+MOTION_KEEP = {DARK: 150}  # the dark take's frames before this are warm-up only
+
+
+def motion_dir(take):
+    return CACHE / "motion" / take
+
+
+def motion_frames(take):
+    """(start, keep, stop): the pre-chain runs over start..stop-1, the frames keep..stop-1 are kept."""
+    if take in SYNTH:
+        stop = json.loads((CLIPS / take / "events.json").read_text())["frames"]
+    else:
+        stop = DARK_RANGE[1] if take == DARK else n_frames(take)
+    start = MOTION_START.get(take, 0)
+    return start, MOTION_KEEP.get(take, start), stop
+
+
+@stage
+def stage_motion(args):
+    """usage: motion [take ...]. Per take: the pre-chain again (AdaptiveDenoise from the frame cache's start; its frames
+    must equal the cache's; takes without a cache, multi-synth-*, are added to it), its gated flow at the mask's texels
+    (background.flow_at_mask), the network input and the integer oracle's mask of every kept frame ->
+    cache/motion/<take>/: index.json {start, keep, stop, has_flow}, seg_in.npy (N,320,512,3) u8, flow.npy
+    (N,320,512,2) f32 (mask pixels, current -> previous; zero where has_flow is false), mask.npy (N,320,512) u8."""
+    from numpy.lib.format import open_memmap
+    for take in args or MOTION_TAKES:
+        d, (start, keep, stop) = motion_dir(take), motion_frames(take)
+        if (d / "index.json").exists() and json.loads((d / "index.json").read_text()).get("complete"):
+            print(f"{take}: cached", flush=True)
+            continue
+        d.mkdir(parents=True, exist_ok=True)
+        (CACHE / "frames" / take).mkdir(parents=True, exist_ok=True)
+        n = stop - keep
+        seg_in = open_memmap(d / "seg_in.npy", "w+", np.uint8, (n, B.SEG_H, B.SEG_W, 3))
+        flow = open_memmap(d / "flow.npy", "w+", np.float32, (n, B.SEG_H, B.SEG_W, 2))
+        has_flow, written, t0 = [], 0, time.time()
+        den = chains.AdaptiveDenoise()
+        for i, f in stream_frames(take_clip(take), start, stop):
+            ctx = {}
+            x = den(f.astype(np.float32) / 255, ctx)
+            pre = (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)
+            if pre_path(take, i).exists():
+                assert np.array_equal(load_png(pre_path(take, i)), pre), f"{take} {i}: the pre-chain differs from the cache"
+            else:
+                save_png(pre_path(take, i), pre)
+                written += 1
+            if i >= keep:
+                seg_in[i - keep] = B.seg_input(x)
+                has_flow.append(ctx["flow"] is not None)
+                flow[i - keep] = B.flow_at_mask(ctx["flow"]) if has_flow[-1] else 0
+            if (i - start) % 100 == 0:
+                print(f"{take}: pre {i - start + 1}/{stop - start}  {time.time() - t0:.0f}s", flush=True)
+        assert len(has_flow) == n, (take, len(has_flow), n)
+        seg_in.flush()
+        flow.flush()
+        del seg_in, flow
+        np.save(d / "mask.npy", B.oracle_all(d / "seg_in.npy", THREADS,
+                                             lambda s: print(f"{take}: {s}  {time.time() - t0:.0f}s", flush=True)))
+        (d / "index.json").write_text(json.dumps(dict(take=take, start=start, keep=keep, stop=stop, has_flow=has_flow,
+                                                      cache_frames_written=written, complete=True)))
+        print(f"{take}: {n} frames in {time.time() - t0:.0f}s ({written} frames added to the frame cache)", flush=True)
+        os.sync()
+
+
+# --- stage: timing ----------------------------------------------------------------------------------------------------
+# How the mask's timing costs at moving edges. name -> (rate, late, warp, EMA weight a of a new mask); 1.0 = no EMA.
+# "ref" is the reference: the network's own answer for the frame (same frame, no temporal filter).
+TIMING_VARIANTS = {
+    "ref": ("full", False, False, 1.0),
+    "a": ("full", False, False, B.EMA_A),  # (a) same frame, EMA 0.5
+    "a_warp": ("full", False, True, B.EMA_A),  # (a) same frame, the EMA's history warped
+    "b_raw": ("full", True, False, 1.0),  # (b) one frame late, no EMA
+    "b": ("full", True, False, B.EMA_A),  # (b) one frame late, EMA
+    "c_raw": ("full", True, True, 1.0),  # (c) one frame late, warped to the frame
+    "c": ("full", True, True, B.EMA_A),  # (c) one frame late, EMA, warped
+    "d_hold": ("light", True, False, 1.0),  # (d) 15 Hz, one frame late, held
+    "d_ema": ("light", True, False, B.EMA_A),  # (d) 15 Hz, one frame late, EMA, held
+    "d_warp_raw": ("light", True, True, 1.0),  # (d) 15 Hz, one frame late, warped every frame
+    "d_warp": ("light", True, True, B.EMA_A),  # (d) 15 Hz, one frame late, EMA, warped every frame
+    "d_same_ema": ("light", False, False, B.EMA_A),  # (d) 15 Hz, same frame (then held), EMA
+}
+MOVING_PX = 1.0  # a frame is moving when the flow along the reference contour averages at least this (1080p px/frame)
+TIMING_SKIP = 3  # the first kept frames of a take (no mask yet in the late variants) are not scored
+TIMING_CHUNK = 30
+
+
+def teacher_any(take, i):
+    """The teacher's bool mask of frame i if it has one (the samples, the dark take's two runs), else None."""
+    if take in PERSON_TAKES + [DARK] and i in frame_plan(take)["samples"]:
+        return teacher_mask(teacher_name(), take, i)
+    if take == DARK:
+        for run, (a, b) in frame_plan(DARK)["runs"].items():
+            if a <= i < b:
+                return cv2.imread(str(CACHE / f"teacher_{teacher_name()}_runs" / f"dark_{run}_{i:04d}.png"),
+                                  cv2.IMREAD_GRAYSCALE) >= 128
+    return None
+
+
+def simulate(take, variants, upto):
+    """background.simulate over the take's kept frames 0..upto-1 (cache/motion): yields (k, {name: z}, flow)."""
+    d = motion_dir(take)
+    meta = json.loads((d / "index.json").read_text())
+    masks, flows = np.load(d / "mask.npy", mmap_mode="r"), np.load(d / "flow.npy", mmap_mode="r")
+    yield from B.simulate(masks, flows, meta["has_flow"], meta["keep"], variants, upto)
+
+
+def _mean_in(x, m):
+    """Mean of x where m holds; NaN where nothing does (no person in either frame)."""
+    return float(x[m].mean()) if m.any() else float("nan")
+
+
+def _timing_chunk(job):
+    """Scores the kept frames k0..k1-1 of a take (worker): every variant's 1080p alpha against the reference's."""
+    take, k0, k1 = job
+    cv2.setNumThreads(1)
+    keep = json.loads((motion_dir(take) / "index.json").read_text())["keep"]
+    rows, prev = [], None
+    for k, zs, flow in simulate(take, TIMING_VARIANTS, k1):
+        if k < max(k0 - 1, TIMING_SKIP - 1):
+            continue
+        i = keep + k
+        guide = guide_of(load_png(pre_path(take, i)))
+        A = {v: B.matte(z, guide) for v, z in zs.items()}
+        P = {v: a > 0.5 for v, a in A.items()}
+        C = {v: contour(p) for v, p in P.items()}
+        if k >= max(k0, TIMING_SKIP):
+            dR, cR = dist_to(C["ref"]), C["ref"]
+            near = cv2.dilate(cR.astype(np.uint8), BAND) > 0
+            mag = np.zeros((H, W), np.float32) if flow is None else B.resample(
+                np.hypot(flow[..., 0] * (W / B.SEG_W), flow[..., 1] * (H / B.SEG_H)), W, H)
+            G = teacher_any(take, i)
+            row = dict(i=i, motion=float(mag[near].mean()) if near.any() else 0.0, var={})
+            if G is not None:
+                gc_ = contour(G)
+                dg = dist_to(gc_)
+            for v in TIMING_VARIANTS:
+                c, dP = C[v], dist_to(C[v])
+                r = dict(iou=float(np.logical_and(P[v], P["ref"]).sum() / max(np.logical_or(P[v], P["ref"]).sum(), 1)))
+                bf = boundary_f(c, cR, dP, dR, (1, 3))
+                band = cv2.dilate((c | cR).astype(np.uint8), BAND) > 0
+                r.update(bf1=bf[1], bf3=bf[3], band=_mean_in(np.abs(A[v] - A["ref"]), band) * 100,
+                         chamfer=float(0.5 * (dR[c].mean() + dP[cR].mean())) if c.any() and cR.any() else float("nan"))
+                if prev is not None:
+                    fb = cv2.dilate((c | prev[1][v]).astype(np.uint8), BAND) > 0
+                    r["flicker"] = _mean_in(np.abs(A[v] - prev[0][v]), fb) * 100
+                if G is not None:
+                    r["iou_t"] = float(np.logical_and(P[v], G).sum() / max(np.logical_or(P[v], G).sum(), 1))
+                    r["bf3_t"] = boundary_f(c, gc_, dP, dg, (3,))[3]
+                row["var"][v] = r
+            rows.append(row)
+        prev = (A, C)
+    return rows
+
+
+@stage
+def stage_timing(args):
+    """usage: timing [take ...]. Every TIMING_VARIANTS mask of every kept frame (cache/motion, from `motion`) through
+    the background stage's upsample (background.matte, guided by the cached pre frame), scored against the reference
+    (same frame, raw): IoU, boundary F@1/F@3, mean |alpha - ref| in the +-8 px band (%), chamfer distance of the
+    contours (px); flicker (band, %) against the variant's previous frame; IoU / F@3 against the teacher where it has
+    the frame; `motion` = mean |flow| along the reference contour (1080p px). -> cache/timing/<take>.json, then the
+    table (seg/timing.txt)."""
+    import multiprocessing as mp
+    (CACHE / "timing").mkdir(exist_ok=True)
+    for take in args or MOTION_TAKES:
+        p = CACHE / "timing" / f"{take}.json"
+        if p.exists():
+            print(f"{take}: cached", flush=True)
+            continue
+        n = len(np.load(motion_dir(take) / "mask.npy", mmap_mode="r"))
+        jobs = [(take, k0, min(n, k0 + TIMING_CHUNK)) for k0 in range(0, n, TIMING_CHUNK)]
+        t0 = time.time()
+        with mp.get_context("spawn").Pool(THREADS) as pool:
+            rows = [r for part in pool.imap(_timing_chunk, jobs) for r in part]
+        p.write_text(json.dumps(rows))
+        print(f"{take}: {len(rows)} frames scored in {time.time() - t0:.0f}s", flush=True)
+    text = timing_table()
+    (OUT / "timing.txt").write_text(text)
+    print(text)
+
+
+def timing_groups():
+    """name -> (take, frame filter): the groups the table reports. multi-synth-b and -c hold frozen photos that pop in
+    and out (one resize in c): their few "moving" frames are those cuts, not motion."""
+    moving = lambda r: r["motion"] >= MOVING_PX  # noqa: E731
+    return {"dark motion (420-899), moving": (DARK, lambda r: 420 <= r["i"] and moving(r)),
+            "dark still (150-419)": (DARK, lambda r: r["i"] < 420),
+            "multi-synth-a, moving (person B crosses at up to 25 px/frame)": (SYNTH[0], moving),
+            "multi-synth-b, 'moving' (frozen photos popping in: cuts, not motion)": (SYNTH[1], moving),
+            "multi-synth-c, 'moving' (frozen photos popping in, one resize)": (SYNTH[2], moving),
+            **{f"{SHORT[t]} (lit), all (no lit take has motion)": (t, lambda r: True) for t in PERSON_TAKES}}
+
+
+def timing_table():
+    rows = {t: json.loads((CACHE / "timing" / f"{t}.json").read_text()) for t in MOTION_TAKES
+            if (CACHE / "timing" / f"{t}.json").exists()}
+    out = [f"Mask timing vs the same-frame raw mask (`ref`), after the background stage's upsample. Moving: mean |flow| "
+           f"along the reference contour >= {MOVING_PX} px/frame. IoU and F are means (IoU p5 = the worst 5 %); band = "
+           "mean |alpha - ref| in the +-8 px band (%); chamfer = mean contour distance (px); flicker = band change vs "
+           "the previous frame (%); teacher = BiRefNet-portrait where it has the frame (dark: motion samples + the "
+           "565-594 run)."]
+    keys = [k for k in TIMING_VARIANTS if k != "ref"]
+    for g, (take, keep) in timing_groups().items():
+        sel = [r for r in rows.get(take, []) if keep(r)]
+        if not sel:
+            continue
+        mot = np.array([r["motion"] for r in sel])
+        n_t = sum("iou_t" in r["var"]["ref"] for r in sel)
+        out.append(f"\n{g}: {len(sel)} frames, motion median {np.median(mot):.1f} p95 {np.percentile(mot, 95):.1f} px/frame"
+                   + (f", {n_t} with the teacher" if n_t else ""))
+        out.append(f"  {'variant':11s} {'IoU':>6s} {'IoU p5':>6s} {'F@1':>6s} {'F@3':>6s} {'band%':>6s} {'chamf':>6s} "
+                   f"{'flick%':>6s}" + (f" {'IoU t':>6s} {'F@3 t':>6s}" if n_t else ""))
+        for v in (["ref"] if n_t else []) + keys:
+            m = lambda k: float(np.nanmean([r["var"][v][k] for r in sel if k in r["var"][v]] or [np.nan]))  # noqa: E731
+            p5 = float(np.percentile([r["var"][v]["iou"] for r in sel], 5))
+            line = (f"  {v:11s} {m('iou'):6.4f} {p5:6.4f} {m('bf1'):6.3f} {m('bf3'):6.3f} {m('band'):6.2f} "
+                    f"{m('chamfer'):6.2f} {m('flicker'):6.2f}")
+            if n_t:
+                line += f" {m('iou_t'):6.4f} {m('bf3_t'):6.3f}"
+            out.append(line)
+    return "\n".join(out) + "\n"
+
+
+# --- stage: upsample / bleed (the background stage's matte and blur) ------------------------------------------------
+_POST = None
+
+
+def post_image(pre_u8, face):
+    """The final pass's image (ShadowToe output) of a cached pre frame: SVDLUT, MafTone and ShadowToe from fresh state
+    (one frame, no history; the scene p95 from the frame's own luma)."""
+    global _POST
+    if _POST is None:
+        _POST = chains.SVDLUT_SHIPPED()
+    _POST.e.reset()
+    x = pre_u8.astype(np.float32) / 255
+    ctx = {"face": face, "scene_p95": float(np.percentile(cv2.cvtColor(x, cv2.COLOR_RGB2YCrCb)[::8, ::8, 0], 95))}
+    for s in (_POST, chains.MafTone(), chains.ShadowToe()):
+        x = s(x, ctx)
+    return x
+
+
+def matte_colour(z, guide):
+    """background.matte with the colour guide (He et al.'s 3x3 covariance per texel: 13 box channels, a 3-vector a)
+    instead of luma, otherwise the same: LO, box r 2, eps 1e-3, coefficients upsampled bilinearly."""
+    p, g = B.resample(z, B.LO_W, B.LO_H), B.mean4(guide)
+    g0, g1, g2 = g[..., 0], g[..., 1], g[..., 2]
+    m = B.box(np.stack([g0, g1, g2, p, g0 * p, g1 * p, g2 * p, g0 * g0, g0 * g1, g0 * g2, g1 * g1, g1 * g2, g2 * g2], -1))
+    m0, m1, m2, mp = m[..., 0], m[..., 1], m[..., 2], m[..., 3]
+    v0, v1, v2 = m[..., 4] - m0 * mp, m[..., 5] - m1 * mp, m[..., 6] - m2 * mp
+    eps = np.float32(B.GF_EPS)
+    s00, s01, s02 = m[..., 7] - m0 * m0 + eps, m[..., 8] - m0 * m1, m[..., 9] - m0 * m2
+    s11, s12, s22 = m[..., 10] - m1 * m1 + eps, m[..., 11] - m1 * m2, m[..., 12] - m2 * m2 + eps
+    c00, c01, c02 = s11 * s22 - s12 * s12, s02 * s12 - s01 * s22, s01 * s12 - s02 * s11
+    c11, c12, c22 = s00 * s22 - s02 * s02, s01 * s02 - s00 * s12, s00 * s11 - s01 * s01
+    det = s00 * c00 + s01 * c01 + s02 * c02
+    a0, a1, a2 = ((c00 * v0 + c01 * v1 + c02 * v2) / det, (c01 * v0 + c11 * v1 + c12 * v2) / det,
+                  (c02 * v0 + c12 * v1 + c22 * v2) / det)
+    c = B.resample(B.box(np.stack([a0, a1, a2, mp - (a0 * m0 + a1 * m1 + a2 * m2)], -1)), W, H)
+    return np.clip(c[..., 0] * guide[..., 0] + c[..., 1] * guide[..., 1] + c[..., 2] * guide[..., 2] + c[..., 3], 0, 1)
+
+
+def teacher_set():
+    """(take, frame) of every teacher sample of the person takes and the dark take, and the oracle masks (u8 320x512)
+    of those frames: from cache/motion where it has them, else run now."""
+    out, oracle = [], None
+    for take in PERSON_TAKES + [DARK]:
+        meta = json.loads((motion_dir(take) / "index.json").read_text())
+        masks = np.load(motion_dir(take) / "mask.npy", mmap_mode="r")
+        for i in frame_plan(take)["samples"]:
+            if meta["keep"] <= i < meta["stop"]:
+                m = np.asarray(masks[i - meta["keep"]])
+            else:
+                oracle = oracle or B.Oracle()
+                m = oracle(B.seg_input(load_png(pre_path(take, i)).astype(np.float32) / 255))
+            out.append((take, i, m))
+    return out
+
+
+UPSAMPLES = {  # name -> (guide: "pre" | "post", function of (z 320x512 float32, guide) -> 1080p alpha)
+    "bilinear": ("pre", lambda z, g: B.resample(z, W, H)),
+    "full r8 (seg_eval)": ("pre", lambda z, g: guided_up(z, g)),
+    "LO colour (pre)": ("pre", matte_colour),
+    "LO luma (pre)": ("pre", B.matte),
+    "LO colour (post)": ("post", matte_colour),
+    "LO luma (post) = stage": ("post", B.matte),
+}
+
+
+@stage
+def stage_upsample(args):
+    """The background stage's upsample (background.matte: the guided filter at 1/4 resolution with a luma guide, box r
+    2 there, eps 1e-3, its coefficients upsampled bilinearly, guided by the final pass's image) against bilinear,
+    seg_eval's full-resolution colour guided filter (r 8), the colour guide at LO, and the pre frame as the guide
+    (post_image: the final pass's image), scored against the teacher on its samples: IoU, F@3, F@8, hair F@3, shoulder
+    recall (frame_metrics). -> seg/upsample.txt"""
+    tname, faces = teacher_name(), load_faces()
+    res = {k: {"lit": [], "dark": []} for k in UPSAMPLES}
+    t0 = time.time()
+    for n, (take, i, m) in enumerate(teacher_set()):
+        pre = load_png(pre_path(take, i))
+        face = faces[SHORT[take]].get(i)
+        guides = {"pre": guide_of(pre), "post": post_image(pre, face)}
+        z, G = m.astype(np.float32) / 255, teacher_mask(tname, take, i)
+        for k, (g, fn) in UPSAMPLES.items():
+            res[k]["dark" if take == DARK else "lit"].append(frame_metrics(fn(z, guides[g]), G, face))
+        if n % 10 == 0:
+            print(f"upsample {n + 1} frames {time.time() - t0:.0f}s", flush=True)
+    cols = ("iou", "bf3", "bf8", "hair_f3", "shoulder_recall")
+    lines = ["The 1080p matte of the integer oracle's mask vs the teacher (BiRefNet-portrait) on its samples "
+             "(lit: 4 takes x 15, dark: 30). LO = 1/4 resolution (480x270), box r 2 there, eps 1e-3.",
+             f"{'upsample':22s} {'group':5s} " + " ".join(f"{c:>9s}" for c in cols)]
+    for k, groups in res.items():
+        for gname, rows in groups.items():
+            lines.append(f"{k:22s} {gname:5s} " + " ".join(f"{mean_of(rows, c):9.4f}" for c in cols))
+    text = "\n".join(lines) + "\n"
+    (OUT / "upsample.txt").write_text(text)
+    print(text)
+
+
+BLEED_RING = 40  # px outside the person where a halo would show
+
+
+@stage
+def stage_bleed(args):
+    """How much of the blurred background is the person (background.leak) in the ring up to BLEED_RING px outside it
+    (alpha < 0.05), for a plain blur (power 0) and the mask-aware one (weights (1 - alpha)^power, 1 and 2; the stage's is
+    2), at the 5 `blur` steps, on the teacher samples with the stage's matte (pre guide): mean and p99 in %.
+    -> seg/bleed.txt"""
+    rows = {}
+    for take, i, m in teacher_set():
+        alpha = B.matte(m.astype(np.float32) / 255, guide_of(load_png(pre_path(take, i))))
+        ring = (alpha < 0.05) & (dist_to(contour(alpha > 0.5)) <= BLEED_RING)
+        for step, sigma in zip(range(-2, 3), chains.LOOK["blur"]):
+            for power in (0, 1, 2):
+                v = B.leak(alpha, sigma, power)[ring] * 100
+                rows.setdefault((step, power), []).append((float(v.mean()), float(np.percentile(v, 99))))
+    lines = [f"Person share of the blurred background (%) within {BLEED_RING} px outside the person, mean / p99 over the "
+             "teacher samples (lit + dark). power 0 = plain blur; 1, 2: weights (1 - alpha)^power.",
+             f"{'blur step':>9s} {'sigma':>6s} " + " ".join(f"{'power ' + str(p):>14s}" for p in (0, 1, 2))]
+    for step, sigma in zip(range(-2, 3), chains.LOOK["blur"]):
+        cells = [f"{np.mean([a for a, _ in rows[(step, p)]]):6.2f} / {np.mean([b for _, b in rows[(step, p)]]):5.2f}"
+                 for p in (0, 1, 2)]
+        lines.append(f"{step:9d} {sigma:6.1f} " + " ".join(f"{c:>14s}" for c in cells))
+    text = "\n".join(lines) + "\n"
+    (OUT / "bleed.txt").write_text(text)
+    print(text)
+
+
 # --- stage: report ------------------------------------------------------------------------------------------------
 LICENCE = {"RVM MobileNetV3": "GPL-3.0", "BiRefNet-lite": "MIT (training data mixed)", "LiteMatte": "MIT (training data not stated)"}
 for _f in ("MediaPipe selfie general", "MediaPipe selfie landscape", "MediaPipe selfie multiclass", "MODNet webcam",
