@@ -71,11 +71,12 @@ FEAT_BYTES = 512             # 16 blocks x 8 int32: the pooled sums of one core
 IN_W, IN_C = 224, 4          # X is RGBX
 X_ROW = IN_W * IN_C
 X_BYTES = IN_W * X_ROW + ACT
-STEM_LEAD = 64               # bytes before pixel 0 of a stem row in the arena (rn18.cc)
+STEM_LEAD = 16               # bytes before pixel 0 of a stem row in the arena (rn18.cc): pair q at byte 8q
+STEM_ROW = 960               # bytes of a stem row: STEM_LEAD + X_ROW + zeros, up to the vector of pairs 112-119
 STEM, MAXP, C3S1, C3S2, C1S2 = range(5)
 FL_OUT_S8, FL_SKIP, FL_SKIP_S8, FL_AVG, FL_AVG_FIRST = 1, 2, 4, 8, 16
 FIELDS = ("KIND NACT NW NOUT NIN R SLOT0 WIN WK WOUT ICB NBC BLK0 NCHUNK ICBC SHIFT SKIPM FLAGS IN_OFF IN_ROW "
-          "SKIP_OFF STAGE_OFF PART_OFF ZERO FEAT_OFF IBS ROWSTEP NROWS").split()
+          "SKIP_OFF STAGE_OFF PART_OFF ZERO FEAT_OFF IBS ROWSTEP NROWS PB LEAD").split()
 F = {n: i for i, n in enumerate(FIELDS)}
 SPLIT_AFTER = "layer2.1.conv2"   # the last layer of backbone_a (balances the two dispatches, measured)
 
@@ -151,15 +152,39 @@ class Layer:
             return [j, j + NJ]
         return list(range(j * self.nbc, (j + 1) * self.nbc))
 
-    # --- arena geometry of a pass of r output rows
-    def in_row(self) -> int:
-        icb, wk = self.q.cin // 8, self.wk
-        return {STEM: STEM_LEAD + X_ROW + 64, MAXP: 2 * 2 * (wk + 1) * 8, C3S1: icb * (wk + 2) * 8,
-                C3S2: icb * 2 * (wk + 1) * 8, C1S2: icb * wk * 8}[self.kind]
+    @property
+    def pb(self) -> int:
+        return self.wk // 8
 
-    def ibs(self) -> int:
+    # --- arena geometry of a pass of r output rows (rn18.cc's IN layouts)
+    def pitch(self) -> int:
+        """C3S1, C3S2: the 64-byte vectors of one input row in a block's plane."""
+        if self.kind == C3S1:
+            return self.pb + (1 if self.src.w == self.wk else 0)
+        return 2 * self.pb
+
+    def lead(self) -> int:
+        """Bytes before the first input row of a block's plane (C3S1, C3S2: one zero vector)."""
+        return 64 if self.kind in (C3S1, C3S2) else 0
+
+    def in_row(self) -> int:
+        """Bytes between consecutive input rows."""
+        icb, wk = self.q.cin // 8, self.wk
+        if self.kind in (C3S1, C3S2):
+            return self.pitch() * 64
+        return {STEM: STEM_ROW, MAXP: 2 * 2 * (wk + 1) * 8, C1S2: icb * wk * 8}[self.kind]
+
+    def ibs(self, r: int) -> int:
+        """Bytes between input-channel blocks."""
         wk = self.wk
-        return {STEM: 0, MAXP: 2 * (wk + 1) * 8, C3S1: (wk + 2) * 8, C3S2: 2 * (wk + 1) * 8, C1S2: wk * 8}[self.kind]
+        if self.kind in (C3S1, C3S2):
+            return self.nslots(r) * self.in_row() + 2 * 64
+        return {STEM: 0, MAXP: 2 * (wk + 1) * 8, C1S2: wk * 8}[self.kind]
+
+    def in_bytes(self, r: int) -> int:
+        if self.kind in (C3S1, C3S2):
+            return self.q.cin // 8 * self.ibs(r)
+        return self.nslots(r) * self.in_row()
 
     def nslots(self, r: int) -> int:
         return {STEM: 2 * r + 5, MAXP: 2 * r + 1, C3S1: r + 2, C3S2: 2 * r + 1, C1S2: r}[self.kind]
@@ -187,11 +212,12 @@ class Layer:
             reg[name] = off
             off += ceil64(n)
 
-        take("in", self.nslots(r) * self.in_row())
+        take("in", self.in_bytes(r))
         tile_bytes = r * self.nbc * self.wk * 8
         take("skip", tile_bytes if self.skip is not None else 0)
         take("stage", tile_bytes if self.kind != MAXP else 0)
-        take("part", r * (self.wk // 8) * 256 if self.nchunk > 1 else 0)
+        # int32 sums: every tile's across input-channel chunks, else one group of four tiles
+        take("part", 0 if self.kind == MAXP else cdiv(r * self.pb, 4) * 1024 if self.nchunk > 1 else 1024)
         reg["end"] = off
         return reg
 
@@ -358,8 +384,8 @@ def core_table(col: int, j: int) -> np.ndarray:
                      WIN=L.src.w, WK=L.wk, WOUT=q.wout, ICB=q.cin // 8, NBC=L.nbc, BLK0=L.blocks(j)[0],
                      NCHUNK=L.nchunk, ICBC=L.icbc, SHIFT=q.shift, SKIPM=q.skip_mult, FLAGS=flags,
                      IN_OFF=reg["in"], IN_ROW=L.in_row(), SKIP_OFF=reg["skip"], STAGE_OFF=reg["stage"],
-                     PART_OFF=reg["part"], ZERO=ceil64(L.nslots(r) * L.in_row()), FEAT_OFF=ARENA, IBS=L.ibs(),
-                     ROWSTEP=1 if L.kind in (C3S1, C1S2) else 2, NROWS=nrows)
+                     PART_OFF=reg["part"], ZERO=ceil64(L.in_bytes(r)), FEAT_OFF=ARENA, IBS=L.ibs(r),
+                     ROWSTEP=1 if L.kind in (C3S1, C1S2) else 2, NROWS=nrows, PB=L.pb, LEAD=L.lead())
             for k, x in v.items():
                 e[F[k]] = x
             rows.append(e)
@@ -473,19 +499,11 @@ def build(cols: tuple[int, ...] = COLS, profile: bool = False):
         tg.finish()
         for L in todo:
             tg = TaskGroup()
-            for i in range(len(cols)):
-                if L.avg:
-                    o_hs[i].drain(S, TensorAccessPattern((s_arg,), tensors["feat"].off + i * NJ * OUT, [NJ * OUT], [1]),
-                                  group=tg, wait=True)
-                else:
-                    a, b = L.rows[i]
-                    o_hs[i].drain(S, TensorAccessPattern((s_arg,), L.out.off + a * L.out.row, [(b - a) * L.out.row], [1]),
-                                  group=tg, wait=True)
             for p in range(L.npass):
-                if L.nslot:
-                    n = L.nslot * SLOT
-                    for j in range(NJ):
-                        w_hs[j].fill(W, TensorAccessPattern((w_bytes,), L.wbase + j * n, [n], [1]), group=tg, wait=True)
+                # each layer's first transfers wait for the previous layer's drains: the activations go first (every
+                # core starts with them), then the residual rows, the weights and the drains (the first output is far
+                # off). A channel runs its tasks in order, so only its last task of the layer is awaited.
+                last = p == L.npass - 1
                 for i in range(len(cols)):
                     y0, y1 = L.passes[i][p]
                     first, nrows, step, _ = L.in_rows(y0, y1 - y0)
@@ -496,11 +514,27 @@ def build(cols: tuple[int, ...] = COLS, profile: bool = False):
                                                   [2 * src.row, src.w * 8, 16, 1])
                     else:
                         tap = TensorAccessPattern((size,), src.off + first * src.row, [L.nin(nrows) * ACT], [1])
-                    a_hs[i].fill(buf, tap, group=tg, wait=True)
-                    if L.skip is not None:
-                        sk = L.skip
+                    a_hs[i].fill(buf, tap, group=tg, wait=last and L.skip is None)
+                if L.skip is not None:
+                    sk = L.skip
+                    for i in range(len(cols)):
+                        y0, y1 = L.passes[i][p]
                         a_hs[i].fill(S, TensorAccessPattern((s_arg,), sk.off + y0 * sk.row, [(y1 - y0) * sk.row], [1]),
-                                     group=tg, wait=True)
+                                     group=tg, wait=last)
+                if L.nslot:
+                    n = L.nslot * SLOT
+                    for j in range(NJ):
+                        w_hs[j].fill(W, TensorAccessPattern((w_bytes,), L.wbase + j * n, [n], [1]), group=tg, wait=last)
+                if p > 0:
+                    continue
+                for i in range(len(cols)):
+                    if L.avg:
+                        o_hs[i].drain(S, TensorAccessPattern((s_arg,), tensors["feat"].off + i * NJ * OUT, [NJ * OUT],
+                                                             [1]), group=tg, wait=True)
+                    else:
+                        a, b = L.rows[i]
+                        o_hs[i].drain(S, TensorAccessPattern((s_arg,), L.out.off + a * L.out.row,
+                                                             [(b - a) * L.out.row], [1]), group=tg, wait=True)
             tg.finish()
         if profile:
             tg = TaskGroup()

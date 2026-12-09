@@ -241,6 +241,9 @@ def cmd_profile(a) -> None:
         print(f"{L.name:16s} {L.npass:6d} {gap[..., sl].sum(2).max(1).mean():7.0f} {cs:7.0f} | "
               + " ".join(f"{v[..., sl].sum(2).mean():7.0f}" for v in phases.values()))
         o += L.npass
+    by_col = lambda x: " ".join(f"{v:7.0f}" for v in x.sum(2).mean(0).reshape(len(R.COLS), R.NJ).mean(1))  # noqa: E731
+    print(f"per column, summed over the layers: gap {by_col(gap)} | ingest {by_col(phases['ingest'])} | "
+          f"conv {by_col(phases['conv'])}")
     for e, (a_, b) in zip(names, ranges):
         core_span = np.median(rel(end[..., b - 1], a0[..., a_]).max(1))
         print(f"{e}: wall p50 {pct(wall[e], .5):.3f} ms; slowest core first act -> last out {core_span:.0f} cycles; "
