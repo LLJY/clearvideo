@@ -7,8 +7,8 @@
     python npu/tests/test_resnet18.py hw [--take T] [--frames N] [--tensors]   # the design through pyxrt
     $P npu/tests/test_resnet18.py shim DIR [--cadence S] [--idle S]            # the installed shim through ctypes
     $P npu/tests/test_resnet18.py parity              # SVDLUT with the NPU features vs fp32, >= 40 dB per frame
-    $P npu/tests/test_resnet18.py cadence DIR --via shim [--yunet] [--yunet-every N]   # 30 Hz through the shim of DIR
-    python npu/tests/test_resnet18.py cadence DIR --via xrt [--priority default] [--yunet] [--yunet-every N]   # per-entry times
+    $P npu/tests/test_resnet18.py cadence DIR --via shim [--yunet] [--yunet-every N] [--seg | --seg-every N]   # 30 Hz through the shim of DIR
+    python npu/tests/test_resnet18.py cadence DIR --via xrt [--priority default] [--yunet] [--yunet-every N] [--seg | --seg-every N]   # per-entry times
     $P npu/tests/test_resnet18.py fault DIR           # the shim's dispatch-failure path (CVV_NPU_FAULT)
 
 `ref` runs in the venv (torch makes the oracle fast); `hw` and `cadence --via xrt` in the IRON environment (pyxrt);
@@ -17,7 +17,9 @@ the oracle's, all 512 of every frame, and exit non-zero on any difference; `--te
 output for the first frame (they stay in S), and any difference fails the run. `cadence --yunet` adds YuNet at
 10 Hz beside the backbone's 30 Hz, as the engine did, `--yunet-every N` on every Nth backbone frame instead (N = 2:
 the engine's 15 Hz, N = 1: every frame), its heads checked against the oracle too (--via xrt: the
-resident design's build in the IRON cache; --via shim: the shim of DIR).
+resident design's build in the IRON cache; --via shim: the shim of DIR). `cadence --seg` adds the segmentation
+network (DIR/seg, its own hardware context) on every frame, `--seg-every 2` on the frames YuNet skips (15 Hz), its
+alpha checked against the oracle (`test_longpipe.py ref` first).
 """
 from __future__ import annotations
 
@@ -359,10 +361,12 @@ def partitions() -> str:
 
 def cmd_cadence(a) -> None:
     """The backbone at 30 Hz for a.seconds, every frame checked against the oracle, and with --yunet YuNet on every
-    a.yunet_every-th frame (default 3, 10 Hz; its heads checked too). --via shim: the shim of a.dir (priority NORMAL),
-    each whole call timed. --via xrt: pyxrt
-    on the artifacts of a.dir, each entry timed, at priority NORMAL or XRT's default (HIGH). Exits non-zero on any
-    mismatch."""
+    a.yunet_every-th frame (default 3, 10 Hz; its heads checked too). With --seg / --seg-every N the segmentation
+    network too (its own hardware context, npu/lp_design.py) on every Nth frame (N = 1: 30 Hz, 2: 15 Hz on the frames
+    YuNet skips), its alpha checked against the oracle (`test_longpipe.py ref`). --via shim: the shim of a.dir
+    (priority NORMAL), each whole call timed, with the calling thread's CPU time of the frame's calls. --via xrt:
+    pyxrt on the artifacts of a.dir, each entry timed, at priority NORMAL or XRT's default (HIGH). Exits non-zero on
+    any mismatch."""
     import resnet18 as R
     import yunet_ref
 
@@ -370,11 +374,22 @@ def cmd_cadence(a) -> None:
     x, sums = ref["rgb224"], ref["sums"]
     scale = np.float32(R.qnet().by_name()["avgpool"].out_scale)
     lat: dict[str, list[float]] = {}
-    bad = {"backbone": 0, "yunet": 0}
+    bad = {"backbone": 0, "yunet": 0, "seg": 0}
     every = 3 if a.yunet_every is None else a.yunet_every
     if every < 1:
         sys.exit("--yunet-every must be at least 1")
     yn = a.yunet or a.yunet_every is not None
+    seg_every = a.seg_every or (1 if a.seg else 0)
+    if seg_every:
+        import test_longpipe as TL
+
+        seg_x, seg_want = TL.cadence_frames()
+
+    def seg_due(i: int) -> bool:
+        return seg_every > 0 and i % seg_every == seg_every - 1
+
+    def check_alpha(alpha: np.ndarray, i: int) -> None:
+        bad["seg"] += int((alpha.reshape(seg_want.shape[1:]) != seg_want[(i // seg_every) % len(seg_want)]).any())
 
     def check_heads(out: np.ndarray, k: int) -> None:
         h = yunet_ref.heads_q(out)
@@ -382,8 +397,10 @@ def cmd_cadence(a) -> None:
 
     if a.via == "shim":
         shim = Shim(a.dir)
+        seg = TL.SegShim(a.dir, shim.lib) if seg_every else None
 
         def frame(i):
+            c0 = time.thread_time()
             f, dt = shim.backbone(x[i % len(x)])
             lat.setdefault("cvv_backbone", []).append(dt)
             bad["backbone"] += int((f != sums[i % len(x)].astype(np.float32) * scale).any())
@@ -392,6 +409,11 @@ def cmd_cadence(a) -> None:
                 out, dt = shim.face(ref["yn_in"][k])
                 lat.setdefault("cvv_face", []).append(dt)
                 check_heads(out, k)
+            if seg_due(i):
+                alpha, dt, _ = seg.seg(seg_x[(i // seg_every) % len(seg_x)])
+                lat.setdefault("cvv_seg", []).append(dt)
+                check_alpha(alpha, i)
+            lat.setdefault("calling thread CPU per frame", []).append((time.thread_time() - c0) * 1e3)
     else:
         prio = PRIORITY_NORMAL if a.priority == "normal" else None
         feat_off = R.plan()[1]["feat"].off
@@ -401,6 +423,15 @@ def cmd_cadence(a) -> None:
         d = Xrt(src / "clearvideo.xclbin", {e: src / f"{e}.insts" for e in names},
                 [R.X_BYTES, w_bytes, s_bytes, 640 * 360, yunet_ref.OUT_BYTES], prio)
         d.write(1, np.fromfile(src / "backbone.weights", np.uint8))
+        if seg_every:
+            import lp_design as LD
+
+            pl, ss = LD.plan(), src / "seg"
+            seg_names = LD.entry_names(len(list(ss.glob("seg_*.insts"))))
+            sw = np.fromfile(ss / "longpipe.weights", np.uint8)
+            sd = Xrt(ss / "longpipe.xclbin", {e: ss / f"{e}.insts" for e in seg_names},
+                     [pl.x_bytes, sw.size, pl.s_bytes, pl.o_bytes], prio)
+            sd.write(1, sw)
 
         def frame(i):
             t0 = time.perf_counter()
@@ -415,6 +446,13 @@ def cmd_cadence(a) -> None:
                 d.write(3, ref["yn_in"][k])
                 lat.setdefault("yunet", []).append(d.run("yunet"))
                 check_heads(d.read(4, yunet_ref.OUT_BYTES), k)
+            if seg_due(i):
+                t1 = time.perf_counter()
+                sd.write(0, seg_x[(i // seg_every) % len(seg_x)])
+                for e in seg_names:
+                    lat.setdefault(e, []).append(sd.run(e))
+                check_alpha(sd.read(3, pl.o_bytes), i)
+                lat.setdefault("seg (all + io)", []).append((time.perf_counter() - t1) * 1e3)
     for i in range(10):
         frame(i)
     lat.clear()
@@ -425,12 +463,15 @@ def cmd_cadence(a) -> None:
         if w > 0:
             time.sleep(w)
         frame(i)
-    label = ("shim, NORMAL" if a.via == "shim" else f"pyxrt, {a.priority.upper()}") + (f", + YuNet {30 / every:g} Hz" if yn else "")
+    label = (("shim, NORMAL" if a.via == "shim" else f"pyxrt, {a.priority.upper()}")
+             + (f", + YuNet {30 / every:g} Hz" if yn else "") + (f", + seg {30 / seg_every:g} Hz" if seg_every else ""))
     for k, v in lat.items():
         print(f"{k} ({label}) x{len(v)}: p50 {pct(v, .5):.3f} p99 {pct(v, .99):.3f} p99.9 {pct(v, .999):.3f} "
               f"max {max(v):.3f} ms")
+    nseg = sum(seg_due(i) for i in range(10)) + sum(seg_due(i) for i in range(n))
     print(f"frames differing from the oracle: backbone {bad['backbone']} of {n + 10}"
-          + (f", yunet {bad['yunet']} of {-(-n // every) - (-10 // every)}" if yn else ""))
+          + (f", yunet {bad['yunet']} of {-(-n // every) - (-10 // every)}" if yn else "")
+          + (f", seg {bad['seg']} of {nseg}" if seg_every else ""))
     if a.counters:
         print(partitions())
     sys.exit(1 if any(bad.values()) else 0)
@@ -536,6 +577,9 @@ def main() -> None:
     p.add_argument("--yunet-every", type=int, metavar="N", help="YuNet with every Nth backbone frame (implies --yunet; "
                    "default 3 = 10 Hz, 2 = 15 Hz, 1 = every frame)")
     p.add_argument("--counters", action="store_true", help="print xrt-smi's per-context counters at the end")
+    p.add_argument("--seg", action="store_true", help="the segmentation network with every backbone frame (30 Hz)")
+    p.add_argument("--seg-every", type=int, metavar="N", help="the segmentation network on every Nth frame (the last of "
+                   "each N; implies --seg: 2 = 15 Hz on the frames --yunet-every 2 skips)")
     p = sub.add_parser("fault")
     p.add_argument("dir", type=Path, help="the install or a staged version directory")
     p = sub.add_parser("profile")

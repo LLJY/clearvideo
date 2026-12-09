@@ -70,6 +70,36 @@ const char *cvv_npu_error(void *h) CVV_NOEXCEPT;
 /* Releases the handle (NULL is a no-op). A handle whose run never stopped is leaked instead. */
 void cvv_npu_close(void *h) CVV_NOEXCEPT;
 
+/* Person segmentation (Longpipe medium, 512 x 320, npu/lp_design.py): a handle of its own, with its own hardware
+ * context on its own xclbin (<dir>/seg: longpipe.xclbin, seg_<x>.insts, longpipe.weights, hashed into the library
+ * like the resident artifacts), so a process that never opens it costs the NPU nothing. Open it while background
+ * blur is on and close it when blur goes off. Its dispatches take turns with the resident design's: the first
+ * resident dispatch after a segmentation frame reloads the resident design (about 2 ms more). Errors follow the
+ * resident handle's rules (return < 0, poisoned handle, cvv_seg_error, bounded waits, leaked if a run never stops;
+ * CVV_NPU_FAULT applies too). A library built without the segmentation design exports the same functions and
+ * cvv_seg_open fails with a message saying so. */
+#define CVV_SEG_W 512
+#define CVV_SEG_H 320
+#define CVV_SEG_IN_ROW (CVV_SEG_W * 4)            /* bytes of an input row: RGBX */
+#define CVV_SEG_ALPHA_BYTES (CVV_SEG_W * CVV_SEG_H) /* 163,840 */
+
+/* Opens the segmentation artifacts of dir (the same directory as cvv_npu_open's). Returns a handle, or NULL with a
+ * message in err (if err_len > 0). */
+void *cvv_seg_open(const char *dir, char *err, size_t err_len) CVV_NOEXCEPT;
+
+/* The alpha of one frame (one call = every dispatch of the network, in order). rgbx: CVV_SEG_H rows of CVV_SEG_W
+ * pixels R, G, B, X (u8; X is ignored), row r at rgbx + r * pitch, pitch >= CVV_SEG_IN_ROW: the pre-chain output
+ * area-downscaled to 512 x 320 (OpenCV INTER_AREA semantics), values [0, 1] * 255 rounded, no mean/std. alpha:
+ * CVV_SEG_ALPHA_BYTES u8, [CVV_SEG_H][CVV_SEG_W] row-major, sigmoid output * 255, bit-exact with npu/longpipe.py's
+ * integer oracle. */
+int cvv_seg(void *h, const uint8_t *rgbx, size_t pitch, uint8_t *alpha) CVV_NOEXCEPT;
+
+/* The message of the segmentation handle's last error ("" if none). Valid until the next call on the handle. */
+const char *cvv_seg_error(void *h) CVV_NOEXCEPT;
+
+/* Releases the segmentation handle and its hardware context (NULL is a no-op); a leaked one is kept. */
+void cvv_seg_close(void *h) CVV_NOEXCEPT;
+
 #ifdef __cplusplus
 }
 #endif
