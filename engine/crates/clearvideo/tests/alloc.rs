@@ -1,7 +1,8 @@
 //! The whole enhancement pipeline (decode, pre-chain, NPU face detection on its cadence and backbone, SVDLUT,
 //! post-chain with the face box, rgb24 conversion, the scalar record `run --stats` shares, and the `--record` packet
 //! and `--stats` line hand-offs) makes no Rust heap allocation per frame after warm-up, driven by the offline path.
-//! A separate test binary, so the counting allocator sees only this test's thread.
+//! A separate test binary, so the counting allocator sees only this test's thread and the pipeline's face-detection
+//! thread; the tests run one at a time, so each sees its own pipeline's.
 
 use clearvideo::clip;
 use clearvideo::face::FACE_EVERY;
@@ -12,6 +13,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::{BufWriter, sink};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const TAKE: &str = "20261206-143831";
 
@@ -19,10 +22,25 @@ thread_local! {
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
 }
 
+/// Allocations on the face-detection thread (`cv-face`), which runs YuNet for the frames.
+static FACE_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Counting;
 
 fn count() {
     let _ = ALLOCATIONS.try_with(|c| c.set(c.get() + 1));
+    let mut name = [0u8; 16];
+    // SAFETY: the calling thread and a buffer of the kernel's 16-byte name limit; this does not allocate.
+    unsafe { libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr().cast(), name.len()) };
+    if name.starts_with(b"cv-face\0") {
+        FACE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 // SAFETY: forwards to the system allocator; the counter is a const thread-local without a destructor.
@@ -49,6 +67,7 @@ static ALLOCATOR: Counting = Counting;
 
 #[test]
 fn steady_state_frames_do_not_allocate() {
+    let _serial = one_at_a_time();
     let path = PathBuf::from(std::env::var_os("HOME").expect("HOME"))
         .join(format!(".cache/clearvideo/golden/{TAKE}/{TAKE}.mjpeg"));
     let data = std::fs::read(&path)
@@ -84,22 +103,23 @@ fn steady_state_frames_do_not_allocate() {
     // Warm-up: the pre-chain's first frame takes the short path; command slots and their scratch lists are created
     // on first use.
     frames.by_ref().take(3).for_each(drop);
-    let before = ALLOCATIONS.with(Cell::get);
+    let (before, face_before) = (ALLOCATIONS.with(Cell::get), FACE_ALLOCATIONS.load(Ordering::Relaxed));
     let n = frames.count();
     let allocations = ALLOCATIONS.with(Cell::get) - before;
+    let face_allocations = FACE_ALLOCATIONS.load(Ordering::Relaxed) - face_before;
     let records: Vec<&str> = std::str::from_utf8(&json).unwrap().lines().skip(3).collect();
     let detections = records.iter().filter(|r| r.contains("\"face_detect\":true")).count();
     let with_face = records.iter().filter(|r| !r.contains("\"face\":null")).count();
     let with_median = records.iter().filter(|r| !r.contains("\"face_median\":null")).count();
     let with_calib = records.iter().filter(|r| r.contains("\"nlf\":[") && r.contains("\"rej\":[")).count();
     println!(
-        "{allocations} heap allocations in {n} steady-state offline frames ({TAKE}; {detections} face detections, \
-         {with_face} frames with a face box)"
+        "{allocations} heap allocations ({face_allocations} on the face thread) in {n} steady-state offline frames \
+         ({TAKE}; {detections} face detections, {with_face} frames with a face box)"
     );
     assert_eq!(records.len(), n);
     assert!(detections >= n / FACE_EVERY as usize && with_face == n, "the measured frames must run the face path");
     assert_eq!((with_median, with_calib), (n, n), "every record carries the face-core median and the calibration");
-    assert_eq!(allocations, 0);
+    assert_eq!((allocations, face_allocations), (0, 0));
     assert_eq!(clip.dropped(), 0);
     assert_eq!(rec.dropped(), 0);
     drop((clip, rec));
@@ -120,6 +140,7 @@ fn steady_state_frames_do_not_allocate() {
 /// continuous stream: `b` starts on `a`'s leftovers) are measured.
 #[test]
 fn multi_face_frames_do_not_allocate() {
+    let _serial = one_at_a_time();
     let packets = |take: &str| {
         let path = PathBuf::from(std::env::var_os("HOME").expect("HOME"))
             .join(format!(".cache/clearvideo/golden/{take}/{take}.mjpeg"));
@@ -137,8 +158,10 @@ fn multi_face_frames_do_not_allocate() {
     let mut index = 0usize;
     loop_frames(&takes, &mut index, warm, &gpu, &mut off, &mut rgb, &mut json, &rec);
     let (measured_from, counted) = (json.len(), ALLOCATIONS.with(Cell::get));
+    let face_counted = FACE_ALLOCATIONS.load(Ordering::Relaxed);
     loop_frames(&takes, &mut index, total - warm, &gpu, &mut off, &mut rgb, &mut json, &rec);
     let allocations = ALLOCATIONS.with(Cell::get) - counted;
+    let face_allocations = FACE_ALLOCATIONS.load(Ordering::Relaxed) - face_counted;
     let text = std::str::from_utf8(&json[measured_from..]).unwrap();
     let records: Vec<&str> = text.lines().collect();
     let faces_in = |r: &str| r.matches("\"slot\":").count();
@@ -150,13 +173,14 @@ fn multi_face_frames_do_not_allocate() {
         records.iter().filter(|r| r.contains("\"state\":\"ramping\"")).count(),
     );
     println!(
-        "{allocations} heap allocations in {} measured frames: frames with 0..4 faces {by_count:?}, slots used \
-         {slots_used:?}, {switches} primary switches, {ramping} frames with a fading face",
+        "{allocations} heap allocations ({face_allocations} on the face thread) in {} measured frames: frames with \
+         0..4 faces {by_count:?}, slots used {slots_used:?}, {switches} primary switches, {ramping} frames with a \
+         fading face",
         records.len()
     );
     assert!(by_count.iter().all(|&n| n > 0), "0 to 4 faces must all occur: {by_count:?}");
     assert!(slots_used.iter().all(|&u| u) && switches > 0 && ramping > 0);
-    assert_eq!(allocations, 0);
+    assert_eq!((allocations, face_allocations), (0, 0));
     let longest = records.iter().map(|r| r.len()).max().unwrap();
     assert_eq!(rec.dropped(), 0, "every stats line fits the spool slot (longest scalar part {longest} bytes)");
     drop(rec);

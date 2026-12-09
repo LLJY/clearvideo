@@ -2,8 +2,8 @@
 
 use crate::calib::{Calib, HIST_BYTES, band_results};
 use crate::stages::{
-    Analysis224, BandStats, Deblock, DenoiseParams, FACE_BYTES, FaceLuma, Flow, FlowGate, FlowWarp, MctfClean,
-    RGB224_BYTES, ScenePercentile, Sigma,
+    Analysis224, BandStats, Deblock, DenoiseParams, FaceLuma, Flow, FlowGate, FlowWarp, MctfClean, RGB224_BYTES,
+    ScenePercentile, Sigma,
 };
 use anyhow::{Result, ensure};
 use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, Timestamps};
@@ -14,14 +14,12 @@ const SIGMA_PUBLISHED: u32 = 2; // + 1: unused threshold
 /// The scene brightness the face lift fades out with: the p95 of the deblocked luma at stride 8.
 const SCENE_QUANTILE: f64 = 0.95;
 
-/// One frame's pre-chain results. Valid until the next `run`.
+/// One frame's pre-chain results. Valid until the next frame.
 pub struct PreOut<'a> {
     /// Pre-chain output, unclipped (Rgba16f).
     pub image: &'a Image,
     /// 224 * 224 * 3 u8 HWC: the backbone input.
     pub rgb224: &'a [u8],
-    /// 640 * 360 u8: the stretched face-detection input, from the decoded input.
-    pub face_luma: &'a [u8],
     /// sigma_med after this frame's calibration (the first frame: the deblock sigma).
     pub sigma: f32,
     /// np.percentile(y[::8, ::8], 95) of the deblocked luma y (sRGB [0, 1]), on every frame including the first: the
@@ -29,13 +27,20 @@ pub struct PreOut<'a> {
     pub scene_p95: f32,
 }
 
+/// A frame whose submission A has completed: [`PreA::submit_b`] runs the rest of it.
+pub struct PreA<'a> {
+    chain: &'a mut PreChain,
+    scene_p95: f32,
+}
+
 /// The pre-chain: owns the calibration state, the history (MCTF blend before the guided clean, deblocked y and
 /// y8 and the gate's half-resolution luma, double-buffered so nothing is copied) and every intermediate image.
 ///
-/// Per frame, two submissions: deblock, the scene p95, face luma, the half-resolution luma, flow, the flow
-/// significance gate, warp and band statistics; then, after the CPU calibration update from the band histograms,
-/// MCTF, guided clean and the 224² backbone input. The warp and the MCTF use the gated flow. The first frame (after
-/// `new` or `reset`) only deblocks and returns x.
+/// Per frame, two submissions: A ([`PreChain::submit_a`]) deblock, the scene p95, the face-detection luma (on the
+/// frames that detect), the half-resolution luma, flow, the flow significance gate, warp and band statistics; then B
+/// ([`PreA::submit_b`]), after the CPU calibration update from the band histograms, MCTF, guided clean and the 224²
+/// backbone input. The warp and the MCTF use the gated flow. The first frame (after `new` or `reset`) only deblocks
+/// and returns x.
 pub struct PreChain {
     w: u32,
     h: u32,
@@ -71,7 +76,6 @@ pub struct PreChain {
     scal: Buffer,
     hist: Buffer,
     rgb224: Buffer,
-    face_luma: Buffer,
 
     deblock_sigma: f32,
     deblock_t: f32,
@@ -120,7 +124,6 @@ impl PreChain {
             scal: gpu.buffer(16, Mem::Readback)?,
             hist: gpu.buffer(HIST_BYTES, Mem::Readback)?,
             rgb224: gpu.buffer(RGB224_BYTES, Mem::Readback)?,
-            face_luma: gpu.buffer(FACE_BYTES, Mem::Readback)?,
             deblock_sigma: 0.0,
             deblock_t: 0.0,
             ts: [None, None],
@@ -139,7 +142,15 @@ impl PreChain {
         self.first = true;
     }
 
-    pub fn run(&mut self, gpu: &Gpu, input: &Image) -> Result<PreOut<'_>> {
+    /// One frame: [`PreChain::submit_a`], then [`PreA::submit_b`].
+    pub fn run(&mut self, gpu: &Gpu, input: &Image, face_luma: Option<&Buffer>) -> Result<PreOut<'_>> {
+        self.submit_a(gpu, input, face_luma)?.submit_b(gpu)
+    }
+
+    /// Submission A of a frame (of the first frame: all of it), returned once it has completed. `face_luma`: on a
+    /// frame that runs face detection, a host-readable buffer of at least `FACE_BYTES`, which then holds the 640x360
+    /// stretched face-detection input of the decoded `input`; None skips that stage.
+    pub fn submit_a(&mut self, gpu: &Gpu, input: &Image, face_luma: Option<&Buffer>) -> Result<PreA<'_>> {
         ensure!(
             input.width() == self.w && input.height() == self.h && input.format() == Fmt::Rgba16f,
             "PreChain input: {}x{} {:?}, expected {}x{} Rgba16f",
@@ -162,83 +173,45 @@ impl PreChain {
         cmd.timestamp("deblock");
         self.scene.record(&mut cmd, &self.y[c])?;
         cmd.timestamp("scene_p95");
-        self.face.record(&mut cmd, input, &self.face_luma)?;
-        cmd.timestamp("face_luma");
+        if let Some(out) = face_luma {
+            self.face.record(&mut cmd, input, out)?;
+            cmd.timestamp("face_luma");
+        }
         self.gate.record_half(&mut cmd, &self.y8[c], &self.half[c])?;
         cmd.timestamp("half_mean");
         if first {
             self.an224.record(&mut cmd, x, &self.rgb224)?;
             cmd.timestamp("analysis224");
-            self.ts = [Some(cmd.submit_wait()?), None];
-            let (sigma, t) = self.read_scalar(SIGMA_DEBLOCK);
-            (self.deblock_sigma, self.deblock_t) = (sigma, t);
-            let scene_p95 = self.scene.percentile(SCENE_QUANTILE)?;
-            self.first = false;
-            self.cur = p;
-            return Ok(PreOut {
-                image: &self.blend[c],
-                rgb224: self.rgb224.mapped(),
-                face_luma: self.face_luma.mapped(),
-                sigma,
-                scene_p95,
-            });
+        } else {
+            self.flow.record(&mut cmd, &self.y8[c], &self.y8[p], &self.flow_img)?;
+            cmd.timestamp("flow");
+            // The NLF before this frame's calibration (the update in B).
+            self.gate.record(
+                &mut cmd,
+                &self.flow_img,
+                &self.half[p],
+                &self.half[c],
+                &self.calib.nlf,
+                &self.flow_gated,
+            )?;
+            cmd.timestamp("flow_gate");
+            self.warp.record(
+                &mut cmd,
+                &self.blend[p],
+                &self.y[p],
+                &self.y[c],
+                &self.flow_gated,
+                &self.warped_y,
+                &self.d,
+            )?;
+            cmd.timestamp("flow_warp");
+            self.bands.record(&mut cmd, &self.y[c], &self.warped_y, &self.d, &self.hist)?;
+            cmd.timestamp("band_stats");
         }
-        self.flow.record(&mut cmd, &self.y8[c], &self.y8[p], &self.flow_img)?;
-        cmd.timestamp("flow");
-        // The NLF before this frame's calibration (the update below).
-        self.gate.record(&mut cmd, &self.flow_img, &self.half[p], &self.half[c], &self.calib.nlf, &self.flow_gated)?;
-        cmd.timestamp("flow_gate");
-        self.warp.record(
-            &mut cmd,
-            &self.blend[p],
-            &self.y[p],
-            &self.y[c],
-            &self.flow_gated,
-            &self.warped_y,
-            &self.d,
-        )?;
-        cmd.timestamp("flow_warp");
-        self.bands.record(&mut cmd, &self.y[c], &self.warped_y, &self.d, &self.hist)?;
-        cmd.timestamp("band_stats");
-        let t1 = cmd.submit_wait()?;
-        let scene_p95 = self.scene.percentile(SCENE_QUANTILE)?;
-
-        let bands = band_results(self.hist.mapped());
-        self.calib.update(&bands);
+        self.ts = [Some(cmd.submit_wait()?), None];
         (self.deblock_sigma, self.deblock_t) = self.read_scalar(SIGMA_DEBLOCK);
-
-        let mut cmd = gpu.begin()?;
-        cmd.timestamp("start");
-        self.sigma_st.luma(&mut cmd, &self.y[c], &self.calib.nlf, &self.scal, SIGMA_PUBLISHED)?;
-        cmd.timestamp("sigma");
-        self.mctf.record(
-            &mut cmd,
-            &self.x,
-            &self.y[c],
-            &self.blend[p],
-            &self.flow_gated,
-            &self.d,
-            &self.calib.rej,
-            &self.denoise,
-            &self.scal,
-            SIGMA_PUBLISHED,
-            &self.blend[c],
-            &self.w_img,
-            &self.pre,
-        )?;
-        cmd.timestamp("guided_out");
-        self.an224.record(&mut cmd, &self.pre, &self.rgb224)?;
-        cmd.timestamp("analysis224");
-        self.ts = [Some(t1), Some(cmd.submit_wait()?)];
-        let sigma = self.read_scalar(SIGMA_PUBLISHED).0;
-        self.cur = p;
-        Ok(PreOut {
-            image: &self.pre,
-            rgb224: self.rgb224.mapped(),
-            face_luma: self.face_luma.mapped(),
-            sigma,
-            scene_p95,
-        })
+        let scene_p95 = self.scene.percentile(SCENE_QUANTILE)?;
+        Ok(PreA { chain: self, scene_p95 })
     }
 
     fn read_scalar(&mut self, slot: u32) -> (f32, f32) {
@@ -260,5 +233,49 @@ impl PreChain {
     /// GPU timestamps of the last frame's submissions (the first frame has one).
     pub fn timestamps(&self) -> &[Option<Timestamps>; 2] {
         &self.ts
+    }
+}
+
+impl<'a> PreA<'a> {
+    /// The rest of the frame: the CPU calibration update from A's band statistics, then submission B (MCTF, guided
+    /// clean, the backbone input), returned once it has completed. The first frame has no B.
+    pub fn submit_b(self, gpu: &Gpu) -> Result<PreOut<'a>> {
+        let PreA { chain: s, scene_p95 } = self;
+        let (c, p) = (s.cur, s.cur ^ 1);
+        if s.first {
+            s.first = false;
+            s.cur = p;
+            let sigma = s.deblock_sigma;
+            return Ok(PreOut { image: &s.blend[c], rgb224: s.rgb224.mapped(), sigma, scene_p95 });
+        }
+        let bands = band_results(s.hist.mapped());
+        s.calib.update(&bands);
+
+        let mut cmd = gpu.begin()?;
+        cmd.timestamp("start");
+        s.sigma_st.luma(&mut cmd, &s.y[c], &s.calib.nlf, &s.scal, SIGMA_PUBLISHED)?;
+        cmd.timestamp("sigma");
+        s.mctf.record(
+            &mut cmd,
+            &s.x,
+            &s.y[c],
+            &s.blend[p],
+            &s.flow_gated,
+            &s.d,
+            &s.calib.rej,
+            &s.denoise,
+            &s.scal,
+            SIGMA_PUBLISHED,
+            &s.blend[c],
+            &s.w_img,
+            &s.pre,
+        )?;
+        cmd.timestamp("guided_out");
+        s.an224.record(&mut cmd, &s.pre, &s.rgb224)?;
+        cmd.timestamp("analysis224");
+        s.ts[1] = Some(cmd.submit_wait()?);
+        let sigma = s.read_scalar(SIGMA_PUBLISHED).0;
+        s.cur = p;
+        Ok(PreOut { image: &s.pre, rgb224: s.rgb224.mapped(), sigma, scene_p95 })
     }
 }

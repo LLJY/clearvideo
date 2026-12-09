@@ -1,11 +1,12 @@
-//! `PreChain::run` makes no Rust heap allocation per frame after warm-up.
+//! `PreChain::run` makes no Rust heap allocation per frame after warm-up, on the frames with face detection's input
+//! and on those without.
 //! A separate test binary, so the counting allocator sees only this test's thread.
 
 mod common;
 
 use common::{H, TAKES, W, golden};
-use cv_gpu::{Decoder, Gpu};
-use cv_pre::PreChain;
+use cv_gpu::{Decoder, Gpu, Mem};
+use cv_pre::{FACE_BYTES, PreChain};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -48,21 +49,18 @@ fn steady_state_frames_do_not_allocate() {
     let gpu = Gpu::new().unwrap();
     let mut dec = Decoder::new(&gpu, W, H).unwrap();
     let mut chain = PreChain::new(&gpu).unwrap();
-    let mut frame = |pkt: &[u8]| {
+    let mut face = gpu.buffer(FACE_BYTES, Mem::Readback).unwrap();
+    let mut frame = |(i, pkt): (usize, &Vec<u8>)| {
         let img = dec.decode(&gpu, pkt).unwrap();
-        let out = chain.run(&gpu, img).unwrap();
-        std::hint::black_box((out.rgb224[0], out.face_luma[0], out.sigma));
-        std::hint::black_box(chain.timestamps());
+        let out = chain.run(&gpu, img, i.is_multiple_of(2).then_some(&face)).unwrap();
+        std::hint::black_box((out.rgb224[0], out.sigma));
+        std::hint::black_box((chain.timestamps(), face.mapped()[0]));
     };
     // Warm-up: the first frame takes the short path; command slots and their scratch lists are created on first use.
-    for pkt in &packets[..3] {
-        frame(pkt);
-    }
+    packets[..3].iter().enumerate().for_each(&mut frame);
     let before = ALLOCATIONS.with(Cell::get);
     let n = packets.len() - 3;
-    for pkt in &packets[3..] {
-        frame(pkt);
-    }
+    packets.iter().enumerate().skip(3).for_each(&mut frame);
     let allocations = ALLOCATIONS.with(Cell::get) - before;
     println!("{allocations} heap allocations in {n} steady-state PreChain frames ({})", g.take);
     assert_eq!(allocations, 0);

@@ -6,8 +6,8 @@
 mod common;
 
 use common::{H, TAKES, W, golden};
-use cv_gpu::{Decoder, Gpu};
-use cv_pre::PreChain;
+use cv_gpu::{Decoder, Gpu, Mem};
+use cv_pre::{FACE_BYTES, PreChain};
 use std::time::{Duration, Instant};
 
 /// The current shader clock in MHz (the `*` level of amdgpu's pp_dpm_sclk), if readable.
@@ -30,11 +30,12 @@ fn measure(gpu: &Gpu, dec: &mut Decoder, chain: &mut PreChain, packets: &[Vec<u8
     let mut labels: Vec<&'static str> = Vec::new();
     // per frame: ms per stage (in `labels` order; a label in both submissions is summed), total, sclk
     let mut rows: Vec<(Vec<f64>, f64, Option<u32>)> = Vec::new();
+    let face = gpu.buffer(FACE_BYTES, Mem::Readback).unwrap();
     chain.reset();
     let start = Instant::now();
     for i in 0..frames {
         let img = dec.decode(gpu, &packets[i % packets.len()]).unwrap();
-        chain.run(gpu, img).unwrap();
+        chain.run(gpu, img, Some(&face)).unwrap();
         if i >= warmup {
             let mut per = vec![0.0; labels.len()];
             let mut total = 0.0;

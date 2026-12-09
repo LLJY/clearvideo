@@ -8,7 +8,7 @@ mod common;
 use common::{
     DENOISE_FIXTURES, DENOISE_TAKE, Golden, H, TAKES, W, frame_noise, golden, golden_in, max_abs_u8, out_dir, psnr,
 };
-use cv_gpu::{Decoder, Gpu, Rgb8Out, download_rgb};
+use cv_gpu::{Decoder, Gpu, Mem, Rgb8Out, download_rgb};
 use cv_pre::{DenoiseParams, FACE_BYTES, PreChain, RGB224_BYTES};
 
 const WARMUP: usize = 5;
@@ -31,6 +31,7 @@ fn pre_chain_on_takes() {
     let gpu = Gpu::new().unwrap();
     let mut dec = Decoder::new(&gpu, W, H).unwrap();
     let mut chain = PreChain::new(&gpu).unwrap();
+    let mut face = gpu.buffer(FACE_BYTES, Mem::Readback).unwrap();
     let mut rgb8 = Rgb8Out::new(&gpu, W, H).unwrap();
     let mut failures = Vec::new();
     // The three takes under the shipped denoise, then the denoise look fixtures under the numbers they were rendered
@@ -59,9 +60,9 @@ fn pre_chain_on_takes() {
         let mut spatial = Vec::new();
         for (i, pkt) in g.packets().iter().enumerate() {
             let img = dec.decode(&gpu, pkt).unwrap();
-            let out = chain.run(&gpu, img).unwrap();
+            let out = chain.run(&gpu, img, Some(&face)).unwrap();
             an_max = an_max.max(max_abs_u8(out.rgb224, &an_u8[i * RGB224_BYTES..(i + 1) * RGB224_BYTES]));
-            face_max = face_max.max(max_abs_u8(out.face_luma, &det[i * FACE_BYTES..(i + 1) * FACE_BYTES]));
+            face_max = face_max.max(max_abs_u8(face.mapped(), &det[i * FACE_BYTES..(i + 1) * FACE_BYTES]));
             let rs = rel(out.sigma, sigma[i] as f32);
             if rs.is_nan() {
                 failures.push(format!("{take} f{i:02}: published sigma {} vs golden {}", out.sigma, sigma[i]));

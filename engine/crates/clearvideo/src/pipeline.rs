@@ -4,16 +4,22 @@
 //! slots that hold their box between detections and through misses, one of them the AE primary) and backbone on the
 //! 224² input → `Svdlut` (heads, EMA 0.8, tables) → `PostChain` with the tables, the faces in use and the pre-chain's
 //! sigma. One frame at a time; every buffer is created in `new`.
+//!
+//! Face detection runs on its own thread: on a detection frame, YuNet starts as soon as pre submission A has written
+//! its input and runs while the CPU calibrates and the GPU runs pre submission B; the frame joins it before the
+//! backbone (the NPU context takes one call at a time) and before the post-chain needs its boxes.
 
 use crate::face::{FaceTracker, SlotState};
 use crate::look::Look;
 use crate::signals;
-use anyhow::{Context, Result};
-use cv_gpu::{DecodeTimings, Decoder, Gpu, Image, Timestamps};
-use cv_npu::{FACE_LUMA_LEN, Npu, Svdlut};
+use anyhow::{Context, Result, ensure};
+use cv_gpu::{Buffer, DecodeTimings, Decoder, Gpu, Image, Mem, Timestamps};
+use cv_npu::{FACE_LUMA_LEN, Faces, Npu, Svdlut};
 use cv_post::{FACE_SLOTS, LookParams, PostChain, PostParams, PostState, PostTimings};
 use cv_pre::{PreChain, RGB224_BYTES};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const WIDTH: u32 = cv_camera::WIDTH;
@@ -144,7 +150,7 @@ impl Pipeline {
 
     /// The NPU is in an outage: frames are post-processed with the last good tables and face box.
     pub fn npu_down(&self) -> bool {
-        self.enhance.as_ref().is_some_and(|e| e.npu.down)
+        self.enhance.as_ref().is_some_and(|e| e.npu.link().down)
     }
 
     /// Processes one camera JPEG captured at `ts_ns` (source time, ns: the capture timestamp live, the frame index at
@@ -185,7 +191,7 @@ impl Pipeline {
 
     /// The NPU install directory the engine pinned at start (None in the bypass).
     pub fn npu_dir(&self) -> Option<&Path> {
-        self.enhance.as_ref().map(|e| e.npu.npu.dir())
+        self.enhance.as_ref().map(|e| e.npu_dir.as_path())
     }
 
     pub fn scalars(&self) -> Option<Scalars> {
@@ -235,7 +241,9 @@ struct Enhance {
     pre: PreChain,
     post: PostChain,
     svdlut: Svdlut,
-    npu: NpuLink,
+    npu: NpuWorker,
+    /// The NPU install directory pinned at open.
+    npu_dir: PathBuf,
     face: FaceTracker,
     /// `svdlut` holds tables from a successful dispatch. Never cleared: a reset only restarts the EMA, and the
     /// tables stay the last good ones for an NPU outage.
@@ -250,12 +258,14 @@ struct Enhance {
 
 impl Enhance {
     fn new(gpu: &Gpu) -> Result<Enhance> {
-        let (npu, svdlut) = NpuLink::open()?;
+        let (link, svdlut) = NpuLink::open()?;
+        let npu_dir = link.npu.dir().to_path_buf();
         Ok(Enhance {
             pre: PreChain::new(gpu)?,
             post: PostChain::new(gpu)?,
             svdlut,
-            npu,
+            npu: NpuWorker::new(link, gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?)?,
+            npu_dir,
             face: FaceTracker::default(),
             tables: false,
             sigma: 0.0,
@@ -268,14 +278,23 @@ impl Enhance {
     }
 
     fn frame(&mut self, gpu: &Gpu, input: &Image, ts_ns: u64) -> Result<&Image> {
-        let pre = self.pre.run(gpu, input)?;
         // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.
-        self.face.tick(ts_ns, !self.npu.down);
+        self.face.tick(ts_ns, !self.npu.link().down);
+        let detect = self.face.due();
+        // The face input only on a detection frame, and YuNet on it while the GPU runs submission B.
+        let luma = self.npu.luma();
+        let pre = self.pre.submit_a(gpu, input, detect.then_some(&*luma))?;
+        drop(luma);
+        if detect {
+            self.npu.start_face(self.tables);
+        }
+        let pre = pre.submit_b(gpu);
+        // Joined whatever submission B did: a face job never outlives its frame.
+        let found = if detect { self.npu.join_face() } else { Ok(None) };
+        let pre = pre?;
         self.face_ms = None;
         let mut ran = false;
-        if self.face.due()
-            && let Some((faces, ms)) = self.npu.dispatch(self.tables, |npu| npu.face(pre.face_luma))?
-        {
+        if let Some((faces, ms)) = found? {
             self.face.observe(faces.as_slice());
             (ran, self.face_ms) = (true, Some(ms));
         }
@@ -283,7 +302,7 @@ impl Enhance {
         // The primary's detection score, if this round matched it.
         self.detection = ran.then(|| self.face.primary().and_then(|p| self.face.slots()[p].as_ref()?.score()));
         self.backbone_ms = None;
-        if let Some((feat, ms)) = self.npu.dispatch(self.tables, |npu| npu.backbone(pre.rgb224))? {
+        if let Some((feat, ms)) = self.npu.link().dispatch(self.tables, |npu| npu.backbone(pre.rgb224))? {
             self.svdlut.update(&feat, SVDLUT_EMA);
             self.tables = true;
             self.backbone_ms = Some(ms);
@@ -366,5 +385,124 @@ impl NpuLink {
     fn retry_later(&mut self) {
         self.retry_at = Instant::now() + self.backoff;
         self.backoff = (self.backoff * 2).min(NPU_RETRY_MAX);
+    }
+}
+
+/// How long a frame waits for its face job. The shim bounds every call (a hung dispatch returns within about 10 s,
+/// once the driver ended the run), and a reopen before it takes well under a second: a job still running after this
+/// is a wedged face thread, and the frame fails.
+const FACE_JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The NPU on two threads: the frame thread runs the backbone, the face thread YuNet. Both go through the one
+/// `NpuLink` (one context, its failure policy); the frame thread starts a face job only after pre submission A wrote
+/// the face input and joins it before the next NPU or face-input use, so neither is ever touched by both threads at
+/// once. Fixed resources, nothing allocated per frame.
+struct NpuWorker {
+    shared: Arc<NpuShared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct NpuShared {
+    link: Mutex<NpuLink>,
+    /// The face-detection input (`FACE_LUMA_LEN` bytes, host-readable): pre submission A writes it, a face job reads
+    /// it.
+    luma: Mutex<Buffer>,
+    job: Mutex<FaceJob>,
+    /// Notified on every change of `job`.
+    changed: Condvar,
+}
+
+enum FaceJob {
+    Idle,
+    /// YuNet on `luma`; `have_tables` as for `NpuLink::dispatch`.
+    Run {
+        have_tables: bool,
+    },
+    /// What `NpuLink::dispatch` returned for the job.
+    Done(Result<Option<(Faces, f32)>>),
+    /// The face thread ends (after the job in progress).
+    Exit,
+}
+
+impl NpuWorker {
+    fn new(link: NpuLink, luma: Buffer) -> Result<NpuWorker> {
+        let shared = Arc::new(NpuShared {
+            link: Mutex::new(link),
+            luma: Mutex::new(luma),
+            job: Mutex::new(FaceJob::Idle),
+            changed: Condvar::new(),
+        });
+        let face = shared.clone();
+        // It inherits the blocked signals, as do the XRT threads a reopen on it starts: they stay the frame thread's.
+        let thread =
+            signals::blocked(|| std::thread::Builder::new().name("cv-face".into()).spawn(move || face.serve()))
+                .context("could not start the face-detection thread")?;
+        Ok(NpuWorker { shared, thread: Some(thread) })
+    }
+
+    fn link(&self) -> MutexGuard<'_, NpuLink> {
+        self.shared.link.lock().unwrap()
+    }
+
+    fn luma(&self) -> MutexGuard<'_, Buffer> {
+        self.shared.luma.lock().unwrap()
+    }
+
+    /// Starts YuNet on the face input in `luma`.
+    fn start_face(&self, have_tables: bool) {
+        *self.shared.job.lock().unwrap() = FaceJob::Run { have_tables };
+        self.shared.changed.notify_all();
+    }
+
+    /// Waits for the job `start_face` started: its faces and wall ms, None while the NPU is down.
+    fn join_face(&self) -> Result<Option<(Faces, f32)>> {
+        let job = self.shared.job.lock().unwrap();
+        let (mut job, wait) = self
+            .shared
+            .changed
+            .wait_timeout_while(job, FACE_JOIN_TIMEOUT, |j| matches!(j, FaceJob::Run { .. }))
+            .unwrap();
+        ensure!(!wait.timed_out(), "NPU face detection did not return within {FACE_JOIN_TIMEOUT:?}");
+        match std::mem::replace(&mut *job, FaceJob::Idle) {
+            FaceJob::Done(found) => found,
+            _ => unreachable!("join_face without start_face"),
+        }
+    }
+}
+
+impl Drop for NpuWorker {
+    /// Ends the face thread and joins it, unless a job is still running (after a join timed out): that one may never
+    /// return, and the exit must not wait for it.
+    fn drop(&mut self) {
+        let running =
+            matches!(std::mem::replace(&mut *self.shared.job.lock().unwrap(), FaceJob::Exit), FaceJob::Run { .. });
+        self.shared.changed.notify_all();
+        if let Some(thread) = self.thread.take()
+            && !running
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl NpuShared {
+    /// The face thread: one YuNet call per job, until `Exit`.
+    fn serve(&self) {
+        let mut job = self.job.lock().unwrap();
+        loop {
+            job = self.changed.wait_while(job, |j| matches!(j, FaceJob::Idle | FaceJob::Done(_))).unwrap();
+            let FaceJob::Run { have_tables } = *job else { return };
+            drop(job);
+            let found = {
+                let mut luma = self.luma.lock().unwrap();
+                self.link.lock().unwrap().dispatch(have_tables, |npu| npu.face(luma.mapped()))
+            };
+            job = self.job.lock().unwrap();
+            if matches!(*job, FaceJob::Exit) {
+                return;
+            }
+            *job = FaceJob::Done(found);
+            self.changed.notify_all();
+        }
     }
 }

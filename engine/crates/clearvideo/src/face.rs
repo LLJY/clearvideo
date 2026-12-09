@@ -2,8 +2,8 @@
 //! through misses, up to `FACE_SLOTS` of them, one the AE primary) and the UVC ROI driver that steers the camera's
 //! auto exposure to the primary.
 //!
-//! Detection itself is `Npu::face` on `PreOut::face_luma`, called from `Pipeline` on the frames `FaceTracker::due`
-//! names; the ROI driver runs from `run` on the primary's box.
+//! Detection itself is `Npu::face` on the face input pre submission A writes (`PreChain::submit_a`), called from
+//! `Pipeline` on the frames `FaceTracker::due` names; the ROI driver runs from `run` on the primary's box.
 
 use crate::pipeline::{HEIGHT, WIDTH};
 use cv_camera::Camera;
