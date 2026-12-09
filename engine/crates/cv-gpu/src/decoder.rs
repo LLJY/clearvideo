@@ -6,9 +6,10 @@
 //! Synchronization: `vaSyncSurface` (CPU wait for the decode job) before the Vulkan submit. Between frames the
 //! imported image is owned by `VK_QUEUE_FAMILY_FOREIGN_EXT` (released there once at startup); each conversion
 //! acquires it (invalidating the shader caches for what the decoder wrote) and releases it back after the
-//! shader's last read, before the next decode overwrites the surface.
+//! shader's last read, before the next decode overwrites the surface. The conversion is submitted without a CPU wait:
+//! the consumer's work follows it on the queue, and the next decode waits for it before VA rewrites the surface.
 
-use crate::cmd::{Bound, Keep};
+use crate::cmd::{Bound, Keep, Pending};
 use crate::gpu::{Dev, Gpu};
 use crate::jpeg::{self, Jpeg};
 use crate::resources::{Bind, Fmt, Image, Pipeline, push_u32, spirv_words};
@@ -534,6 +535,9 @@ fn import_surface(
 /// MJPEG -> Rgba16f. Decodes on the VCN engine with VA-API (`VAProfileJPEGBaseline`, 4:2:2) into a surface shared
 /// with Vulkan, then converts to the working image with full-range BT.601.
 pub struct Decoder {
+    /// The last conversion, until `finish` (or the next `decode`) collects it. First, so that a drop waits for it
+    /// before anything it reads goes.
+    convert: Option<Pending<'static>>,
     out: Image,
     pipe: Pipeline,
     imported: Arc<Imported>,
@@ -561,7 +565,7 @@ impl Decoder {
         let mut cmd = gpu.begin()?;
         cmd.init_foreign(&imported);
         cmd.submit_wait()?;
-        Ok(Decoder { out, pipe, imported, va, w, h, info, timings: DecodeTimings::default() })
+        Ok(Decoder { convert: None, out, pipe, imported, va, w, h, info, timings: DecodeTimings::default() })
     }
 
     /// What the driver exported and how it was imported.
@@ -569,12 +573,14 @@ impl Decoder {
         &self.info
     }
 
-    /// Costs of the last `decode`.
+    /// Costs of the last `decode`; `convert_ms` once `finish` collected its conversion.
     pub fn timings(&self) -> DecodeTimings {
         self.timings
     }
 
-    /// Decode one JPEG (baseline, 4:2:2, `w` x `h`). The returned image is overwritten by the next call.
+    /// Decode one JPEG (baseline, 4:2:2, `w` x `h`). The returned image is overwritten by the next call. Its
+    /// conversion is submitted without a wait: work submitted after it on the queue runs after it, and `finish`
+    /// collects it.
     pub fn decode(&mut self, gpu: &Gpu, jpeg: &[u8]) -> Result<&Image> {
         let j = jpeg::parse(jpeg)?;
         ensure!(
@@ -588,8 +594,9 @@ impl Decoder {
         ensure!(j.is_422(), "only 4:2:2 JPEG (Y 2x1, Cb 1x1, Cr 1x1) is supported, got {:?}", j.components);
 
         // `begin` refuses a poisoned GPU, and it must do so before VA writes the shared surface: a conversion
-        // whose fence wait timed out may still be reading it.
+        // whose fence wait timed out may still be reading it. The last conversion read it too: it must be done.
         let mut cmd = gpu.begin()?;
+        self.finish()?;
         (self.timings.submit_ms, self.timings.sync_ms) = self.va.decode(&j)?;
 
         cmd.timestamp("start");
@@ -603,7 +610,16 @@ impl Decoder {
         );
         cmd.release_foreign(&self.imported);
         cmd.timestamp("convert");
-        self.timings.convert_ms = cmd.submit_wait()?[1].1;
+        self.convert = Some(cmd.submit()?);
+        Ok(&self.out)
+    }
+
+    /// Waits for the last `decode`'s conversion (at once if work submitted after it has completed) and records its
+    /// GPU time in `timings`; returns its image.
+    pub fn finish(&mut self) -> Result<&Image> {
+        if let Some(convert) = self.convert.take() {
+            self.timings.convert_ms = convert.wait()?[1].1;
+        }
         Ok(&self.out)
     }
 }

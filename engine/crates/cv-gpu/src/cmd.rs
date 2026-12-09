@@ -396,10 +396,13 @@ impl<'a> Cmd<'a> {
         );
     }
 
-    /// Submit, wait on the fence, and return the timestamps. Device writes are visible to the host when this
-    /// returns. If the GPU does not finish within 10 s, the submission and every resource it uses are kept alive
-    /// for good and the `Gpu` is poisoned: later `begin` calls fail and host mappings panic.
-    pub fn submit_wait(mut self) -> Result<Timestamps> {
+    /// Submit, wait on the fence, and return the timestamps: `submit` then `Pending::wait`.
+    pub fn submit_wait(self) -> Result<Timestamps> {
+        self.submit()?.wait()
+    }
+
+    /// Submit without waiting. Later work on the queue runs after this: every dispatch ends with a barrier.
+    pub(crate) fn submit(mut self) -> Result<Pending<'a>> {
         let slot = self.slot.take().expect("Cmd used after submit");
         let dev = self.dev.clone();
         // SAFETY: the command buffer is recording; the slot's fence is unsignaled and idle.
@@ -427,48 +430,80 @@ impl<'a> Cmd<'a> {
             recycle(&dev, slot);
             return Err(e.into());
         }
-        // SAFETY: the fence belongs to this submission.
-        match unsafe { dev.device.wait_for_fences(&[slot.fence], true, SUBMIT_TIMEOUT.as_nanos() as u64) } {
-            Ok(()) => {}
-            Err(e) => {
-                // The GPU may still run this work: keep it and its resources, and refuse all later work.
-                dev.poisoned.store(true, Ordering::Release);
-                dev.pending.lock().unwrap().push(slot);
-                if e == vk::Result::TIMEOUT {
-                    bail!("GPU submission did not finish in {SUBMIT_TIMEOUT:?}; the GPU is now unusable");
-                }
-                bail!("waiting for a GPU submission failed ({e}); the GPU is now unusable");
-            }
-        }
-        let mut out = Timestamps { n: 0, t: [("", 0.0); MAX_TIMESTAMPS as usize] };
-        let n = slot.labels.len();
-        // SAFETY: the fence is signaled, so it can be reset; n queries were written by this submission.
-        let read = unsafe {
-            dev.device.reset_fences(&[slot.fence]).and_then(|()| {
-                let mut raw = [0u64; MAX_TIMESTAMPS as usize];
-                if n > 0 {
-                    dev.device.get_query_pool_results(
-                        slot.queries,
-                        0,
-                        &mut raw[..n],
-                        vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                    )?;
-                }
-                Ok(raw)
-            })
-        };
-        let result = read.map(|raw| {
-            let t0 = raw[0] & dev.timestamp_mask;
-            for ((dst, label), t) in out.t.iter_mut().zip(&slot.labels).zip(&raw[..n]) {
-                let ticks = (t & dev.timestamp_mask).wrapping_sub(t0) & dev.timestamp_mask;
-                *dst = (*label, (ticks as f64 * dev.timestamp_period_ns / 1e6) as f32);
-            }
-            out.n = n;
-            out
-        });
-        recycle(&dev, slot);
-        Ok(result?)
+        Ok(Pending { dev, slot: Some(slot), _buffers: PhantomData })
     }
+}
+
+/// A submission in flight. Like the `Cmd` it came from, it holds the borrow of every buffer its commands use, so none
+/// can be mapped before `wait`; dropped instead, it waits then.
+#[must_use = "the submission is only known to be complete after `wait`"]
+pub(crate) struct Pending<'a> {
+    dev: Arc<Dev>,
+    slot: Option<Slot>,
+    _buffers: PhantomData<&'a Buffer>,
+}
+
+impl Pending<'_> {
+    /// Wait on the fence and return the timestamps. Device writes are visible to the host when this returns. If the
+    /// GPU does not finish within 10 s, the submission and every resource it uses are kept alive for good and the
+    /// `Gpu` is poisoned: later `begin` calls fail and host mappings panic.
+    pub(crate) fn wait(mut self) -> Result<Timestamps> {
+        let slot = self.slot.take().expect("a Pending holds its slot until it is waited for");
+        finish(&self.dev, slot)
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let _ = finish(&self.dev, slot);
+        }
+    }
+}
+
+/// Waits for the submission of `slot`, reads its timestamps and recycles it (see `Pending::wait`).
+fn finish(dev: &Arc<Dev>, slot: Slot) -> Result<Timestamps> {
+    // SAFETY: the fence belongs to this submission.
+    match unsafe { dev.device.wait_for_fences(&[slot.fence], true, SUBMIT_TIMEOUT.as_nanos() as u64) } {
+        Ok(()) => {}
+        Err(e) => {
+            // The GPU may still run this work: keep it and its resources, and refuse all later work.
+            dev.poisoned.store(true, Ordering::Release);
+            dev.pending.lock().unwrap().push(slot);
+            if e == vk::Result::TIMEOUT {
+                bail!("GPU submission did not finish in {SUBMIT_TIMEOUT:?}; the GPU is now unusable");
+            }
+            bail!("waiting for a GPU submission failed ({e}); the GPU is now unusable");
+        }
+    }
+    let mut out = Timestamps { n: 0, t: [("", 0.0); MAX_TIMESTAMPS as usize] };
+    let n = slot.labels.len();
+    // SAFETY: the fence is signaled, so it can be reset; n queries were written by this submission.
+    let read = unsafe {
+        dev.device.reset_fences(&[slot.fence]).and_then(|()| {
+            let mut raw = [0u64; MAX_TIMESTAMPS as usize];
+            if n > 0 {
+                dev.device.get_query_pool_results(
+                    slot.queries,
+                    0,
+                    &mut raw[..n],
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )?;
+            }
+            Ok(raw)
+        })
+    };
+    let result = read.map(|raw| {
+        let t0 = raw[0] & dev.timestamp_mask;
+        for ((dst, label), t) in out.t.iter_mut().zip(&slot.labels).zip(&raw[..n]) {
+            let ticks = (t & dev.timestamp_mask).wrapping_sub(t0) & dev.timestamp_mask;
+            *dst = (*label, (ticks as f64 * dev.timestamp_period_ns / 1e6) as f32);
+        }
+        out.n = n;
+        out
+    });
+    recycle(dev, slot);
+    Ok(result?)
 }
 
 impl Drop for Cmd<'_> {

@@ -49,7 +49,8 @@ fn main() -> anyhow::Result<()> {
     let mut rss_100 = None;
     for (i, j) in jpegs.iter().cycle().take(n).enumerate() {
         let t = Instant::now();
-        let img = dec.decode(&gpu, j)?.clone();
+        dec.decode(&gpu, j)?;
+        let img = dec.finish()?.clone();
         wall.push(t.elapsed().as_secs_f32() * 1e3);
         sub.push(dec.timings().submit_ms);
         sync.push(dec.timings().sync_ms);

@@ -154,10 +154,14 @@ impl Pipeline {
             true => FrameError::Fatal(e.context("the GPU is unusable")),
             false => FrameError::Skip(e),
         })?;
-        match &mut self.enhance {
-            None => Ok(img),
-            Some(e) => e.frame(gpu, img, ts_ns).map_err(FrameError::Fatal),
-        }
+        let Some(e) = &mut self.enhance else {
+            return self.decoder.finish().map_err(FrameError::Fatal);
+        };
+        // The conversion is not waited for: pre submission A follows it on the queue.
+        let out = e.frame(gpu, img, ts_ns).map_err(FrameError::Fatal)?;
+        // Done since A's wait; this only records its GPU time.
+        self.decoder.finish().map_err(FrameError::Fatal)?;
+        Ok(out)
     }
 
     pub fn timings(&self) -> Timings<'_> {
