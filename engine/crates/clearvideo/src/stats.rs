@@ -219,7 +219,7 @@ pub struct FrameRecord {
     pub dequeue_ns: u64,
     pub write_ns: u64,
     pub cpu_ms: f32,
-    /// GPU ms of the YUYV conversion.
+    /// GPU ms of the YUYV conversion pass: 0 when the post-chain's last pass packed the frame (`post.sharpen`).
     pub yuyv_ms: f32,
     /// With `--record`: packets left out of the recording since the engine started.
     pub record_dropped: Option<u64>,
@@ -292,9 +292,9 @@ impl Recorder {
         if let Some(p) = t.post {
             write!(
                 w,
-                ",\"post\":{{\"svdlut\":{:.3},\"face_mask\":{:.3},\"face_stat\":{:.3},\"anchor_pct\":{:.3},\"facetone\":{:.3},\
-                 \"luma_pct\":{:.3},\"toe\":{:.3},\"sharpen\":{:.3}}}",
-                p.svdlut, p.face_mask, p.face_stat, p.anchor_pct, p.facetone, p.luma_pct, p.toe, p.sharpen
+                ",\"post\":{{\"face_mask\":{:.3},\"face_stat\":{:.3},\"anchor_pct\":{:.3},\"facetone\":{:.3},\
+                 \"sharpen\":{:.3}}}",
+                p.face_mask, p.face_stat, p.anchor_pct, p.facetone, p.sharpen
             )?;
         }
         write!(w, ",\"yuyv\":{:.3}}}", f.yuyv_ms)?;

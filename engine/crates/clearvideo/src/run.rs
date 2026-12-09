@@ -19,7 +19,7 @@ use crate::state::{State, StateFile};
 use crate::stats::{FrameRecord, Recorder, Stats};
 use anyhow::{Context, Result, bail};
 use cv_camera::{Camera, FPS, install_signal_handlers, shutdown_requested};
-use cv_gpu::{Gpu, YuyvOut};
+use cv_gpu::{Gpu, PackOut, YuyvOut};
 use cv_output::Loopback;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -231,10 +231,9 @@ fn frames(
         }
         // The frame boundary: a look change is in force before this frame is processed.
         ctl.apply_hup(signals, &mut e.pipe);
-        match e.pipe.process(&e.gpu, frame.jpeg, ts_ns) {
-            Ok(img) => {
+        match e.pipe.process(&e.gpu, frame.jpeg, ts_ns, PackOut::Yuyv(&mut e.yuyv)) {
+            Ok(out) => {
                 bad = 0;
-                let out = e.yuyv.convert(&e.gpu, img)?;
                 e.sink.write_frame(out).context("writing to the loopback device")?;
                 let write_ns = clock_ns(libc::CLOCK_MONOTONIC);
                 stats.written(ts_ns, dequeue_ns, write_ns);

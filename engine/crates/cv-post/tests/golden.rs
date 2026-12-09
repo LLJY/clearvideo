@@ -83,7 +83,9 @@ fn stages_match_golden() {
             let tone_golden = input("facetone");
             let pct_rel = rel(pct.run(&gpu, &tone_golden).unwrap(), toe_pct[f]);
             let db_toe = stage(toe.run(&gpu, &tone_golden, toe_b[f] as f32).unwrap(), "toe");
-            let db_sharp = stage(sharpen.run(&gpu, &input("toe"), sigma[f] as f32).unwrap(), "final");
+            // the toe's black point 0: the stage alone, from the golden toe output
+            sharpen.run(&gpu, &input("toe"), 0.0, sigma[f] as f32, None).unwrap();
+            let db_sharp = stage(sharpen.output(), "final");
 
             println!(
                 "{take:16} {f:5}  {db_svd:6.2}  {:>8}  {db_toe:6.2}  {db_sharp:7.2}        {:>10}   {:.5}%",

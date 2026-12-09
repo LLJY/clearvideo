@@ -3,11 +3,17 @@
 //!
 //! `PostChain` owns the CPU EMAs (the anchor exposure, the toe's black point and one face log gain per face slot) and
 //! processes a frame in three submissions:
-//! 1. The mask rebuild of each face slot whose box changed it, SVDLUT, a face-core median per measured face and the
-//!    linear-luma p95 -> anchor exposure and the face log gains.
-//! 2. Fused anchor, face lift (`exp(max over the faces of gain * mask)`) and saturation, followed by the toe's
-//!    stride-8 luma histogram.
-//! 3. ShadowToe (when active), Sharpen.
+//! 1. The mask rebuild of each face slot whose box changed it, a face-core median per measured face and the
+//!    linear-luma p95 of the SVDLUT output -> anchor exposure and the face log gains.
+//! 2. SVDLUT, anchor, face lift (`exp(max over the faces of gain * mask)`) and saturation in one pass, which also
+//!    counts the toe's stride-8 luma histogram of its output.
+//! 3. ShadowToe (when active) and Sharpen in one pass, which also packs the frame for output (`run_packed`: YUYV or
+//!    rgb24 straight into the output converter's buffer, so no other pass or submission follows).
+//!
+//! The SVDLUT and the toe are pointwise, so they have no image of their own: the passes that read their output apply
+//! them to their input themselves, rounded to fp16 as those images held them, and the output is bit-identical to the
+//! chain of separate passes. Those passes are the crate's stages (`SvdlutApply`, `FaceStat`, `LumaPercentile`,
+//! `ShadowToe`, ...), the ones the golden tests check.
 //!
 //! Images are sRGB-encoded Rgba16f; the SVDLUT, fused tone and active toe clip, but the chain output does not.
 
@@ -28,7 +34,8 @@ pub use toe::{LumaPercentile, ShadowToe, TOE_BLACK, TOE_PIVOT};
 pub use tone::{FaceStat, FaceTone};
 
 use anyhow::{Result, ensure};
-use cv_gpu::{Fmt, Gpu, Image};
+use cv_gpu::{Fmt, Gpu, Image, PackOut};
+use svdlut::{SvdlutStats, SvdlutTables};
 
 /// The engine's frame size.
 pub const WIDTH: u32 = 1920;
@@ -202,38 +209,28 @@ impl PostState {
 /// GPU ms of each stage in the last `PostChain::run` (0 for a stage that did not run).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PostTimings {
-    pub svdlut: f32,
     /// The face mask rebuild, recorded into the first submission (0 when the mask did not change).
     pub face_mask: f32,
+    /// The face-core histograms and the anchor's, of the SVDLUT output (applied in these passes).
     pub face_stat: f32,
     pub anchor_pct: f32,
+    /// SVDLUT, anchor, face lift and saturation, and the toe's histogram: one pass.
     pub facetone: f32,
-    pub luma_pct: f32,
-    pub toe: f32,
+    /// ShadowToe (when active) and Sharpen, one pass; with `run_packed`, the output packing too.
     pub sharpen: f32,
 }
 
 impl PostTimings {
     pub fn total(&self) -> f32 {
-        self.svdlut
-            + self.face_mask
-            + self.face_stat
-            + self.anchor_pct
-            + self.facetone
-            + self.luma_pct
-            + self.toe
-            + self.sharpen
+        self.face_mask + self.face_stat + self.anchor_pct + self.facetone + self.sharpen
     }
 }
 
 /// The post-chain at `WIDTH x HEIGHT`.
 pub struct PostChain {
-    svdlut: SvdlutApply,
-    face_stat: FaceStat,
-    anchor_pct: LumaPercentile,
+    tables: SvdlutTables,
+    stats: SvdlutStats,
     facetone: FaceTone,
-    luma_pct: LumaPercentile,
-    toe: ShadowToe,
     sharpen: Sharpen,
     state: PostState,
     timings: PostTimings,
@@ -246,12 +243,9 @@ impl PostChain {
     pub fn new(gpu: &Gpu) -> Result<PostChain> {
         let (w, h) = (WIDTH, HEIGHT);
         Ok(PostChain {
-            svdlut: SvdlutApply::new(gpu, w, h)?,
-            face_stat: FaceStat::new(gpu, w, h)?,
-            anchor_pct: LumaPercentile::linear(gpu, w, h)?,
+            tables: SvdlutTables::new(gpu)?,
+            stats: SvdlutStats::new(gpu, w, h)?,
             facetone: FaceTone::new(gpu, w, h)?,
-            luma_pct: LumaPercentile::new(gpu, w, h)?,
-            toe: ShadowToe::new(gpu, w, h)?,
             sharpen: Sharpen::new(gpu, w, h)?,
             state: PostState::default(),
             timings: PostTimings::default(),
@@ -282,8 +276,20 @@ impl PostChain {
     /// Process one frame (`input`: the pre-chain output); returns the output before the final u8 clip, valid until
     /// the next call.
     pub fn run(&mut self, gpu: &Gpu, input: &Image, p: &PostParams) -> Result<&Image> {
+        self.frame(gpu, input, p, None)?;
+        Ok(self.sharpen.output())
+    }
+
+    /// `run`, with the last pass packing the frame into `out` instead of writing the image: read it with
+    /// `out.packed()` once this returns.
+    pub fn run_packed(&mut self, gpu: &Gpu, input: &Image, p: &PostParams, out: &PackOut) -> Result<()> {
+        self.sharpen.check_out(out)?;
+        self.frame(gpu, input, p, Some(out))
+    }
+
+    fn frame(&mut self, gpu: &Gpu, input: &Image, p: &PostParams, out: Option<&PackOut>) -> Result<()> {
         check_size(input, WIDTH, HEIGHT)?;
-        self.svdlut.set_tables(p.gtab, p.ltab, p.bias)?;
+        self.tables.set(p.gtab, p.ltab, p.bias)?;
         self.timings = PostTimings::default();
         // The slots: a mask per face whose box changed it (the one fallible CPU step, before any state moves)...
         let mut masks = [None; FACE_SLOTS];
@@ -310,15 +316,13 @@ impl PostChain {
             self.facetone.record_mask(&mut cmd, build);
         }
         cmd.timestamp("face_mask");
-        self.svdlut.record(&mut cmd, input);
-        cmd.timestamp("svdlut");
         for (i, face) in measured.iter().enumerate() {
             if let Some(face) = face {
-                self.face_stat.record(&mut cmd, self.svdlut.output(), i, face.rect);
+                self.stats.record_face(&mut cmd, input, &self.tables, i, face.rect);
             }
         }
         cmd.timestamp("face_stat");
-        self.anchor_pct.record(&mut cmd, self.svdlut.output());
+        self.stats.record_anchor(&mut cmd, input, &self.tables);
         cmd.timestamp("anchor_pct");
         let t = cmd.submit_wait()?;
         if masks.iter().any(Option::is_some) {
@@ -327,15 +331,14 @@ impl PostChain {
         for build in masks.into_iter().flatten() {
             self.facetone.mask_built(build);
         }
-        self.timings.svdlut = t[2].1 - t[1].1;
-        self.timings.face_stat = t[3].1 - t[2].1;
-        self.timings.anchor_pct = t[4].1 - t[3].1;
-        let exposure = self.state.exposure_step_with(&self.look, self.anchor_pct.percentile_at(0.95)?);
+        self.timings.face_stat = t[2].1 - t[1].1;
+        self.timings.anchor_pct = t[3].1 - t[2].1;
+        let exposure = self.state.exposure_step_with(&self.look, self.stats.anchor_p95()?);
         self.face_fade = face_fade(p.scene_p95);
         let mut lift = [None; FACE_SLOTS];
         for (i, face) in p.faces.iter().enumerate() {
             self.face_median[i] = match measured[i] {
-                Some(_) => Some(self.face_stat.median(i)? * exposure),
+                Some(_) => Some(self.stats.face_median(i)? * exposure),
                 None => None,
             };
             self.state.face_step_with(i, &self.look, self.face_median[i], self.face_fade);
@@ -347,31 +350,20 @@ impl PostChain {
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
-        self.facetone.record(&mut cmd, self.svdlut.output(), lift, exposure);
-        let toned = self.facetone.output();
+        self.facetone.record_pre(&mut cmd, input, &self.tables, lift, exposure);
         cmd.timestamp("facetone");
-        self.luma_pct.record(&mut cmd, toned);
-        cmd.timestamp("luma_pct");
         let t = cmd.submit_wait()?;
         self.timings.facetone = t[1].1 - t[0].1;
-        self.timings.luma_pct = t[2].1 - t[1].1;
-        let b = self.state.toe_step(self.luma_pct.percentile()?);
+        let b = self.state.toe_step(self.facetone.toe_percentile()?);
+        let toned = self.facetone.output();
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
-        let toed = if ShadowToe::active(b) {
-            self.toe.record(&mut cmd, toned, b);
-            self.toe.output()
-        } else {
-            toned
-        };
-        cmd.timestamp("toe");
-        self.sharpen.record(&mut cmd, toed, p.sigma);
+        self.sharpen.record(&mut cmd, toned, b, p.sigma, out);
         cmd.timestamp("sharpen");
         let t = cmd.submit_wait()?;
-        self.timings.toe = t[1].1 - t[0].1;
-        self.timings.sharpen = t[2].1 - t[1].1;
-        Ok(self.sharpen.output())
+        self.timings.sharpen = t[1].1 - t[0].1;
+        Ok(())
     }
 
     pub fn state(&self) -> PostState {

@@ -9,7 +9,7 @@ use crate::face::{FaceTracker, SlotState};
 use crate::look::Look;
 use crate::signals;
 use anyhow::{Context, Result};
-use cv_gpu::{DecodeTimings, Decoder, Gpu, Image, Timestamps};
+use cv_gpu::{DecodeTimings, Decoder, Gpu, Image, PackOut, Timestamps};
 use cv_npu::{FACE_LUMA_LEN, Npu, Svdlut};
 use cv_post::{FACE_SLOTS, LookParams, PostChain, PostParams, PostState, PostTimings};
 use cv_pre::{PreChain, RGB224_BYTES};
@@ -107,8 +107,8 @@ pub struct Scalars {
     pub npu_ok: bool,
 }
 
-/// MJPEG -> final working image (`Rgba16f`, before the u8 clip). With `enhance = false` the decoded image is the
-/// output (the bypass).
+/// MJPEG -> the final frame packed for output (YUYV or rgb24, from the working image before its u8 clip). With
+/// `enhance = false` the decoded image is the output (the bypass).
 pub struct Pipeline {
     decoder: Decoder,
     enhance: Option<Enhance>,
@@ -148,15 +148,26 @@ impl Pipeline {
     }
 
     /// Processes one camera JPEG captured at `ts_ns` (source time, ns: the capture timestamp live, the frame index at
-    /// 30 fps offline; the face tracker's holds and the primary's 2 s run on it). The image is valid until the next call.
-    pub fn process(&mut self, gpu: &Gpu, jpeg: &[u8], ts_ns: u64) -> Result<&Image, FrameError> {
+    /// 30 fps offline; the face tracker's holds and the primary's 2 s run on it) and packs it into `out`: the
+    /// post-chain's last pass writes it, the bypass converts the decoded image. The bytes are valid until `out`'s
+    /// converter is used again.
+    pub fn process<'o>(
+        &mut self,
+        gpu: &Gpu,
+        jpeg: &[u8],
+        ts_ns: u64,
+        out: PackOut<'o>,
+    ) -> Result<&'o [u8], FrameError> {
         let img = self.decoder.decode(gpu, jpeg).map_err(|e| match gpu.is_poisoned() {
             true => FrameError::Fatal(e.context("the GPU is unusable")),
             false => FrameError::Skip(e),
         })?;
         match &mut self.enhance {
-            None => Ok(img),
-            Some(e) => e.frame(gpu, img, ts_ns).map_err(FrameError::Fatal),
+            None => out.convert(gpu, img).map_err(FrameError::Fatal),
+            Some(e) => {
+                e.frame(gpu, img, ts_ns, &out).map_err(FrameError::Fatal)?;
+                Ok(out.packed())
+            }
         }
     }
 
@@ -263,7 +274,7 @@ impl Enhance {
         })
     }
 
-    fn frame(&mut self, gpu: &Gpu, input: &Image, ts_ns: u64) -> Result<&Image> {
+    fn frame(&mut self, gpu: &Gpu, input: &Image, ts_ns: u64, out: &PackOut) -> Result<()> {
         let pre = self.pre.run(gpu, input)?;
         // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.
         self.face.tick(ts_ns, !self.npu.down);
@@ -291,7 +302,7 @@ impl Enhance {
         self.face.advance();
         let (gtab, ltab, bias) = self.svdlut.tables();
         let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95 };
-        self.post.run(gpu, pre.image, &params)
+        self.post.run_packed(gpu, pre.image, &params, out)
     }
 }
 

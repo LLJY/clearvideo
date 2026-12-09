@@ -10,7 +10,7 @@ use crate::look::Look;
 use crate::pipeline::{HEIGHT, Pipeline, WIDTH};
 use crate::stats;
 use anyhow::{Context, Result};
-use cv_gpu::{Gpu, Rgb8Out, split_mjpeg};
+use cv_gpu::{Gpu, PackOut, Rgb8Out, split_mjpeg};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -74,8 +74,8 @@ impl Offline {
         rgb: &mut impl Write,
         json: &mut impl Write,
     ) -> Result<()> {
-        let img = self.pipe.process(gpu, jpeg, frame_ns(index as u64)).map_err(|e| e.into_inner())?;
-        rgb.write_all(self.rgb.convert(gpu, img)?)?;
+        let out = PackOut::Rgb8(&mut self.rgb);
+        rgb.write_all(self.pipe.process(gpu, jpeg, frame_ns(index as u64), out).map_err(|e| e.into_inner())?)?;
         write!(json, "{{\"frame\":{index}")?;
         stats::scalars(json, &self.pipe)?;
         json.write_all(b"}\n")?;

@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The linear-luma histograms (to_lin(x) @ LUMA) the chain takes of the SVDLUT output, with the SVDLUT applied to the
+// pre-chain output here (svdlut.glsl) instead of read from an image of it: the anchor's p95 over the frame at stride 8
+// (LumaPercentile::linear, luma_pct.comp) and each face core's median (FaceStat, face_stat.comp), with their samples
+// and bins.
+
+#include "common.glsl"
+#define SVDLUT_TABLES 2
+#include "svdlut.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1, std430) buffer Hist { uint hist[HIST_BINS]; };
+
+layout(push_constant) uniform P {
+    uint w;        // the frame
+    uint h;
+    uint x0;       // the box sampled, x1 and y1 exclusive
+    uint y0;
+    uint x1;
+    uint y1;
+    uint stride;   // between samples, from (x0, y0)
+} pc;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy * pc.stride + uvec2(pc.x0, pc.y0);
+    if (p.x >= pc.x1 || p.y >= pc.y1) return;
+    ivec2 q = ivec2(p);
+    atomicAdd(hist[hist_bin(dot(to_lin(svdlut(q, imageLoad(src, q).rgb, pc.w, pc.h)), LUMA))], 1u);
+}

@@ -1,6 +1,7 @@
 #version 450
 // Rgba16f working image -> packed rgb24 bytes, the final u8 conversion: trunc(clip(x, 0, 1) * 255 + 0.5).
 // One invocation packs 4 pixels (12 bytes = 3 words); the width must be a multiple of 4.
+// cv-post's last pass packs frames itself with the same expressions (cv-post shaders/pack.glsl): change them together.
 
 layout(local_size_x = 16, local_size_y = 16) in;
 

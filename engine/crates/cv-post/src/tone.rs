@@ -1,6 +1,7 @@
 //! `FaceTone` (chains.FaceTone's image part) and `FaceStat` (its face-core median), for up to [`FACE_SLOTS`] faces.
 
 use crate::opencv::{fill_ellipse, gaussian_kernel, gaussian_ksize};
+use crate::svdlut::SvdlutTables;
 use crate::{FACE_SLOTS, LookParams, check_size, groups, put_f32, shaders};
 use anyhow::{Context, Result, ensure};
 use cv_gpu::{Bind, Buffer, Cmd, Fmt, Gpu, Hist, Image, Mem, Pipeline, Res, push_u32, spirv_words};
@@ -59,13 +60,16 @@ struct MaskSlot {
 
 /// Anchor exposure and face-only gain in linear light under a knee-0.55 shoulder, followed by chroma scaling. Every
 /// face slot has its own mask (float32, normalized by its own max) and log gain; the image gain is `exp(max over the
-/// faces of log_gain * mask)`.
+/// faces of log_gain * mask)`. The chain's pass (`record_pre`) applies the SVDLUT to its input itself and counts the
+/// toe's black-point histogram of its output; `run` is the stage alone, on the SVDLUT output.
 pub struct FaceTone {
     pipe: Pipeline,
+    pre: Pipeline,
     blur: Pipeline,
     norm: Pipeline,
     slots: [MaskSlot; FACE_SLOTS],
     out: Image,
+    toe_hist: Hist,
     w: u32,
     h: u32,
     mw: u32,
@@ -93,19 +97,12 @@ impl FaceTone {
                 key: None,
             })
         };
+        // src, dst, the four masks; the chain's pass also the SVDLUT tables and the toe's histogram.
+        let mut binds = [Bind::StorageBuffer; 8];
+        binds[..2].fill(Bind::StorageImage);
         Ok(FaceTone {
-            pipe: gpu.pipeline(
-                &spirv_words(shaders::FACETONE),
-                &[
-                    Bind::StorageImage,
-                    Bind::StorageImage,
-                    Bind::StorageBuffer,
-                    Bind::StorageBuffer,
-                    Bind::StorageBuffer,
-                    Bind::StorageBuffer,
-                ],
-                PUSH_BYTES,
-            )?,
+            pipe: gpu.pipeline(&spirv_words(shaders::FACETONE), &binds[..6], PUSH_BYTES)?,
+            pre: gpu.pipeline(&spirv_words(shaders::FACETONE_PRE), &binds, PUSH_BYTES)?,
             blur: gpu.pipeline(
                 &spirv_words(shaders::FACE_MASK_BLUR),
                 &[Bind::StorageBuffer, Bind::StorageBuffer, Bind::StorageBuffer],
@@ -114,6 +111,7 @@ impl FaceTone {
             norm: gpu.pipeline(&spirv_words(shaders::FACE_MASK_NORM), &[Bind::StorageBuffer], 4)?,
             slots: [slot()?, slot()?, slot()?, slot()?],
             out: gpu.image(w, h, Fmt::Rgba16f)?,
+            toe_hist: Hist::new(gpu)?,
             w,
             h,
             mw,
@@ -192,45 +190,67 @@ impl FaceTone {
         self.slots[build.slot].key = Some(build.key);
     }
 
-    /// Tone `input` with the masks of the last `mask_built` of the slots in `lift`: per slot the log gain to apply, None
-    /// for a slot without a face. No slot: no face lift at all.
-    pub(crate) fn record<'a>(
-        &'a self,
-        cmd: &mut Cmd<'a>,
-        input: &'a Image,
-        lift: [Option<f32>; FACE_SLOTS],
-        exposure: f32,
-    ) {
+    /// The pass's push constants for `lift` (per slot the log gain to apply, None for a slot without a face; no slot:
+    /// no face lift at all) and `exposure`.
+    fn push(&self, lift: [Option<f32>; FACE_SLOTS], exposure: f32) -> [u32; PUSH_WORDS] {
         let scale = |m: u32, n: u32| (m as f64 / n as f64) as f32;
         let active = lift.iter().enumerate().fold(0u32, |bits, (i, g)| bits | (g.is_some() as u32) << i);
         let lg = lift.map(|g| g.unwrap_or(0.0).to_bits());
+        [
+            self.w,
+            self.h,
+            self.mw,
+            self.mh,
+            lg[0],
+            lg[1],
+            lg[2],
+            lg[3],
+            scale(self.mw, self.w).to_bits(),
+            scale(self.mh, self.h).to_bits(),
+            exposure.to_bits(),
+            active,
+            self.chroma[0].to_bits(),
+            self.chroma[1].to_bits(),
+            self.chroma[2].to_bits(),
+            self.chroma[3].to_bits(),
+            self.warmth[0].to_bits(),
+            self.warmth[1].to_bits(),
+            self.warmth[2].to_bits(),
+        ]
+    }
+
+    /// The chain's pass: the SVDLUT (`tables`) of `input` (the pre-chain output), toned with the masks of the last
+    /// `mask_built` of the slots in `lift` (see `push`), and the toe's histogram of the result (`toe_percentile`).
+    pub(crate) fn record_pre<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        input: &'a Image,
+        tables: &'a SvdlutTables,
+        lift: [Option<f32>; FACE_SLOTS],
+        exposure: f32,
+    ) {
         let m = |i: usize| Res::Buffer(&self.slots[i].mask);
         cmd.dispatch(
-            &self.pipe,
-            &[Res::Image(input), Res::Image(&self.out), m(0), m(1), m(2), m(3)],
-            push_u32(&[
-                self.w,
-                self.h,
-                self.mw,
-                self.mh,
-                lg[0],
-                lg[1],
-                lg[2],
-                lg[3],
-                scale(self.mw, self.w).to_bits(),
-                scale(self.mh, self.h).to_bits(),
-                exposure.to_bits(),
-                active,
-                self.chroma[0].to_bits(),
-                self.chroma[1].to_bits(),
-                self.chroma[2].to_bits(),
-                self.chroma[3].to_bits(),
-                self.warmth[0].to_bits(),
-                self.warmth[1].to_bits(),
-                self.warmth[2].to_bits(),
-            ]),
+            &self.pre,
+            &[
+                Res::Image(input),
+                Res::Image(&self.out),
+                m(0),
+                m(1),
+                m(2),
+                m(3),
+                Res::Buffer(tables.buffer()),
+                Res::Buffer(self.toe_hist.buffer()),
+            ],
+            push_u32(&self.push(lift, exposure)),
             [groups(self.w, 16), groups(self.h, 16), 1],
         );
+    }
+
+    /// ShadowToe's black-point measurement of the last `record_pre`'s output (after the submission completed): the
+    /// 0.5th percentile of its luma at stride 8, as `LumaPercentile::run` takes it. Resets the histogram.
+    pub(crate) fn toe_percentile(&mut self) -> Result<f32> {
+        self.toe_hist.take_quantile(0.005).context("empty luma histogram")
     }
 
     /// Tone `input` (the SVDLUT output) for the face box `face` (`[x, y, w, h]`, slot 0) with `log_gain`.
@@ -251,7 +271,13 @@ impl FaceTone {
         if let Some(b) = &build {
             self.record_mask(&mut cmd, b);
         }
-        self.record(&mut cmd, input, [face.map(|_| log_gain), None, None, None], exposure);
+        let m = |i: usize| Res::Buffer(&self.slots[i].mask);
+        cmd.dispatch(
+            &self.pipe,
+            &[Res::Image(input), Res::Image(&self.out), m(0), m(1), m(2), m(3)],
+            push_u32(&self.push([face.map(|_| log_gain), None, None, None], exposure)),
+            [groups(self.w, 16), groups(self.h, 16), 1],
+        );
         cmd.submit_wait()?;
         if let Some(b) = build {
             self.mask_built(b);
@@ -264,14 +290,22 @@ impl FaceTone {
     }
 }
 
-/// The shader's push constants: 19 words.
-const PUSH_BYTES: u32 = 19 * 4;
+/// The shader's push constants.
+const PUSH_WORDS: usize = 19;
+const PUSH_BYTES: u32 = PUSH_WORDS as u32 * 4;
 
-/// The median of the linear-light luma `to_lin(x) @ LUMA` over the face core, the inner 60 %
-/// (`[fy + fh/5, fy + 4 fh/5) x [fx + fw/5, fx + 4 fw/5)`), from a GPU histogram, for each of the face slots.
+/// The face core of the box `face` (`[x, y, w, h]`) in a `w x h` frame, the inner 60 %
+/// (`[fy + fh/5, fy + 4 fh/5) x [fx + fw/5, fx + 4 fw/5)`): `[x0, y0, x1, y1]`, x1 and y1 exclusive.
+pub(crate) fn face_core(face: [u32; 4], w: u32, h: u32) -> [u32; 4] {
+    let [fx, fy, fw, fh] = face;
+    [(fx + fw / 5).min(w), (fy + fh / 5).min(h), (fx + 4 * fw / 5).min(w), (fy + 4 * fh / 5).min(h)]
+}
+
+/// The median of the linear-light luma `to_lin(x) @ LUMA` over the face core (`face_core`), from a GPU histogram: the
+/// stage the golden tests check. The chain takes it in `SvdlutStats`.
 pub struct FaceStat {
     pipe: Pipeline,
-    hist: [Hist; FACE_SLOTS],
+    hist: Hist,
     w: u32,
     h: u32,
 }
@@ -280,36 +314,25 @@ impl FaceStat {
     pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<FaceStat> {
         Ok(FaceStat {
             pipe: gpu.pipeline(&spirv_words(shaders::FACE_STAT), &[Bind::StorageImage, Bind::StorageBuffer], 16)?,
-            hist: [Hist::new(gpu)?, Hist::new(gpu)?, Hist::new(gpu)?, Hist::new(gpu)?],
+            hist: Hist::new(gpu)?,
             w,
             h,
         })
     }
 
-    pub(crate) fn record<'a>(&'a self, cmd: &mut Cmd<'a>, input: &'a Image, slot: usize, face: [u32; 4]) {
-        let [fx, fy, fw, fh] = face;
-        let (x0, x1) = ((fx + fw / 5).min(self.w), (fx + 4 * fw / 5).min(self.w));
-        let (y0, y1) = ((fy + fh / 5).min(self.h), (fy + 4 * fh / 5).min(self.h));
-        cmd.dispatch(
-            &self.pipe,
-            &[Res::Image(input), Res::Buffer(self.hist[slot].buffer())],
-            push_u32(&[x0, y0, x1, y1]),
-            [groups(x1.saturating_sub(x0).max(1), 16), groups(y1.saturating_sub(y0).max(1), 16), 1],
-        );
-    }
-
-    /// The median of the histogram `slot` recorded (after the submission completed); resets it.
-    pub(crate) fn median(&mut self, slot: usize) -> Result<f32> {
-        self.hist[slot].take_quantile(0.5).context("the face core is empty")
-    }
-
-    /// The face-core median of `input` (the SVDLUT output) for the face box `face` (`[x, y, w, h]`), slot 0.
+    /// The face-core median of `input` (the SVDLUT output) for the face box `face` (`[x, y, w, h]`).
     pub fn run(&mut self, gpu: &Gpu, input: &Image, face: [u32; 4]) -> Result<f32> {
         check_size(input, self.w, self.h)?;
         check_face(face, self.w, self.h)?;
+        let [x0, y0, x1, y1] = face_core(face, self.w, self.h);
         let mut cmd = gpu.begin()?;
-        self.record(&mut cmd, input, 0, face);
+        cmd.dispatch(
+            &self.pipe,
+            &[Res::Image(input), Res::Buffer(self.hist.buffer())],
+            push_u32(&[x0, y0, x1, y1]),
+            [groups(x1.saturating_sub(x0).max(1), 16), groups(y1.saturating_sub(y0).max(1), 16), 1],
+        );
         cmd.submit_wait()?;
-        self.median(0)
+        self.hist.take_quantile(0.5).context("the face core is empty")
     }
 }

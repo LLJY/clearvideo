@@ -1,14 +1,12 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// ShadowToe (chains.ShadowToe.__call__ after the black-point update): identity when b <= black, otherwise the toe
-// f(y) = max(y - b_eff * max(1 - y / pivot, 0)^2, 0) on luma, RGB scaled by f / y, clipped to [0, 1].
+// ShadowToe as a pass of its own (toe.glsl): the stage the golden tests check. The chain applies the toe inside
+// sharpen.glsl instead.
 
 #include "common.glsl"
+#include "toe.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
-
-const float BLACK = 0.03;
-const float PIVOT = 0.4;
 
 layout(binding = 0, rgba16f) uniform readonly image2D src;
 layout(binding = 1, rgba16f) uniform writeonly image2D dst;
@@ -17,20 +15,11 @@ layout(push_constant) uniform P {
     uint w;
     uint h;
     float b;
-    float b_eff;   // (b - black) / (1 - b / pivot)^2, from the CPU in double precision
+    float b_eff;
 } pc;
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
-
-    vec3 x = imageLoad(src, p).rgb;
-    if (pc.b <= BLACK) {
-        imageStore(dst, p, vec4(x, 1.0));
-        return;
-    }
-    float y = dot(x, LUMA);
-    float t = max(1.0 - y / PIVOT, 0.0);
-    float f = max(y - pc.b_eff * (t * t), 0.0);
-    imageStore(dst, p, px16(clamp(x * (f / max(y, 1e-4)), 0.0, 1.0)));
+    imageStore(dst, p, vec4(shadow_toe(imageLoad(src, p).rgb, pc.b, pc.b_eff), 1.0));
 }

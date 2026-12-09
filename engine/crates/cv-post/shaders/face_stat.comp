@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// FaceStat: histogram of the linear-light luma (to_lin(x) @ LUMA) over the face core, for its median.
+// FaceStat: histogram of the linear-light luma (to_lin(x) @ LUMA) over the face core, for its median. The stage the
+// golden tests check; the chain counts it in svdlut_hist.comp.
 
 #include "common.glsl"
 

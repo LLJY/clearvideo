@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// ShadowToe + Sharpen (sharpen.glsl) writing YUYV words into YuyvOut's buffer (the loopback frame).
+
+#define OUT_YUYV
+#include "sharpen.glsl"

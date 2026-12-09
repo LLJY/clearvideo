@@ -1,6 +1,7 @@
 #version 450
 // Rgba16f working image -> packed YUYV 4:2:2 (bytes Y0 U Y1 V), BT.601 limited range (Y 16..235, C 16..240).
 // RGB is clamped to [0,1]; the two pixels of a pair contribute their mean chroma.
+// cv-post's last pass packs frames itself with the same expressions (cv-post shaders/pack.glsl): change them together.
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
