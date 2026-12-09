@@ -6,16 +6,19 @@ Firefox, Chrome and OBS.** ClearVideo runs its neural networks on the AMD XDNA2 
 image processing on the Radeon iGPU with Vulkan, so a 1080p30 call uses about 6 % of one CPU core.
 
 It is built for laptop webcams that look bad in normal rooms: dim, grainy faces, blown-out walls and windows, washed
-out colour. Think of it as a Linux alternative to macOS Studio Light and the Mac camera's image processing, without
-background blur or replacement.
+out colour. Think of it as a Linux alternative to macOS Studio Light and the Mac camera's image processing, background
+blur and replacement included.
 
 - **Virtual camera "ClearVideo"** through v4l2loopback: pick it in any app like a normal webcam.
 - **Low-light face lighting:** every face in the frame (up to four) is brightened on its own, while bright walls and
   windows are held back.
 - **Temporal denoising:** motion-compensated, adapts to the measured camera noise, no ghosting on movement.
 - **Learned tone and colour:** SVDLUT, a portrait-retouching model, predicts a colour transform every frame.
-- **On the NPU:** ResNet-18 (tone) and YuNet (face detection), int8, sharing the NPU with other apps.
-- **Tray app** with live controls for room brightness, face brightness, colour, warmth, sharpness and noise reduction.
+- **On the NPU:** ResNet-18 (tone) and YuNet (face detection), int8, and a person segmentation network for the
+  background, sharing the NPU with other apps.
+- **Background blur or replacement:** blur the room behind you, or put a picture of your choice there.
+- **Tray app** with live controls for room brightness, face brightness, colour, warmth, sharpness, noise reduction
+  and the background.
 - **Private and local:** nothing leaves the machine. The camera (and its LED) is on only while an app uses ClearVideo.
 - **0 % CPU when idle:** event-driven, no polling.
 
@@ -112,7 +115,8 @@ as root.
 ## Tray and tuning
 
 The tray icon (`clearvideo-tray`, started at login) shows the service state (streaming, idle, stopped or an error),
-turns the service on and off, and changes the look live, without reopening the camera:
+turns the service on and off, and changes the look and the [background](#background) live, without reopening the
+camera:
 
 | Menu | Steps (the middle one is the default) |
 |---|---|
@@ -137,6 +141,48 @@ denoise = 0    # Noise reduction
 ```
 
 After editing it by hand, apply it with `systemctl --user reload clearvideo`.
+
+## Background
+
+The tray's **Background** menu blurs the room behind you or replaces it with a picture. A person segmentation network
+on the NPU finds you in each frame; like everything else, it stays on the machine.
+
+| Menu | Choices (the default in bold) |
+|---|---|
+| Mode | **Off** · Blur · Image |
+| Blur strength | Lightest · Light · **Default** · Strong · Strongest |
+| Quality | **Full (30 fps)** · Light (15 fps, less power) |
+| Choose image… | a picture from your files; the five most recent ones are listed below it |
+
+- **Off** is the enhanced camera alone: segmentation does not run.
+- **Blur** blurs everything but you. **Image** puts you in front of the picture you chose. If that picture cannot be
+  loaded, ClearVideo blurs the background instead, at the chosen strength.
+- **Quality:** *Full* finds you in every frame, *Light* in every second one. Light uses less power, but follows fast
+  movement less closely.
+- While Blur or Image is on, your room is never shown. Until ClearVideo has found you (as the camera starts, or while
+  the NPU recovers from an error), the whole frame counts as background.
+- Background needs an NPU build that includes segmentation (`./build-npu.sh` of this version). If the running engine
+  cannot do it, the menu says why and greys out everything but Off.
+
+**Pictures.** *Choose image…* reads JPEG, PNG, WebP, AVIF, HEIC/HEIF (iPhone photos), GIF (the first frame), BMP,
+TIFF, JPEG XL and SVG. The tray turns the picture upright (its EXIF orientation), converts its colours to sRGB (phone
+photos are often Display P3), fills transparent areas with white, and scales it to fill 1920×1080, cropping what sticks
+out evenly on both sides. The result is saved in `~/.local/share/clearvideo/backgrounds/` (8 MB per picture; the five
+most recently used are kept). HDR pictures (PQ or HLG) are not supported: export an SDR copy.
+Of a HEIF file with several images, the first is used. A picture that cannot be read gives a message that says why,
+or which package to install.
+
+The tray saves the background in `look.toml` too, once you have changed it:
+
+```toml
+background = "off"       # "off", "blur" or "image"
+blur = 0                 # strength, a step from -2 (lightest) to 2 (strongest)
+background_image = ""    # the converted picture: an absolute path to a .cvbg file
+segmentation = "full"    # Quality: "full" (30 fps) or "light" (15 fps)
+```
+
+To convert a picture by hand: `python3 /usr/lib/clearvideo/cvbg.py PICTURE` (`tray/cvbg.py` in a checkout) prints the
+path of its `.cvbg`; `--formats` lists the formats this machine can read and the program each one uses.
 
 ## Configuration
 
@@ -167,6 +213,8 @@ camera stream, which `offline` replays through the same pipeline. Logs: `journal
 - **No "ClearVideo" camera in apps:** run `sudo engine/setup/loopback/install.sh` and check
   `cat /sys/class/video4linux/video42/name`. The device only appears to apps while the service runs.
 - **The camera LED stays on:** some app still has the ClearVideo camera open.
+- **Background greyed out, "Unavailable: …":** the engine's NPU build has no segmentation; run `./build-npu.sh`
+  again, then `systemctl --user restart clearvideo`.
 
 ## Development
 
@@ -175,7 +223,7 @@ engine/      Rust workspace: clearvideo (CLI, run loop, tray contract), cv-camer
              cv-pre / cv-post (Vulkan compute shaders), cv-npu (NPU shim + SVDLUT heads), cv-output (v4l2loopback)
 npu/         IRON NPU design (ResNet-18 + YuNet), AIE kernels, integer oracle, host shim, NPU tests
 bench/       Python prototype of the whole chain (chains.py), model ports, golden fixtures, tuning tools
-tray/        GTK3 tray app and its tests
+tray/        GTK3 tray app, its background picture converter (cvbg.py) and their tests
 ```
 
 The Python prototype in `bench/chains.py` defines the image processing; the engine reproduces it stage by stage and
