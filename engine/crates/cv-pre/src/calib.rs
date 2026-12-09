@@ -1,6 +1,8 @@
 //! CPU side of the calibration (`AdaptiveDenoise._calibrate`): per-band robust statistics from the `BandStats`
 //! histograms, and the NLF / rejection-scale update.
 
+use std::sync::LazyLock;
+
 /// Histogram layout shared with `shaders/bs_hist.comp`: per band, `DY_BINS` bins of `dy_in = y - warped_y` uniform in
 /// `asinh(v / HIST_E)` over `[-u_max, u_max]`, then per band `D_BINS` bins of `d` over `[0, u_max]`, where
 /// `u_max = asinh(HIST_RANGE / HIST_E)`. Bins are 5e-7 wide at zero and 0.44 % of the value from ~1e-3 on, so the
@@ -19,6 +21,23 @@ pub(crate) fn u_max() -> f64 {
     (HIST_RANGE / HIST_E).asinh()
 }
 
+/// `(u0, du)` of the dy and the d histograms: bin i spans `HIST_E * sinh(u0 + [i, i + 1] * du)`.
+fn axes() -> ((f64, f64), (f64, f64)) {
+    let um = u_max();
+    ((-um, 2.0 * um / DY_BINS as f64), (0.0, um / D_BINS as f64))
+}
+
+/// The bin edges of the dy and the d histograms, computed once: the statistics look them up between pre submissions
+/// A and B, on the frame's critical path.
+static EDGES: LazyLock<([f64; DY_BINS + 1], [f64; D_BINS + 1])> = LazyLock::new(|| {
+    let (dy, d) = axes();
+    (edges(dy), edges(d))
+});
+
+fn edges<const N: usize>((u0, du): (f64, f64)) -> [f64; N] {
+    std::array::from_fn(|i| HIST_E * (u0 + i as f64 * du).sinh())
+}
+
 /// The calibration statistics of one luma band.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BandResult {
@@ -30,12 +49,14 @@ pub struct BandResult {
     pub dmed: f64,
 }
 
-/// One histogram with `asinh` bins: counts, their prefix sums and the bin edges' mapping. The `c` values of a bin
-/// are taken as evenly spread over it, the j-th at fraction `(j + 0.5) / c` of its width, so every order statistic
-/// has a value.
+/// One histogram with `asinh` bins: counts, their prefix sums, the bin edges and their mapping. The `c` values of a
+/// bin are taken as evenly spread over it, the j-th at fraction `(j + 0.5) / c` of its width, so every order
+/// statistic has a value.
 struct Hist<'a> {
     counts: &'a [[u8; 4]],
     prefix: &'a [u64],
+    /// `edges[i]`: the lower edge of bin i, `HIST_E * sinh(u0 + i * du)`; one more than the bins.
+    edges: &'a [f64],
     u0: f64,
     du: f64,
 }
@@ -46,7 +67,7 @@ impl Hist<'_> {
     }
 
     fn edge(&self, i: usize) -> f64 {
-        HIST_E * (self.u0 + i as f64 * self.du).sinh()
+        self.edges[i]
     }
 
     fn total(&self) -> u64 {
@@ -116,14 +137,15 @@ pub fn band_results(hist: &[u8]) -> [BandResult; 8] {
     assert!(hist.len() >= HIST_BYTES, "band histogram readback is {} bytes, expected {HIST_BYTES}", hist.len());
     let words = hist.as_chunks::<4>().0;
     let (dy_all, d_all) = words[..8 * (DY_BINS + D_BINS)].split_at(8 * DY_BINS);
-    let um = u_max();
+    let ((dy_u0, dy_du), (d_u0, d_du)) = axes();
+    let (dy_edges, d_edges) = &*EDGES;
     let mut prefix_dy = [0u64; DY_BINS + 1];
     let mut prefix_d = [0u64; D_BINS + 1];
     let mut out = [BandResult { count: 0, s: f64::NAN, dmed: f64::NAN }; 8];
     for (b, r) in out.iter_mut().enumerate() {
         let dy_counts = &dy_all[b * DY_BINS..(b + 1) * DY_BINS];
         prefix_sums(dy_counts, &mut prefix_dy);
-        let dy = Hist { counts: dy_counts, prefix: &prefix_dy, u0: -um, du: 2.0 * um / DY_BINS as f64 };
+        let dy = Hist { counts: dy_counts, prefix: &prefix_dy, edges: dy_edges, u0: dy_u0, du: dy_du };
         r.count = dy.total() as u32;
         if r.count < MIN_FLAT {
             continue;
@@ -133,7 +155,7 @@ pub fn band_results(hist: &[u8]) -> [BandResult; 8] {
 
         let d_counts = &d_all[b * D_BINS..(b + 1) * D_BINS];
         prefix_sums(d_counts, &mut prefix_d);
-        let d = Hist { counts: d_counts, prefix: &prefix_d, u0: 0.0, du: um / D_BINS as f64 };
+        let d = Hist { counts: d_counts, prefix: &prefix_d, edges: d_edges, u0: d_u0, du: d_du };
         r.dmed = d.median();
     }
     out
