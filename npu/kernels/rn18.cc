@@ -22,8 +22,12 @@
 //                  7x7/2 stem is a 7-row x 4-pair stride-(2,1) convolution over pairs: pair 8 pb + kq is a shuffle
 //                  of two aligned V)
 //            MAXP  [slot][2 blocks][2][Wk+1][8]  this core's two channel blocks, even then odd padded columns
-//   SKIP   [row][block][Wk][8] the residual operand of this core's blocks (u8 or s8)
+//          A 3x3 layer's column reads its input rows once: a pass after the first carries the rows it shares with
+//          the previous one over to its first slots (F_CARRY rows from slot F_CFROM).
 //   STAGE  [row][block][Wk][8] the requantized outputs (u8, s8 for a downsample)
+//   KEEP   [row][block][Wk][8] at the top of the arena: the output of a layer that is a later layer's residual,
+//          kept for the column's whole band through the layers in between. The residual's consumer reads it as
+//          its SKIP operand and overwrites it in place as its STAGE (F_SKIP_OFF, F_STAGE_OFF point into it).
 //   PART   [tile][64] int32 sums carried across input-channel chunks (one block at a time); one group's sums when
 //          a block has a single chunk
 //   FEAT   int32 [blocks][8] the global average pool sums of the last layer (fused into its epilogue)
@@ -41,13 +45,13 @@
 namespace {
 
 enum Field {
-  F_KIND, F_NACT, F_NW, F_NOUT, F_NIN, F_R, F_SLOT0, F_WIN, F_WK, F_WOUT,
+  F_KIND, F_NACT, F_NW, F_NOUT, F_R, F_SLOT0, F_WIN, F_WK, F_WOUT,
   F_ICB, F_NBC, F_BLK0, F_NCHUNK, F_ICBC, F_SHIFT, F_SKIPM, F_FLAGS, F_IN_OFF, F_IN_ROW,
-  F_SKIP_OFF, F_STAGE_OFF, F_PART_OFF, F_ZERO, F_FEAT_OFF, F_IBS, F_ROWSTEP, F_NROWS, F_PB, F_LEAD,
+  F_SKIP_OFF, F_STAGE_OFF, F_PART_OFF, F_ZERO, F_FEAT_OFF, F_IBS, F_ROWSTEP, F_NROWS, F_PB, F_LEAD, F_CARRY, F_CFROM,
   E = 32
 };
 enum Kind { STEM = 0, MAXP = 1, C3S1 = 2, C3S2 = 3, C1S2 = 4 };
-enum Flag { FL_OUT_S8 = 1, FL_SKIP = 2, FL_SKIP_S8 = 4, FL_AVG = 8, FL_AVG_FIRST = 16 };
+enum Flag { FL_OUT_S8 = 1, FL_SKIP = 2, FL_SKIP_S8 = 4, FL_AVG = 8, FL_AVG_FIRST = 16, FL_KEEP = 32 };
 
 constexpr int SLOT_W = 4608;   // weight bytes of a slot; bias[8], mult[8] follow
 constexpr int STEM_LEAD = 16;  // bytes before pixel 0 of a stem row
@@ -199,10 +203,11 @@ static inline aie::vector<TOut, 64> requant(v64i32 acc, v64i32 bias, v64i32 mult
   return aie::concat(p0.template to_vector<TOut>(shift), p1.template to_vector<TOut>(shift));
 }
 
-// The four accumulators of a group: the sums of the previous input-channel chunks, or zero.
+// The G accumulators of a group: the sums of the previous input-channel chunks, or zero.
+template <int G = 4>
 static inline void acc_init(MMUL *acc, const int32_t *sums, bool from) {
   AIE_LOOP_UNROLL_FULL
-  for (int n = 0; n < 4; n++) {
+  for (int n = 0; n < G; n++) {
     if (from) {
       aie::accum<acc32, 64> c;
       c.from_vector(aie::load_v<64>(sums + n * 64), 0);
@@ -213,19 +218,20 @@ static inline void acc_init(MMUL *acc, const int32_t *sums, bool from) {
   }
 }
 
+template <int G = 4>
 static inline void acc_store(const MMUL *acc, int32_t *sums) {
   AIE_LOOP_UNROLL_FULL
-  for (int n = 0; n < 4; n++)
+  for (int n = 0; n < G; n++)
     aie::store_v(sums + n * 64, acc[n].template to_vector<int32>(0));
 }
 
-// 3x3 convolution of four tiles over one weight slot's C3_ICBC input blocks. b[n]: tile n's V of tap row dy = 0 in
+// 3x3 convolution of G tiles over one weight slot's C3_ICBC input blocks. b[n]: tile n's V of tap row dy = 0 in
 // the chunk's first block; ibs: bytes between blocks; rb: bytes between input rows; op: bytes from E to O (stride 2).
-template <int STRIDE>
+template <int STRIDE, int G>
 static void conv3(const uint8_t *const *b, const int8_t *__restrict w, int ibs, int rb, int op, int32_t *sums,
                   bool from) {
-  MMUL acc[4];
-  acc_init(acc, sums, from);
+  MMUL acc[G];
+  acc_init<G>(acc, sums, from);
   AIE_LOOP_NO_UNROLL
   for (int ib = 0; ib < C3_ICBC; ib++) {
     const int8_t *wi = w + ib * 9 * V;
@@ -234,7 +240,7 @@ static void conv3(const uint8_t *const *b, const int8_t *__restrict w, int ibs, 
       const v64i8 w0 = aie::load_v<64>(wi + (3 * dy) * V), w1 = aie::load_v<64>(wi + (3 * dy + 1) * V),
                   w2 = aie::load_v<64>(wi + (3 * dy + 2) * V);
       AIE_LOOP_UNROLL_FULL
-      for (int n = 0; n < 4; n++) {
+      for (int n = 0; n < G; n++) {
         const uint8_t *p = b[n] + ib * ibs + dy * rb;
         const v64u8 m = aie::load_v<64>(p);
         v64u8 x0, x2;
@@ -251,7 +257,7 @@ static void conv3(const uint8_t *const *b, const int8_t *__restrict w, int ibs, 
       }
     }
   }
-  acc_store(acc, sums);
+  acc_store<G>(acc, sums);
 }
 
 // 1x1 convolution of four tiles over icbc input blocks.
@@ -291,17 +297,17 @@ static void stem(const uint8_t *const *b, const int8_t *__restrict w, int rb, in
   acc_store(acc, sums);
 }
 
-// Requantizes the group's four tiles (rows ty, pixel blocks tp) of block bl into the stage rows. A repeat of the
-// pass's last tile stores that tile's value again.
+// Requantizes the group's first nv tiles (rows ty, pixel blocks tp) of block bl into the stage rows (the repeats of
+// the pass's last tile are dropped: with a kept residual the stage overwrites the skip operand in place).
 template <typename TOut, int SK>
 __attribute__((noinline)) void requant_group(const int32_t *t, uint8_t *ar, const int32_t *sums, const int32_t *aux,
-                                             int bl, const int *ty, const int *tp) {
+                                             int bl, const int *ty, const int *tp, int nv) {
   const v64i32 bias = rep8(aux), mult = rep8(aux + 8);
   const int sh = t[F_SHIFT], skm = t[F_SKIPM], nbc = t[F_NBC], wk = t[F_WK];
   uint8_t *stage = ar + t[F_STAGE_OFF];
   const uint8_t *skip = ar + t[F_SKIP_OFF];
   AIE_LOOP_NO_UNROLL
-  for (int n = 0; n < 4; n++) {
+  for (int n = 0; n < nv; n++) {
     const int idx = ((ty[n] * nbc + bl) * wk + tp[n] * 8) * 8;
     aie::store_v((TOut *)(stage + idx),
                  requant<TOut, SK>(aie::load_v<64>(sums + n * 64), bias, mult, sh, skip + idx, skm));
@@ -313,13 +319,13 @@ static void finish(const int32_t *t, uint8_t *ar, const int32_t *sums, const int
                    const int *tp, int nv) {
   const int fl = t[F_FLAGS];
   if (fl & FL_OUT_S8)
-    requant_group<int8, 0>(t, ar, sums, aux, bl, ty, tp);
+    requant_group<int8, 0>(t, ar, sums, aux, bl, ty, tp, nv);
   else if (!(fl & FL_SKIP))
-    requant_group<uint8, 0>(t, ar, sums, aux, bl, ty, tp);
+    requant_group<uint8, 0>(t, ar, sums, aux, bl, ty, tp, nv);
   else if (fl & FL_SKIP_S8)
-    requant_group<uint8, 2>(t, ar, sums, aux, bl, ty, tp);
+    requant_group<uint8, 2>(t, ar, sums, aux, bl, ty, tp, nv);
   else
-    requant_group<uint8, 1>(t, ar, sums, aux, bl, ty, tp);
+    requant_group<uint8, 1>(t, ar, sums, aux, bl, ty, tp, nv);
   if (!(fl & FL_AVG))
     return;
   int32_t *feat = (int32_t *)(ar + t[F_FEAT_OFF]) + bl * 8;
@@ -342,7 +348,9 @@ static void conv_slot(const int32_t *t, uint8_t *ar, const int8_t *w, int bl, in
   int32_t *part = (int32_t *)(ar + t[F_PART_OFF]);
   const int32_t *aux = (const int32_t *)(w + SLOT_W);
   int y = 0, pb = 0;
-  for (int t0 = 0; t0 < ntile; t0 += 4) {
+  for (int t0 = 0; t0 < ntile;) {
+    // four tiles a group; a 3x3 stride-1 pass's last one or two tiles run as a group of two
+    const int g = kind == C3S1 && ntile - t0 <= 2 ? 2 : 4;
     const uint8_t *b[4];
     int ty[4], tp[4];
     AIE_LOOP_UNROLL_FULL
@@ -350,10 +358,14 @@ static void conv_slot(const int32_t *t, uint8_t *ar, const int8_t *w, int bl, in
       ty[n] = y;
       tp[n] = pb;
       b[n] = in + y * ystep + pb * V;
-      if (t0 + n + 1 < ntile && ++pb == pbn) {
+      if (n + 1 < g && t0 + n + 1 < ntile && ++pb == pbn) {
         pb = 0;
         y++;
       }
+    }
+    if (t0 + g < ntile && ++pb == pbn) { // the next group's first tile
+      pb = 0;
+      y++;
     }
     int32_t *sums = nchunk > 1 ? part + t0 * 64 : part;
     switch (kind) {
@@ -361,23 +373,29 @@ static void conv_slot(const int32_t *t, uint8_t *ar, const int8_t *w, int bl, in
       stem(b, w, rb, sums);
       break;
     case C3S1:
-      conv3<1>(b, w, ibs, rb, 0, sums, from);
+      if (g == 2)
+        conv3<1, 2>(b, w, ibs, rb, 0, sums, from);
+      else
+        conv3<1, 4>(b, w, ibs, rb, 0, sums, from);
       break;
     case C3S2:
-      conv3<2>(b, w, ibs, rb, pbn * V, sums, from);
+      conv3<2, 4>(b, w, ibs, rb, pbn * V, sums, from);
       break;
     default: // C1S2
       conv1(b, w, t[F_ICBC], ibs, sums);
       break;
     }
     if (last)
-      finish(t, ar, sums, aux, bl, ty, tp, ntile - t0 < 4 ? ntile - t0 : 4);
+      finish(t, ar, sums, aux, bl, ty, tp, ntile - t0 < g ? ntile - t0 : g);
+    t0 += g;
   }
 }
 
-static void maxpool_row(const int32_t *t, const uint8_t *ar, uint8_t *out, int r) {
+// Output row r of the max pool into out, and (FL_KEEP) into its keep row, the next layers' residual.
+static void maxpool_row(const int32_t *t, uint8_t *ar, uint8_t *out, int r) {
   const int wk = t[F_WK], in_row = t[F_IN_ROW], ibs = t[F_IBS];
   const uint8_t *in = ar + t[F_IN_OFF] + 2 * r * in_row;
+  uint8_t *keep = t[F_FLAGS] & FL_KEEP ? ar + t[F_STAGE_OFF] + r * 2 * wk * 8 : out;
   for (int bl = 0; bl < 2; bl++)
     for (int pb = 0; pb < (wk >> 3); pb++) {
       v64u8 m = aie::zeros<uint8, 64>();
@@ -386,7 +404,20 @@ static void maxpool_row(const int32_t *t, const uint8_t *ar, uint8_t *out, int r
           m = aie::max(m, aie::load_unaligned_v<64>(
                               in + dy * in_row + bl * ibs + (dx & 1) * (wk + 1) * 8 + (pb * 8 + (dx >> 1)) * 8, 8));
       aie::store_v(out + (bl * wk + pb * 8) * 8, m);
+      aie::store_v(keep + (bl * wk + pb * 8) * 8, m);
     }
+}
+
+// A 3x3 layer's pass after the first: the input rows it shares with the previous pass (`carry` of them, from slot
+// `from`) move to slots 0.. of every block's plane, and the rest of each plane is zeroed for the new rows.
+static void carry_rows(const int32_t *t, uint8_t *in) {
+  const int ibs = t[F_IBS], rb = t[F_IN_ROW], lead = t[F_LEAD], carry = t[F_CARRY], from = t[F_CFROM];
+  for (int ib = 0; ib < t[F_ICB]; ib++) {
+    uint8_t *pl = in + ib * ibs + lead;
+    for (int i = 0; i < carry * rb; i += V)
+      aie::store_v(pl + i, aie::load_v<64>(pl + from * rb + i));
+    zero64(pl + carry * rb, ibs - lead - carry * rb);
+  }
 }
 
 // one input row of the max pool's blocks: padded column x+1 holds pixel x, even padded columns first
@@ -399,7 +430,7 @@ static inline void put_s2(uint8_t *d, const uint8_t *s, int win, int wk) {
 // sums: the core timer at the start of the first and the end of the last call of each phase (activation, weight,
 // output), and at the start of the last weight call (its duration times the slot count is the convolution's busy
 // time). Reading the timer costs hundreds of cycles, so only those calls read it. rn_prof emits a dispatch's records.
-enum Prof { P_A0, P_A1, P_W0, P_WL, P_W1, P_O0, P_O1, P_N = 8 };
+enum Prof { P_A0, P_A1, P_W0, P_WL, P_W1, P_O0, P_O1, P_N };
 static inline int32_t cycles() { return read_tm(0x340F8); } // the core module's Timer_Low
 static inline int32_t *prof_rec(const uint8_t *ar, const int32_t *tab, int op) {
   return (int32_t *)(ar + tab[F_FEAT_OFF] + 512) + op * P_N;
@@ -432,22 +463,20 @@ struct ProfScope {
 
 extern "C" {
 
-// Activation object `s` of op `op`: input rows, else a residual row.
+// Activation object `s` of op `op`: input rows.
 void rn_act(const uint8_t *__restrict obj, uint8_t *__restrict ar, const int32_t *__restrict tab, int32_t op, int32_t s) {
   PROFILE(F_NACT, P_A0, -1, P_A1);
   const int32_t *t = tab + op * E;
   const int kind = t[F_KIND], ibs = t[F_IBS], in_row = t[F_IN_ROW], wk = t[F_WK], win = t[F_WIN];
+  uint8_t *in = ar + t[F_IN_OFF];
   if (s == 0) {
-    zero64(ar + t[F_IN_OFF], t[F_ZERO]);
+    if (t[F_CARRY])
+      carry_rows(t, in);
+    else
+      zero64(in, t[F_ZERO]);
     if (t[F_FLAGS] & FL_AVG_FIRST)
       zero64(ar + t[F_FEAT_OFF], t[F_NBC] * 32);
   }
-  if (s >= t[F_NIN]) { // residual row of this core's blocks
-    const int r = s - t[F_NIN], nbc = t[F_NBC], wo = t[F_WOUT];
-    put_blocks(ar + t[F_SKIP_OFF] + r * nbc * wk * 8, wk * 8, obj + t[F_BLK0] * wo * 8, wo * 8, nbc, wo);
-    return;
-  }
-  uint8_t *in = ar + t[F_IN_OFF];
   switch (kind) {
   case STEM: { // 4 RGBX rows an object
     const int n = t[F_NROWS] - 4 * s;
@@ -490,8 +519,8 @@ void rn_w(const uint8_t *__restrict obj, uint8_t *__restrict ar, const int32_t *
 }
 
 // Output object `s` of op `op`: one output row of this core's blocks (the stem: one block's row; the last layer:
-// its average-pool sums).
-void rn_out(uint8_t *__restrict obj, const uint8_t *__restrict ar, const int32_t *__restrict tab, int32_t op, int32_t s) {
+// its average-pool sums). The max pool computes its row here (and keeps it for the residual).
+void rn_out(uint8_t *__restrict obj, uint8_t *__restrict ar, const int32_t *__restrict tab, int32_t op, int32_t s) {
   PROFILE(F_NOUT, P_O0, -1, P_O1);
   const int32_t *t = tab + op * E;
   const int kind = t[F_KIND], wk = t[F_WK], wo = t[F_WOUT], nbc = t[F_NBC];

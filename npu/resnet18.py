@@ -13,16 +13,20 @@ Mapping (layer-sequential, every layer on all 20 cores):
 * Activations live in DDR (argument S) between layers, row-major blocked: row y of a tensor is [C/8][W][8] bytes,
   so one stage-1..4 row is 3584 bytes, and the four cores of a column together emit exactly one row (896 bytes each).
   The network input X is RGBX: the host copies rgb224 into it with a zero fourth byte per pixel (896 bytes a row).
+  Residuals do not: the layer whose output is a later layer's residual keeps its rows of the column's band (its
+  core's blocks) in a keep region at the top of the core's arena, and the residual's consumer overwrites it in place
+  with its own output (`keep_out`, `keep_src`; a residual never crosses the dispatch boundary).
 * Streams (one ObjectFifo each, slots of fixed size):
-    A_c   shim c -> the 4 cores of column c (broadcast): the column's input rows and residual rows, 3584 B each
+    A_c   shim c -> the 4 cores of column c (broadcast): the column's input rows, 3584 B each
     W_j   shim j -> core j of every column (broadcast across columns): core group j's weight slots, 4672 B each:
           one output block x one input-channel chunk of 64 (a whole 1x1 or stem block), then bias[8], mult[8]
     O_c   the 4 cores of column c -> memtile c (join) -> shim c: one output row (or the pooled sums) per object
-  The weights are read from DDR once per pass of a layer (the stream bound is ~34 GB/s over the four W channels,
-  measured), activations once plus the 3x3 halo.
-* A layer runs in passes: a pass is the band of output rows whose padded input rows, residual rows and outputs fit
-  the core's arena; all columns run the same number of passes. One TaskGroup per layer: its drains land in S before
-  the next layer's fills read them.
+  The weights are read from DDR once per pass of a layer, one task per core group and layer (the weight stream
+  bounds layer 4, see `test_resnet18.py profile`); a 3x3 layer's column reads its input rows once: the cores carry
+  the rows two passes share over in the arena (`carry`, `pass_input`).
+* A layer runs in passes: a pass is the band of output rows whose padded input rows and outputs fit the core's arena
+  beside the keep region; all columns run the same number of passes. One TaskGroup per layer: its drains land in S
+  before the next layer's fills read them.
 * Two dispatches a frame (design.py entries backbone_a, backbone_b): the stem to SPLIT_AFTER, then the rest, so no
   single dispatch holds the array for the whole network. Nothing but S crosses between them. Each dispatch opens
   with a control object on every column's A stream (from W, see `op_ranges`) naming the op range the cores run, so a
@@ -63,7 +67,7 @@ ACT = 3584                   # activation object: one stage-1..4 row
 SLOT_W = 4608                # weight bytes of a slot
 SLOT = SLOT_W + 64           # + bias[8], mult[8]
 OUT = 896                    # one core's share of an output row
-PROF_REC = 8                 # int32 per op of a profile record (rn18.cc `Prof`)
+PROF_REC = 7                 # int32 per op of a profile record (rn18.cc `Prof`)
 PROF_BYTES = len(COLS) * NJ * OUT   # one dispatch's profile records: [column][core][OUT bytes]
 E = 32                       # int32 fields per op (rn18.cc `Field`)
 ARENA = 36864                # arena bytes per core (rn18.cc's regions)
@@ -74,9 +78,9 @@ X_BYTES = IN_W * X_ROW + ACT
 STEM_LEAD = 16               # bytes before pixel 0 of a stem row in the arena (rn18.cc): pair q at byte 8q
 STEM_ROW = 960               # bytes of a stem row: STEM_LEAD + X_ROW + zeros, up to the vector of pairs 112-119
 STEM, MAXP, C3S1, C3S2, C1S2 = range(5)
-FL_OUT_S8, FL_SKIP, FL_SKIP_S8, FL_AVG, FL_AVG_FIRST = 1, 2, 4, 8, 16
-FIELDS = ("KIND NACT NW NOUT NIN R SLOT0 WIN WK WOUT ICB NBC BLK0 NCHUNK ICBC SHIFT SKIPM FLAGS IN_OFF IN_ROW "
-          "SKIP_OFF STAGE_OFF PART_OFF ZERO FEAT_OFF IBS ROWSTEP NROWS PB LEAD").split()
+FL_OUT_S8, FL_SKIP, FL_SKIP_S8, FL_AVG, FL_AVG_FIRST, FL_KEEP = 1, 2, 4, 8, 16, 32
+FIELDS = ("KIND NACT NW NOUT R SLOT0 WIN WK WOUT ICB NBC BLK0 NCHUNK ICBC SHIFT SKIPM FLAGS IN_OFF IN_ROW "
+          "SKIP_OFF STAGE_OFF PART_OFF ZERO FEAT_OFF IBS ROWSTEP NROWS PB LEAD CARRY CFROM").split()
 F = {n: i for i, n in enumerate(FIELDS)}
 SPLIT_AFTER = "layer2.1.conv2"   # the last layer of backbone_a (balances the two dispatches, measured)
 
@@ -132,8 +136,13 @@ class Layer:
     rows: list[tuple[int, int]] = field(default_factory=list)    # per column: output rows [a, b)
     npass: int = 1
     passes: list[list[tuple[int, int]]] = field(default_factory=list)  # per column: per pass [y0, y1)
+    r: int = 0               # output rows of the arena geometry every pass uses (the longest pass)
     avg: bool = False
     wbase: int = 0           # byte offset of the layer's slots in W
+    keep_out: bool = False   # its output stays in the arena's keep region (a later layer's residual)
+    keep_src: bool = False   # its residual is the keep region (overwritten in place with its output)
+    keep_res: int = 0        # bytes the keep region takes at the top of the arena while this layer runs
+    keep_off: int = 0        # arena offset of the keep region this layer writes or reads
 
     @property
     def name(self) -> str:
@@ -203,6 +212,30 @@ class Layer:
         rows of even pixels (downsample), else one row."""
         return {STEM: cdiv(nrows, 4), MAXP: 2 * nrows, C1S2: cdiv(nrows, 2)}.get(self.kind, nrows)
 
+    def carry(self) -> int:
+        """C3S1, C3S2: the input rows a pass shares with the next one, which the core carries over in the arena."""
+        return {C3S1: 2, C3S2: 1}.get(self.kind, 0)
+
+    def pass_input(self, col: int, p: int) -> tuple[int, int, int, int]:
+        """Pass p of column col: (arena slot of its first new input row, its new input rows, the rows carried over
+        from the previous pass to slots 0.., the previous pass's slot of the first of them)."""
+        y0, y1 = self.passes[col][p]
+        if p == 0 or not self.carry():
+            _, nrows, _, slot0 = self.in_rows(y0, y1 - y0)
+            return slot0, nrows, 0, 0
+        py0, py1 = self.passes[col][p - 1]
+        if self.kind == C3S1:   # slot k holds row y0 - 1 + k
+            return 2, min(y1 + 1, self.src.h) - (y0 + 1), 2, py1 - py0
+        return 1, 2 * (y1 - y0), 1, 2 * (py1 - py0)   # C3S2: slot k holds row 2 y0 - 1 + k
+
+    def col_input(self, col: int) -> tuple[int, int]:
+        """C3S1, C3S2: (first, count) of the input rows column col reads, every pass's new rows in order."""
+        y0, y1 = self.passes[col][0]
+        first = self.in_rows(y0, y1 - y0)[0]
+        n = sum(self.pass_input(col, p)[1] for p in range(self.npass))
+        assert first + n == (min(self.rows[col][1] + 1, self.src.h) if self.kind == C3S1 else 2 * self.rows[col][1])
+        return first, n
+
     def regions(self, r: int) -> dict[str, int]:
         """Arena offsets of a pass of r rows; 'end' is the bytes used."""
         off, reg = 0, {}
@@ -213,9 +246,8 @@ class Layer:
             off += ceil64(n)
 
         take("in", self.in_bytes(r))
-        tile_bytes = r * self.nbc * self.wk * 8
-        take("skip", tile_bytes if self.skip is not None else 0)
-        take("stage", tile_bytes if self.kind != MAXP else 0)
+        # the outputs (unless kept: a residual's producer and consumer use the keep region; residuals arrive there)
+        take("stage", r * self.nbc * self.wk * 8 if self.kind != MAXP and not self.keep_out else 0)
         # int32 sums: every tile's across input-channel chunks, else one group of four tiles
         take("part", 0 if self.kind == MAXP else cdiv(r * self.pb, 4) * 1024 if self.nchunk > 1 else 1024)
         reg["end"] = off
@@ -262,12 +294,33 @@ def plan() -> tuple[list[Layer], dict[str, Tensor], int, int]:
 
     for L in layers:
         L.rows = split(L.q.hout, len(COLS))
+    # Residuals stay on chip: a layer whose output is a later layer's residual keeps its rows of the column's band
+    # (its core's blocks) in a region at the top of the arena; the consumer reads it there and overwrites it in place
+    # with its own output, and every layer in between leaves the region alone.
+    index = {L.name: i for i, L in enumerate(layers)}
+    cut = index[SPLIT_AFTER] + 1
+    for i, L in enumerate(layers):
+        if L.skip is None:
+            continue
+        p = index[L.skip.name]
+        P = layers[p]
+        assert (P.nbc, P.wk, P.rows) == (L.nbc, L.wk, L.rows), L.name
+        assert (p < cut) == (i < cut), "a residual crosses the dispatch boundary"
+        P.keep_out = L.keep_src = True
+        kb = ceil64(max(b - a for a, b in L.rows) * L.nbc * L.wk * 8)
+        assert P.keep_off in (0, ARENA - kb), L.name
+        P.keep_off = L.keep_off = ARENA - kb
+        for M in layers[p:i + 1]:
+            M.keep_res = max(M.keep_res, kb)
+
+    for L in layers:
         longest = max(b - a for a, b in L.rows)
         r = longest
-        while L.regions(r)["end"] > ARENA:
+        while L.regions(r)["end"] > ARENA - L.keep_res:
             r -= 1
         assert r >= 1, L.name
         L.npass = cdiv(longest, r)
+        L.r = cdiv(longest, L.npass)
         L.passes = [[(a + y0, a + y1) for y0, y1 in split(b - a, L.npass)] for a, b in L.rows]
         assert all(y1 > y0 for ps in L.passes for y0, y1 in ps), L.name
 
@@ -366,11 +419,12 @@ def core_table(col: int, j: int) -> np.ndarray:
     rows = []
     for L in layers:
         q = L.q
+        reg = L.regions(L.r)
+        keep_row = L.nbc * L.wk * 8
         for p, y0, r in ops_of(L, col):
-            reg = L.regions(r)
-            first, nrows, _, slot0 = L.in_rows(y0, r)
+            slot0, nrows, carry, cfrom = L.pass_input(col, p)
             nin = L.nin(nrows)
-            skip_rows = r if L.skip is not None else 0
+            keep = L.keep_off + (y0 - L.rows[col][0]) * keep_row
             flags = 0
             if L.out.signed:
                 flags |= FL_OUT_S8
@@ -378,14 +432,18 @@ def core_table(col: int, j: int) -> np.ndarray:
                 flags |= FL_SKIP | (FL_SKIP_S8 if L.skip.signed else 0)
             if L.avg:
                 flags |= FL_AVG | (FL_AVG_FIRST if p == 0 else 0)
+            if L.kind == MAXP and L.keep_out:
+                flags |= FL_KEEP
             nout = (1 if p == L.npass - 1 else 0) if L.avg else (2 * r if L.kind == STEM else r)
             e = np.zeros(E, np.int32)
-            v = dict(KIND=L.kind, NACT=nin + skip_rows, NW=L.nslot, NOUT=nout, NIN=nin, R=r, SLOT0=slot0,
+            v = dict(KIND=L.kind, NACT=nin, NW=L.nslot, NOUT=nout, R=r, SLOT0=slot0,
                      WIN=L.src.w, WK=L.wk, WOUT=q.wout, ICB=q.cin // 8, NBC=L.nbc, BLK0=L.blocks(j)[0],
                      NCHUNK=L.nchunk, ICBC=L.icbc, SHIFT=q.shift, SKIPM=q.skip_mult, FLAGS=flags,
-                     IN_OFF=reg["in"], IN_ROW=L.in_row(), SKIP_OFF=reg["skip"], STAGE_OFF=reg["stage"],
-                     PART_OFF=reg["part"], ZERO=ceil64(L.in_bytes(r)), FEAT_OFF=ARENA, IBS=L.ibs(r),
-                     ROWSTEP=1 if L.kind in (C3S1, C1S2) else 2, NROWS=nrows, PB=L.pb, LEAD=L.lead())
+                     IN_OFF=reg["in"], IN_ROW=L.in_row(), SKIP_OFF=keep if L.keep_src else 0,
+                     STAGE_OFF=keep if L.keep_out else reg["stage"], PART_OFF=reg["part"],
+                     ZERO=ceil64(L.in_bytes(L.r)), FEAT_OFF=ARENA, IBS=L.ibs(L.r),
+                     ROWSTEP=1 if L.kind in (C3S1, C1S2) else 2, NROWS=nrows, PB=L.pb, LEAD=L.lead(), CARRY=carry,
+                     CFROM=cfrom)
             for k, x in v.items():
                 e[F[k]] = x
             rows.append(e)
@@ -498,35 +556,38 @@ def build(cols: tuple[int, ...] = COLS, profile: bool = False):
             a_hs[i].fill(W, TensorAccessPattern((w_bytes,), ctrl_off(e), [ACT], [1]), group=tg, wait=True)
         tg.finish()
         for L in todo:
+            # Each layer's first transfers wait for the previous layer's drains: the activations go first (every core
+            # starts with them), then the weights and the drains (the first output is far off). A 3x3 layer's column
+            # reads its input rows once (the cores carry the rows two passes share), the other layers' per pass; the
+            # weights of all passes are one task. A channel runs its tasks in order, so only its last task of the
+            # layer is awaited. Residuals stay on chip (keep_src): no transfer carries them.
+            assert L.skip is None or L.keep_src, L.name
             tg = TaskGroup()
-            for p in range(L.npass):
-                # each layer's first transfers wait for the previous layer's drains: the activations go first (every
-                # core starts with them), then the residual rows, the weights and the drains (the first output is far
-                # off). A channel runs its tasks in order, so only its last task of the layer is awaited.
-                last = p == L.npass - 1
+            src, buf, size = (L.src, X, X_BYTES) if L.src is x_t else (L.src, S, s_arg)
+            nfill = 1 if L.carry() else L.npass
+            for p in range(nfill):
                 for i in range(len(cols)):
-                    y0, y1 = L.passes[i][p]
-                    first, nrows, step, _ = L.in_rows(y0, y1 - y0)
-                    src, buf, size = (L.src, X, X_BYTES) if L.src is x_t else (L.src, S, s_arg)
-                    if L.kind == C1S2:  # even rows, even pixels; two rows an object (an odd count reads one more)
-                        icb, wh = L.q.cin // 8, src.w // 2
-                        tap = TensorAccessPattern((size,), src.off + first * src.row, [2 * cdiv(nrows, 2), icb, wh, 8],
-                                                  [2 * src.row, src.w * 8, 16, 1])
+                    if L.carry():
+                        first, nrows = L.col_input(i)
+                        tap = TensorAccessPattern((size,), src.off + first * src.row, [nrows * src.row], [1])
                     else:
-                        tap = TensorAccessPattern((size,), src.off + first * src.row, [L.nin(nrows) * ACT], [1])
-                    a_hs[i].fill(buf, tap, group=tg, wait=last and L.skip is None)
-                if L.skip is not None:
-                    sk = L.skip
-                    for i in range(len(cols)):
                         y0, y1 = L.passes[i][p]
-                        a_hs[i].fill(S, TensorAccessPattern((s_arg,), sk.off + y0 * sk.row, [(y1 - y0) * sk.row], [1]),
-                                     group=tg, wait=last)
+                        first, nrows, step, _ = L.in_rows(y0, y1 - y0)
+                        if L.kind == C1S2:  # even rows, even pixels; two rows an object (an odd count reads one more)
+                            icb, wh = L.q.cin // 8, src.w // 2
+                            tap = TensorAccessPattern((size,), src.off + first * src.row,
+                                                      [2 * cdiv(nrows, 2), icb, wh, 8], [2 * src.row, src.w * 8, 16, 1])
+                        else:
+                            tap = TensorAccessPattern((size,), src.off + first * src.row, [L.nin(nrows) * ACT], [1])
+                    a_hs[i].fill(buf, tap, group=tg, wait=p == nfill - 1)
+                if p > 0:
+                    continue
                 if L.nslot:
                     n = L.nslot * SLOT
                     for j in range(NJ):
-                        w_hs[j].fill(W, TensorAccessPattern((w_bytes,), L.wbase + j * n, [n], [1]), group=tg, wait=last)
-                if p > 0:
-                    continue
+                        tap = (TensorAccessPattern((w_bytes,), L.wbase + j * n, [n], [1]) if L.npass == 1 else
+                               TensorAccessPattern((w_bytes,), L.wbase + j * n, [L.npass, n // 64, 64], [0, 64, 1]))
+                        w_hs[j].fill(W, tap, group=tg, wait=True)
                 for i in range(len(cols)):
                     if L.avg:
                         o_hs[i].drain(S, TensorAccessPattern((s_arg,), tensors["feat"].off + i * NJ * OUT, [NJ * OUT],
