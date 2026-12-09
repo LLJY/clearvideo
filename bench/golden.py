@@ -9,6 +9,8 @@ state of the shipped chain (bench/chains.py) on the recorded takes. The engine's
     $P bench/golden.py --look room=-2,face=1,color=2,sharpness=1,warmth=2 [--take X] [--frames N] [--out DIR] [--force]
                                               one small non-default-look fixture (see "Look fixture")
     $P bench/golden.py --look denoise=-2 --frames 20      the pre-chain look fixtures (also denoise=2), same options
+    $P bench/golden.py --background [--take X] [--force]  the background stage's fixtures (see "Background fixture")
+    $P bench/golden.py --background --check               recompute them from their stored inputs
 
     import golden; g = golden.load("20261206-143831")      # numpy only; no cv2/torch import
     g.seq("feat")                 (N, 512) float32 memmap        g.spatial(10, "flow")  (H, W, 2) memmap
@@ -164,6 +166,41 @@ The anchor, face-gain and toe EMAs and the pre-chain's calibration start fresh a
 throughout. A look that moves only `denoise` goes to `~/.cache/clearvideo/golden-denoise/<m|p><|step|>/<take>/` by
 default (m2 = -2, p2 = +2): the engine's cv-pre tests read those two, rendered with `--frames 20` so that the
 calibration after frame 10 is compared too.
+
+== Background fixture =============================================================================================
+`--background` renders the background stage (bench/background.py; its docstring is the GPU spec) into
+`~/.cache/clearvideo/golden-bg/<take>/` for BG_TAKES: 20261206-143831 source frames 5-16 (lit, still),
+dark-20261208-015240 565-576 (the busiest run of its motion section) and multi-synth-a 40-67 (person B enters fast;
+it also holds the fail-closed case). The shipped chain at the default look from fresh state, face detection on
+frames 0, 2, ... (as above), the network = the integer oracle (bit-identical to the NPU) on every frame. Layout as
+above (index.json, raw .bin, the .mjpeg packets); index.json adds `background`: the constants, the blur sigmas, the
+timing (background.TIMING), the picture file, the states and the cases.
+
+Sequence arrays (N frames; first_frame 1: no row for frame 0, which has no flow):
+    seg_in        (N,320,512,3) u1   the network input, background.seg_input of the pre-chain output
+    mask          (N,320,512) u1     the network output (255 = person)
+    flow          (N-1,540,960,2) f4 the pre-chain's gated flow (cv-pre FlowGate's 960x540 output, in its own pixels,
+                                     current -> previous)
+    flow_at_mask  (N-1,320,512,2) f4 the flow at the mask's texel centres, in mask pixels (background.flow_at_mask)
+    sigma, sharp_thr, toe_b (N,) f8, toe_active (N,) u1   the final pass's scalars, as in the main fixture
+    z_<state>     (N,320,512) f4     the mask state after the frame's update (background.MaskTrack); 0 where invalid
+    z_<state>_valid (N,) u1          0: no valid mask (none yet, or the newest older than HOLD_NS): all background
+    mask_from_<state> (N,) i4        the frame whose mask reached the state on this frame, -1 none
+  states: `full` (30 Hz), `light` (15 Hz: the network on odd frames), `fail` (multi-synth-a only: 30 Hz, the network
+  from frame 4 on and none from frame 10 on, so frames 0-4 and 25-27 have no mask and 24 is the last held one).
+
+Spatial arrays (f<NN>/...; frames 1 and N-1 for the cases blur0, blur2, image; 0, 5, 24, 25 for fail):
+    facetone      (H,W,3) f2      the final pass's input (MafTone's output: the pass applies the toe as it loads)
+    guide_lo      (270,480) f4    4 x 4 means of y = BT.601 luma of I = fp16(toe(facetone)) (the toe at toe_b, rounded
+                                  to fp16 as the engine's final pass rounds every texel it toes)
+    coef_<state>  (270,480,2) f4  the box-averaged guided-filter coefficients (A, B)                     [valid state]
+    alpha_<state> (H,W) f2        clamp(A y + B, 0, 1), A and B bilinear from 270x480                   [valid state]
+    blur_lo_<case> (270,480,4) f4 the blurred (I w, w), w = (1 - alpha)^2 (1 without a mask)             [blur cases]
+    out_<case>    (H,W,3) f2      the final pass's image before packing: bg + alpha (fg - bg), fg = AdaptiveSharpen(I)
+                                  with the frame's sigma, bg the blur or the picture; bg alone without a mask
+  cases: blur0 (blur step 0), blur2 (step 2: the widest kernel), image (`background.cvbg` in the fixture directory,
+  the generated "mosaic"), fail (blur step 0 on the fail state). The reference rounds I to fp16 as the engine does;
+  the prototype chain keeps float32: index.json `stage_vs_fixture` is the difference to chains.Background's output.
 """
 import argparse
 import functools
@@ -610,6 +647,27 @@ def _mismatch(a, b):
     return sorted(n for n in a if not np.array_equal(a[n], b[n], equal_nan=a[n].dtype.kind == "f"))
 
 
+def _write_mjpeg(src, start, frames, mjpeg):
+    """The packets of source frames start..start+len(frames)-1 of `src`, byte-exact, concatenated into `mjpeg`; checks
+    the JPEG markers and that ffmpeg decodes them to `frames`. Returns the packet sizes."""
+    n = len(frames)
+    sizes = _packet_sizes(src)[start:start + n]
+    assert len(sizes) == n, f"{src}: {len(sizes)} packets after frame {start}, expected {n}"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-c:v", "copy", "-bsf:v",
+                    f"noise=drop=lt(n\\,{start})+gt(n\\,{start + n - 1})", "-f", "mjpeg", str(mjpeg)], check=True)
+    data = mjpeg.read_bytes()
+    assert len(data) == sum(sizes)
+    pos = 0
+    for s in sizes:
+        assert data[pos:pos + 2] == b"\xff\xd8" and data[pos + s - 2:pos + s] == b"\xff\xd9"
+        pos += s
+    g_dec = np.frombuffer(subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(mjpeg), "-fps_mode", "passthrough", "-f", "rawvideo",
+         "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout, np.uint8).reshape(-1, H, W, 3)
+    assert np.array_equal(g_dec, frames), "ffmpeg-decoded .mjpeg differs from chains.read_frames"
+    return sizes
+
+
 def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
     cv2, cp, chains, el, torch = _proto()
     d = root / take
@@ -623,22 +681,9 @@ def render(take, root=GOLDEN, frames_wanted=FRAMES, force=False, look=None):
         frames_wanted = json.loads((CLIPS / take / "events.json").read_text())["frames"]
     frames = chains.read_frames(src, start, frames_wanted)
     n = len(frames)
-    sizes = _packet_sizes(src)[start:start + n]
-    assert len(sizes) == n and n > (1 if look is not None else max(SPATIAL_FIXED)), f"{take}: {n} frames after frame {start}"
+    assert n > (1 if look is not None else max(SPATIAL_FIXED)), f"{take}: {n} frames after frame {start}"
     mjpeg = d / f"{take}.mjpeg"
-    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-c:v", "copy", "-bsf:v",
-                    f"noise=drop=lt(n\\,{start})+gt(n\\,{start + n - 1})", "-f", "mjpeg", str(mjpeg)], check=True)
-    data = mjpeg.read_bytes()
-    assert len(data) == sum(sizes)
-    pos = 0
-    for s in sizes:
-        assert data[pos:pos + 2] == b"\xff\xd8" and data[pos + s - 2:pos + s] == b"\xff\xd9"
-        pos += s
-    g_dec = np.frombuffer(subprocess.run(
-        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(mjpeg), "-fps_mode", "passthrough", "-f", "rawvideo",
-         "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout, np.uint8).reshape(-1, H, W, 3)
-    assert np.array_equal(g_dec, frames), "ffmpeg-decoded .mjpeg differs from chains.read_frames"
-    del g_dec
+    sizes = _write_mjpeg(src, start, frames, mjpeg)
     meta = {"take": take, "chain": chains.SHIPPED_CHAIN, "clip": CLIP, "start": start, "frames": n, "width": W, "height": H,
             "mjpeg": mjpeg.name, "packet_sizes": sizes, "complete": False}
     if look is not None:
@@ -702,6 +747,186 @@ def check(take, root=GOLDEN):
     return ok
 
 
+# --- the background fixtures (bench/background.py) -----------------------------------------------------------------
+GOLDEN_BG = Path.home() / ".cache/clearvideo/golden-bg"
+# take -> (first source frame, frames): lit and still; the dark take's motion section (where the teacher's run is);
+# the synthetic take as person B enters fast, which also holds the fail-closed case (it needs HOLD_NS of outage)
+BG_TAKES = {"20261206-143831": (5, 12), DARK: (565, 12), "multi-synth-a": (40, 28)}
+BG_CASES = {"blur0": {"background": "blur"}, "blur2": {"background": "blur", "blur": 2}, "image": {"background": "image"}}
+BG_FAIL_TAKE, BG_READY, BG_OUTAGE = "multi-synth-a", 4, 10  # fail closed: the network from frame 4 on, none from 10 on
+BG_FAIL_SPATIAL = (0, 5, 24, 25)  # no mask yet, the first mask, the last held frame, the first frame after the hold
+BG_PICTURE = "mosaic"  # the image case's picture (background.make_backgrounds), stored as background.cvbg
+
+
+def _arrivals(feed, n, ready=0, outage=()):
+    """Which frame's mask reaches the state on each frame (-1: none), for background.Feed arguments `feed`."""
+    chains = _proto()[2]
+    rate, late = feed[0], feed[1]
+    runs = lambda i: ready <= i and i not in outage and (rate == "full" or i % chains.FACE_EVERY == 1)  # noqa: E731
+    return [(k - 1 if late else k) if runs(k - 1 if late else k) else -1 for k in range(n)]
+
+
+def _bg_spatial(bg, chains, facetone, toe_b, sigma, states, cases, picture):
+    """The background stage at one frame from the final pass's input (float16 facetone): the arrays a spatial fixture
+    holds. `states`: {state: z or None}; `cases`: {case: (look, state)}."""
+    img = chains.ShadowToe().apply(facetone.astype(np.float32), toe_b).astype(np.float16).astype(np.float32)
+    fg = chains.AdaptiveSharpen()(img, {"sigma": sigma})
+    y = bg.luma(img)
+    g = bg.mean4(y)
+    out, alphas = {"guide_lo": g}, {}
+    for s, z in states.items():
+        alphas[s] = None
+        if z is not None:
+            out[f"coef_{s}"] = bg.gf_coeffs(bg.resample(z, bg.LO_W, bg.LO_H), g)
+            alphas[s] = bg.alpha_full(out[f"coef_{s}"], y)
+            out[f"alpha_{s}"] = alphas[s].astype(np.float16)
+    for c, (look, s) in cases.items():
+        if look["background"] == "image":
+            back = picture.astype(np.float32) / np.float32(255)
+        else:
+            out[f"blur_lo_{c}"] = bg.blur_lo(bg.premult_lo(img, alphas[s]), chains.look_value(look, "blur") / bg.LO)
+            back = bg.unpremult(out[f"blur_lo_{c}"])
+        out[f"out_{c}"] = bg.composite(fg, alphas[s], back).astype(np.float16)
+    return out
+
+
+def render_background(take, root=GOLDEN_BG, force=False):
+    """The background fixture of one take (see "Background fixture" above)."""
+    cv2, cp, chains, el, torch = _proto()
+    import background as bg
+    d = root / take
+    if (d / "index.json").exists() and json.loads((d / "index.json").read_text()).get("complete") and not force:
+        print(f"{take}: complete, skipped (--force to re-render)", file=sys.stderr)
+        return
+    d.mkdir(parents=True, exist_ok=True)
+    start, n = BG_TAKES[take]
+    src = CLIPS / take / f"{CLIP}.mkv"
+    frames = chains.read_frames(src, start, n)
+    assert len(frames) == n, f"{take}: {len(frames)} frames after {start}"
+    sizes = _write_mjpeg(src, start, frames, d / f"{take}.mjpeg")
+    picture = bg.make_backgrounds()[BG_PICTURE]
+    bg.write_cvbg(d / "background.cvbg", picture)
+    looks = {c: {**v, "background_image": str(d / "background.cvbg")} if v["background"] == "image" else v
+             for c, v in BG_CASES.items()}
+    fail = take == BG_FAIL_TAKE
+    regular = (1, n - 1)
+    spatial = sorted({*regular, *(BG_FAIL_SPATIAL if fail else ())})
+
+    # the chain with the Background stage of the default blur, whose network calls are recorded: its masks are the
+    # fixture's, its states and outputs check the fixture's own path below
+    oracle, rec = bg.Oracle(), []
+    stage = chains.Background(looks["blur0"], oracle=lambda x: rec.append((x, oracle(x))) or rec[-1][1])
+    stages, tracker = chains.build_stages(chains.SHIPPED_CHAIN), chains.FaceTracker()
+    seq, facetone, stage_out, stage_z, flows = defaultdict(list), {}, {}, [], []
+    t0 = time.time()
+    for k, f in enumerate(frames):
+        tracker.tick(chains.frame_ns(k))
+        if k % chains.FACE_EVERY == 0:
+            tracker.observe(chains.faces_of(f))
+        tracker.settle()
+        taps = {}
+        ctx = {"face": tracker.face, "slots": tracker.slots, "primary": tracker.primary, "taps": taps}
+        x, outs = f.astype(np.float32) / 255, []
+        for s in stages:
+            x = s(x, ctx)
+            outs.append(x)
+        y = stage(x, ctx)
+        stage_z.append(stage.feed.track.z)
+        if k in spatial:
+            facetone[k], stage_out[k] = outs[2].astype(np.float16), y
+        for key, v in (("sigma", ctx["sigma"]), ("sharp_thr", taps["sharp_thr"]), ("toe_b", taps["toe_b"]),
+                       ("toe_active", taps["toe_active"])):
+            seq[key].append(v)
+        flows.append(ctx["flow"])
+        print(f"{take} background frame {k + 1}/{n}  {time.time() - t0:.0f}s", file=sys.stderr, flush=True)
+    assert len(rec) == n and flows[0] is None and all(fl is not None for fl in flows[1:])
+    seg_in, masks = np.stack([r[0] for r in rec]), np.stack([r[1] for r in rec])
+    at_mask = [None] + [bg.flow_at_mask(fl) for fl in flows[1:]]
+    has = [False] + [True] * (n - 1)
+    feeds = {"full": bg.feed_args("full"), "light": bg.feed_args("light")}
+    plans = {"full": (0, ()), "light": (0, ())}
+    if fail:
+        feeds["fail"], plans["fail"] = bg.feed_args("full"), (BG_READY, range(BG_OUTAGE, n))
+    z = {s: [zs[s] for _, zs, _ in bg.simulate(masks, at_mask, has, 0, {s: feeds[s]}, n, *plans[s])] for s in feeds}
+    for k in range(n):
+        assert (stage_z[k] is None and z["full"][k] is None) or np.array_equal(stage_z[k], z["full"][k]), k
+
+    wr = Writer(d)
+    wr._add("seg_in", seg_in, first_frame=0)
+    wr._add("mask", masks, first_frame=0)
+    wr._add("flow", np.stack(flows[1:]), first_frame=1)
+    wr._add("flow_at_mask", np.stack(at_mask[1:]), first_frame=1)
+    for key, dt in (("sigma", "float64"), ("sharp_thr", "float64"), ("toe_b", "float64"), ("toe_active", "uint8")):
+        wr._add(key, np.asarray(seq[key], dt), first_frame=0)
+    for s in feeds:
+        wr._add(f"z_{s}", np.stack([np.zeros((bg.SEG_H, bg.SEG_W), np.float32) if v is None else v for v in z[s]]),
+                first_frame=0)
+        wr._add(f"z_{s}_valid", np.array([v is not None for v in z[s]], np.uint8), first_frame=0)
+        wr._add(f"mask_from_{s}", np.array(_arrivals(feeds[s], n, *plans[s]), np.int32), first_frame=0)
+    stage_diff = {}
+    for k in spatial:
+        states = {"full": z["full"][k]} if k in regular else {}
+        cases = {c: (looks[c], "full") for c in BG_CASES} if k in regular else {}
+        if fail and k in BG_FAIL_SPATIAL:
+            states["fail"], cases["fail"] = z["fail"][k], (looks["blur0"], "fail")
+        arrays = _bg_spatial(bg, chains, facetone[k], seq["toe_b"][k], seq["sigma"][k], states, cases, picture)
+        wr._add(f"f{k:02d}/facetone", facetone[k], frame=k)
+        for name, a in arrays.items():
+            wr._add(f"f{k:02d}/{name}", a, frame=k)
+        if "out_blur0" in arrays:  # the fixture's path (fp16 final-pass image, as the engine) against the stage (float)
+            d_ = np.abs(arrays["out_blur0"].astype(np.float64) - stage_out[k])
+            stage_diff[k] = {"max": float(d_.max()), "p99.9": float(np.percentile(d_, 99.9))}
+            assert stage_diff[k]["p99.9"] < 0.01, (k, stage_diff[k])
+    meta = {"take": take, "chain": chains.SHIPPED_CHAIN, "clip": CLIP, "start": start, "frames": n, "width": W,
+            "height": H, "mjpeg": f"{take}.mjpeg", "packet_sizes": sizes, "spatial_frames": spatial,
+            "background": {
+                "constants": {k: getattr(bg, k) for k in ("SEG_W", "SEG_H", "FLOW_W", "FLOW_H", "LO", "EMA_A", "GF_R",
+                                                          "GF_EPS", "W_FLOOR", "HOLD_NS")},
+                "blur_sigma": list(chains.LOOK["blur"]), "timing": bg.TIMING, "picture": "background.cvbg",
+                "states": {s: {"feed": list(feeds[s]), "ready": plans[s][0],
+                               "outage_from": plans[s][1][0] if plans[s][1] else None} for s in feeds},
+                "cases": {c: {"look": looks.get(c, looks["blur0"]), "state": "fail" if c == "fail" else "full",
+                              "frames": list(BG_FAIL_SPATIAL) if c == "fail" else list(regular)}
+                          for c in [*BG_CASES, *(["fail"] if fail else [])]},
+                "stage_vs_fixture": {str(k): v for k, v in stage_diff.items()}},
+            "arrays": wr.entries, "complete": True}
+    (d / "index.json").write_text(json.dumps(meta, indent=1))
+    size = sum(p.stat().st_size for p in d.iterdir())
+    print(f"{take}: background fixture in {time.time() - t0:.0f}s, {size / 1e6:.0f} MB, stage vs fixture |diff| "
+          f"{stage_diff}", file=sys.stderr, flush=True)
+
+
+def check_background(take, root=GOLDEN_BG):
+    """Sizes, and every derived array recomputed from the stored inputs (mask, flow, facetone, scalars, picture)."""
+    cv2, cp, chains, el, torch = _proto()
+    import background as bg
+    g = load(root / take)
+    for e in g.meta["arrays"]:
+        size = (root / take / e["file"]).stat().st_size
+        assert size == int(np.prod(e["shape"])) * np.dtype(e["dtype"]).itemsize, f"{e['file']}: size {size}"
+    meta, n, bad = g.meta["background"], g.n, []
+    at_mask = [None] + [bg.flow_at_mask(np.asarray(f)) for f in g["flow"]]
+    bad += [] if np.array_equal(np.stack(at_mask[1:]), g["flow_at_mask"]) else ["flow_at_mask"]
+    z = {}
+    for s, p in meta["states"].items():
+        outage = range(p["outage_from"], n) if p["outage_from"] is not None else ()
+        z[s] = [zs[s] for _, zs, _ in bg.simulate(g["mask"], at_mask, [False] + [True] * (n - 1), 0, {s: tuple(p["feed"])},
+                                                  n, p["ready"], outage)]
+        valid = np.array([v is not None for v in z[s]], np.uint8)
+        zz = np.stack([np.zeros((bg.SEG_H, bg.SEG_W), np.float32) if v is None else v for v in z[s]])
+        bad += [f"z_{s}"] * (not np.array_equal(valid, g[f"z_{s}_valid"]) or not np.array_equal(zz, g[f"z_{s}"]))
+    picture = bg.read_cvbg(root / take / meta["picture"])
+    for k in g.spatial_frames:
+        cases = {c: (v["look"], v["state"]) for c, v in meta["cases"].items() if k in v["frames"]}
+        states = {s: z[s][k] for _, s in cases.values()}
+        arrays = _bg_spatial(bg, chains, np.asarray(g.spatial(k, "facetone")), float(g["toe_b"][k]), float(g["sigma"][k]),
+                             states, cases, picture)
+        bad += [f"f{k:02d}/{a}" for a, v in arrays.items() if not np.array_equal(v, g.spatial(k, a))]
+    print(f"{take}: frames={n} spatial={g.spatial_frames} cases={list(meta['cases'])}  "
+          f"{'every derived array reproduces' if not bad else 'MISMATCH ' + str(bad)}")
+    return not bad
+
+
 def look_spatial(look):
     """The spatial arrays of a look fixture: the post-chain's for any step but `denoise` (and for a look that moves
     nothing), the pre-chain's for a non-zero `denoise`."""
@@ -737,7 +962,16 @@ def main():
                     f"or {GOLDEN_DENOISE}/<m|p><step> when only denoise moves)")
     ap.add_argument("--look", type=parse_look, metavar="STEPS",
                     help="render the look fixture: room=R,face=F,color=C,sharpness=S,warmth=W,denoise=D, steps -2..2")
+    ap.add_argument("--background", action="store_true",
+                    help=f"the background fixtures ({', '.join(BG_TAKES)}) into {GOLDEN_BG}; with --check: recompute them")
     a = ap.parse_args()
+    if a.background:
+        takes, out = [a.take] if a.take else list(BG_TAKES), a.out or GOLDEN_BG
+        if a.check:
+            sys.exit(0 if all([check_background(t, out) for t in takes]) else 1)
+        for t in takes:
+            render_background(t, out, a.force)
+        return
     look = a.look
     take = a.take or (LOOK_TAKE if look is not None else None)
     takes = [take] if take else list(MULTI if a.multi else TAKES)
