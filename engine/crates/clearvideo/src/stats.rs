@@ -1,7 +1,7 @@
 //! Per-session frame statistics (fixed-size histograms, so a days-long session costs no memory), the `run --stats`
 //! JSONL recorder, and the per-frame scalar fields `run --stats` and `offline` share.
 
-use crate::pipeline::{FaceInfo, Pipeline};
+use crate::pipeline::{BackgroundScalars, FaceInfo, Pipeline};
 use crate::spool::{Spec, Spool};
 use anyhow::Result;
 use cv_gpu::Timestamps;
@@ -270,7 +270,7 @@ impl Recorder {
         if let Some(d) = f.record_dropped {
             write!(w, ",\"record_dropped\":{d}")?;
         }
-        for (key, v) in [("backbone_ms", t.backbone_ms), ("face_ms", t.face_ms)] {
+        for (key, v) in [("backbone_ms", t.backbone_ms), ("face_ms", t.face_ms), ("seg_ms", t.seg_ms)] {
             match v {
                 Some(v) => write!(w, ",\"{key}\":{v:.3}")?,
                 None => write!(w, ",\"{key}\":null")?,
@@ -343,8 +343,8 @@ fn stages(w: &mut impl Write, name: &str, ts: &Timestamps) -> io::Result<()> {
 /// or not matched), `face_median` (the primary's face-core median, linear luma), `log_gain` (its EMA'd log gain),
 /// `exposure` (the EMA-smoothed linear anchor multiplier; null before the first frame), `toe_bp` (ShadowToe's black
 /// point), `look` (the tunables in force: anchor target, face target and largest gain, saturation, sharpen amount and
-/// the linear warmth gains), `npu_ok` (the tables come from this frame's backbone dispatch), `bias`, and `gtab`/`ltab`
-/// as {min, max, mean}.
+/// the linear warmth gains), `npu_ok` (the tables come from this frame's backbone dispatch), `bias`, `gtab`/`ltab`
+/// as {min, max, mean}, and while a background mode is on `background` (see [`background`]).
 pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
     let (Some(s), Some((gtab, ltab, bias))) = (pipe.scalars(), pipe.tables()) else {
         return Ok(());
@@ -396,7 +396,27 @@ pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
         let mean = t.iter().map(|&v| v as f64).sum::<f64>() / t.len() as f64;
         write!(w, ",\"{key}\":{{\"min\":{min},\"max\":{max},\"mean\":{mean}}}")?;
     }
+    if let Some(b) = &s.background {
+        background(w, b)?;
+    }
     Ok(())
+}
+
+/// `,"background":{"fill":"blur","blur":0,"segmentation":"full","mask":{"frame":N,"age":1}}`: what replaced the
+/// background (`image` once its picture is in, else `blur`), the blur step, the segmentation rate and the mask the
+/// frame was given (null: none, the whole frame was background).
+fn background(w: &mut impl Write, b: &BackgroundScalars) -> io::Result<()> {
+    write!(
+        w,
+        ",\"background\":{{\"fill\":\"{}\",\"blur\":{},\"segmentation\":\"{}\",\"mask\":",
+        b.fill.name(),
+        b.blur,
+        b.segmentation.name()
+    )?;
+    match b.mask {
+        Some((frame, age)) => write!(w, "{{\"frame\":{frame},\"age\":{age}}}}}"),
+        None => w.write_all(b"null}"),
+    }
 }
 
 /// `,"faces":[{...}, ...],"primary":id,"primary_switch":bool`: the tracked faces (at most 4, by slot) with their id,

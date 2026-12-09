@@ -49,6 +49,14 @@ enum Command {
         /// Without it the default look applies: `offline` never reads ~/.config/clearvideo/look.toml itself.
         #[arg(long, value_name = "FILE")]
         look: Option<PathBuf>,
+        /// Debugging: also write the engine's person-segmentation inputs, the masks computed from them and the
+        /// pre-chain outputs they came from into this directory (with a background mode in --look), to check them
+        /// against cv2 and the NPU's integer oracle.
+        #[arg(long, value_name = "DIR")]
+        dump_seg: Option<PathBuf>,
+        /// With --dump-seg: only the first N frames (default: all).
+        #[arg(long, value_name = "N", requires = "dump_seg")]
+        dump_frames: Option<usize>,
     },
 }
 
@@ -64,12 +72,13 @@ fn main() -> Result<()> {
     }
     match cli.command {
         Command::Run { stats, record } => run::run(&cfg, stats.as_deref(), record.as_deref()),
-        Command::Offline { input, output, look } => {
+        Command::Offline { input, output, look, dump_seg, dump_frames } => {
             let look = match look {
                 Some(path) => Look::read(&path)?.with_context(|| format!("--look {}: no such file", path.display()))?,
                 None => Look::default(),
             };
-            offline::offline(cfg.enhance, &look, &input, &output)
+            let dump = dump_seg.as_deref().map(|dir| (dir, dump_frames.unwrap_or(usize::MAX)));
+            offline::offline(cfg.enhance, &look, &input, &output, dump)
         }
     }
 }

@@ -30,6 +30,7 @@ fn look_of(index: &Value) -> Look {
         sharpness: step("sharpness"),
         warmth: step("warmth"),
         denoise: step("denoise"),
+        ..Look::default()
     }
 }
 

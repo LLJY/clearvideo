@@ -125,6 +125,7 @@ dependencies = [
  "cv-output",
  "cv-post",
  "cv-pre",
+ "half",
  "libc",
  "serde",
  "serde_json",

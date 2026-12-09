@@ -1,23 +1,30 @@
 //! `~/.config/clearvideo/look.toml`: the user's live tunables, written by clearvideo-tray, and their mapping to the
-//! post-chain's and the pre-chain's parameters.
+//! post-chain's and the pre-chain's parameters, plus the background settings and the `.cvbg` picture loader.
 //!
 //! ```toml
-//! room = 0        # each value is a step from -2 to 2; 0 is the tuned default
+//! room = 0                   # each value is a step from -2 to 2; 0 is the tuned default
 //! face = 0
 //! color = 0
 //! sharpness = 0
 //! warmth = 0
 //! denoise = 0
+//! background = "off"         # "off" | "blur" | "image"
+//! blur = 0                   # blur strength step -2..2 (Light .. Strong), for "blur" and the image fallback
+//! background_image = ""      # absolute path of a .cvbg file, for "image"
+//! segmentation = "full"      # "full" = 30 Hz, "light" = 15 Hz
 //! ```
 //!
-//! A missing file or key means 0. An unknown key, a non-integer or a step outside -2..2 makes the file invalid:
-//! [`LookFile::reload`] then logs one line and keeps the look it had. The mapping table is the contract's;
-//! `bench/chains.py` `LOOK` mirrors it.
+//! A missing file or key means its default (0, "off", "", "full"). An unknown key, a non-integer step, a step
+//! outside -2..2, an unknown `background` or `segmentation` value or a `background_image` that is neither empty nor
+//! an absolute path makes the file invalid: [`LookFile::reload`] then logs one line and keeps the look it had. The
+//! mapping table is the contract's; `bench/chains.py` `LOOK` mirrors it.
 
 use crate::config::xdg_dir;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use cv_gpu::{Fmt, Gpu, Image, Mem};
 use cv_post::{LookParams, srgb_to_linear};
 use cv_pre::DenoiseParams;
+use half::f16;
 use serde::{Deserialize, Deserializer, de::Error};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -46,8 +53,60 @@ const DENOISE_BLEND: [f32; 5] = [0.25, 0.35, 0.45, 0.55, 0.60];
 /// chains.LUMA (BT.709, float32 as the prototype holds it).
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
-/// The six steps, each -2..=2.
+/// The `.cvbg` picture: "CVBG", u16 LE version 1, u16 LE flags 0, u32 LE width, u32 LE height, then width x height
+/// RGBA8 (8-bit sRGB-encoded, A = 255), rows top to bottom, no padding. The tray writes it at 1920x1080.
+pub const CVBG_W: u32 = 1920;
+pub const CVBG_H: u32 = 1080;
+const CVBG_HEADER: usize = 16;
+const CVBG_BYTES: usize = CVBG_HEADER + CVBG_W as usize * CVBG_H as usize * 4;
+
+/// `background`: what replaces the background behind the person.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundMode {
+    /// No background processing at all (the output is the engine's without the feature).
+    #[default]
+    Off,
+    /// Blurred at the `blur` step.
+    Blur,
+    /// The `background_image` picture (blur at the `blur` step while it is missing or invalid).
+    Image,
+}
+
+impl BackgroundMode {
+    /// The look.toml value.
+    pub fn name(self) -> &'static str {
+        match self {
+            BackgroundMode::Off => "off",
+            BackgroundMode::Blur => "blur",
+            BackgroundMode::Image => "image",
+        }
+    }
+}
+
+/// `segmentation`: how often the person mask is computed while a background mode is on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Segmentation {
+    /// Every frame (30 Hz).
+    #[default]
+    Full,
+    /// The frames without face detection (15 Hz): half the NPU time.
+    Light,
+}
+
+impl Segmentation {
+    /// The look.toml value.
+    pub fn name(self) -> &'static str {
+        match self {
+            Segmentation::Full => "full",
+            Segmentation::Light => "light",
+        }
+    }
+}
+
+/// The six steps, each -2..=2, and the background settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Look {
     /// Background brightness: the highlight anchor's target (lower = darker room).
@@ -68,6 +127,14 @@ pub struct Look {
     /// Noise reduction: more = cleaner and softer, less = crisper and grainier.
     #[serde(deserialize_with = "step")]
     pub denoise: i8,
+    pub background: BackgroundMode,
+    /// Blur strength: Light (-2) .. Strong (2).
+    #[serde(deserialize_with = "step")]
+    pub blur: i8,
+    /// The `.cvbg` picture of `background = "image"`: an absolute path, or empty (none).
+    #[serde(deserialize_with = "picture")]
+    pub background_image: PathBuf,
+    pub segmentation: Segmentation,
 }
 
 fn step<'de, D: Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
@@ -75,6 +142,16 @@ fn step<'de, D: Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
     match i8::try_from(v) {
         Ok(s) if (-2..=2).contains(&s) => Ok(s),
         _ => Err(D::Error::custom(format!("step {v} is outside -2..2"))),
+    }
+}
+
+/// `background_image` as the tray writes it: "" or an absolute path.
+fn picture<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+    let path = PathBuf::from(String::deserialize(d)?);
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(D::Error::custom(format!("background_image {path:?} is neither empty nor an absolute path")))
     }
 }
 
@@ -147,10 +224,56 @@ impl fmt::Display for Look {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "room {} face {} color {} sharpness {} warmth {} denoise {}",
-            self.room, self.face, self.color, self.sharpness, self.warmth, self.denoise
-        )
+            "room {} face {} color {} sharpness {} warmth {} denoise {} background {} blur {} segmentation {}",
+            self.room,
+            self.face,
+            self.color,
+            self.sharpness,
+            self.warmth,
+            self.denoise,
+            self.background.name(),
+            self.blur,
+            self.segmentation.name()
+        )?;
+        if !self.background_image.as_os_str().is_empty() {
+            write!(f, " image {}", self.background_image.display())?;
+        }
+        Ok(())
     }
+}
+
+/// The RGBA8 pixels of a `.cvbg` file's bytes, after checking its header and size (1920x1080).
+pub fn cvbg_pixels(data: &[u8]) -> Result<&[u8]> {
+    ensure!(data.len() >= CVBG_HEADER && data.starts_with(b"CVBG"), "not a .cvbg file");
+    let u16_at = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
+    let u32_at = |i: usize| u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+    let (version, flags, w, h) = (u16_at(4), u16_at(6), u32_at(8), u32_at(12));
+    ensure!(version == 1, ".cvbg version {version}, expected 1");
+    ensure!(flags == 0, ".cvbg flags {flags:#x}, expected 0");
+    ensure!((w, h) == (CVBG_W, CVBG_H), "a {w}x{h} .cvbg, expected {CVBG_W}x{CVBG_H}");
+    ensure!(data.len() == CVBG_BYTES, "{} bytes, a 1920x1080 .cvbg has {CVBG_BYTES}", data.len());
+    Ok(&data[CVBG_HEADER..])
+}
+
+/// Reads the `.cvbg` at `path`, checks it ([`cvbg_pixels`]) and uploads it as a 1920x1080 Rgba16f image of the
+/// sRGB-encoded values k / 255 (exact through the engine's u8 conversion), alpha 1. Allocates (the file, a staging
+/// buffer, the image) and waits for the GPU: for a helper thread at a look change, never the frame thread.
+pub fn load_cvbg(gpu: &Gpu, path: &Path) -> Result<Image> {
+    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let pixels = cvbg_pixels(&data).with_context(|| path.display().to_string())?;
+    let lut: [[u8; 2]; 256] = std::array::from_fn(|k| f16::from_f32(k as f32 / 255.0).to_bits().to_le_bytes());
+    let one = f16::ONE.to_bits().to_le_bytes();
+    let mut staging = gpu.buffer(CVBG_W as usize * CVBG_H as usize * 8, Mem::Upload)?;
+    for (dst, rgba) in staging.mapped_mut().as_chunks_mut::<8>().0.iter_mut().zip(pixels.as_chunks::<4>().0) {
+        let [r, g, b, _] = *rgba;
+        let [[r0, r1], [g0, g1], [b0, b1]] = [lut[r as usize], lut[g as usize], lut[b as usize]];
+        *dst = [r0, r1, g0, g1, b0, b1, one[0], one[1]];
+    }
+    let img = gpu.image(CVBG_W, CVBG_H, Fmt::Rgba16f)?;
+    let mut cmd = gpu.begin()?;
+    cmd.copy_buffer_to_image(&staging, &img);
+    cmd.submit_wait()?;
+    Ok(img)
 }
 
 /// The engine's look source: the file it re-reads on SIGHUP and the look in force.
@@ -174,12 +297,12 @@ impl LookFile {
         };
         match read {
             Ok(look) => {
-                self.current = look;
                 eprintln!("clearvideo: look {look}");
+                self.current = look;
             }
             Err(e) => eprintln!("clearvideo: {e:#}; keeping look {}", self.current),
         }
-        self.current
+        self.current.clone()
     }
 }
 
@@ -205,22 +328,74 @@ mod tests {
 
     #[test]
     fn a_full_file_parses() {
-        let text =
-            "# Written by clearvideo-tray.\nroom = -2\nface = 1\ncolor = 2\nsharpness = -1\nwarmth = 2\ndenoise = -1\n";
+        let text = "# Written by clearvideo-tray.\nroom = -2\nface = 1\ncolor = 2\nsharpness = -1\nwarmth = 2\n\
+                    denoise = -1\nbackground = \"image\"\nblur = 2\n\
+                    background_image = \"/home/u/.local/share/clearvideo/backgrounds/0123456789abcdef.cvbg\"\n\
+                    segmentation = \"light\"\n";
         let l = parse(text).unwrap();
-        assert_eq!(l, Look { room: -2, face: 1, color: 2, sharpness: -1, warmth: 2, denoise: -1 });
+        let want = Look {
+            room: -2,
+            face: 1,
+            color: 2,
+            sharpness: -1,
+            warmth: 2,
+            denoise: -1,
+            background: BackgroundMode::Image,
+            blur: 2,
+            background_image: "/home/u/.local/share/clearvideo/backgrounds/0123456789abcdef.cvbg".into(),
+            segmentation: Segmentation::Light,
+        };
+        assert_eq!(l, want);
     }
 
     #[test]
-    fn a_file_from_before_denoise_or_warmth_is_still_valid() {
+    fn a_file_from_before_denoise_warmth_or_background_is_still_valid() {
         let before_denoise =
             "# Written by clearvideo-tray.\nroom = -1\nface = 0\ncolor = 2\nsharpness = 1\nwarmth = -2\n";
         assert_eq!(
             parse(before_denoise).unwrap(),
-            Look { room: -1, color: 2, sharpness: 1, warmth: -2, denoise: 0, face: 0 }
+            Look { room: -1, color: 2, sharpness: 1, warmth: -2, ..Look::default() }
         );
         let before_warmth = "# Written by clearvideo-tray.\nroom = -1\nface = 0\ncolor = 2\nsharpness = 1\n";
         assert_eq!(parse(before_warmth).unwrap(), Look { room: -1, color: 2, sharpness: 1, ..Look::default() });
+        let l = parse("room = 1\ndenoise = 1\n").unwrap();
+        assert_eq!((l.background, l.blur, l.segmentation), (BackgroundMode::Off, 0, Segmentation::Full));
+        assert!(l.background_image.as_os_str().is_empty());
+    }
+
+    #[test]
+    fn each_background_key_alone_keeps_the_others_default() {
+        let blur = parse("background = \"blur\"\n").unwrap();
+        assert_eq!(blur, Look { background: BackgroundMode::Blur, ..Look::default() });
+        assert_eq!(parse("blur = -2\n").unwrap(), Look { blur: -2, ..Look::default() });
+        assert_eq!(parse("segmentation = \"light\"\n").unwrap().segmentation, Segmentation::Light);
+        assert_eq!(parse("background = \"off\"\nsegmentation = \"full\"\n").unwrap(), Look::default());
+    }
+
+    #[test]
+    fn unknown_background_values_are_invalid() {
+        assert!(err("background = \"blurred\"\n").contains("unknown variant `blurred`"));
+        assert!(err("segmentation = \"half\"\n").contains("unknown variant `half`"));
+        for text in ["background = \"Blur\"\n", "background = 1\n", "background = \"\"\n", "segmentation = true\n"] {
+            assert!(parse(text).is_err(), "{text} parsed");
+        }
+        for text in ["blur = 3\n", "blur = -3\n"] {
+            assert!(err(text).contains("outside -2..2"), "{text}: {}", err(text));
+        }
+        for text in ["blur = 1.0\n", "blur = \"1\"\n", "background_image = 7\n", "background_image = [\"/a\"]\n"] {
+            assert!(parse(text).is_err(), "{text} parsed");
+        }
+    }
+
+    #[test]
+    fn background_image_is_empty_or_an_absolute_path() {
+        assert_eq!(parse("background_image = \"\"\n").unwrap(), Look::default());
+        let abs = parse("background = \"image\"\nbackground_image = \"/tmp/a b/é.cvbg\"\n").unwrap();
+        assert_eq!(abs.background_image, PathBuf::from("/tmp/a b/é.cvbg"));
+        for path in ["a.cvbg", "./a.cvbg", "../a.cvbg", "~/a.cvbg", " /a.cvbg", "backgrounds/a.cvbg"] {
+            let text = format!("background_image = \"{path}\"\n");
+            assert!(err(&text).contains("neither empty nor an absolute path"), "{text}: {}", err(&text));
+        }
     }
 
     #[test]
@@ -277,7 +452,7 @@ mod tests {
         std::fs::write(&path, "room = -1\ncolor = 2\n").unwrap();
         let first = f.reload();
         assert_eq!(first, Look { room: -1, color: 2, ..Look::default() });
-        for bad in ["room = 7\n", "roam = 1\n", "room = \"x\"\n", "room = \n"] {
+        for bad in ["room = 7\n", "roam = 1\n", "room = \"x\"\n", "room = \n", "background = \"x\"\n", "blur = 9\n"] {
             std::fs::write(&path, bad).unwrap();
             assert_eq!(f.reload(), first, "{bad}");
         }
@@ -303,15 +478,62 @@ mod tests {
         // The look moves nothing else: the post-chain parameters of every step are the default's.
         assert!((-2..=2).all(|denoise| Look { denoise, ..Look::default() }.params() == LookParams::default()));
         // And the other steps do not move the denoise.
-        let others = Look { room: -2, face: 2, color: 1, sharpness: -1, warmth: 2, denoise: 0 };
+        let others = Look { room: -2, face: 2, color: 1, sharpness: -1, warmth: 2, ..Look::default() };
         assert_eq!(others.denoise_params(), DenoiseParams::default());
     }
 
     #[test]
-    fn the_log_line_lists_denoise_last() {
-        let l = Look { room: -2, face: 1, color: 2, sharpness: -1, warmth: 2, denoise: -1 };
-        assert_eq!(l.to_string(), "room -2 face 1 color 2 sharpness -1 warmth 2 denoise -1");
-        assert_eq!(Look::default().to_string(), "room 0 face 0 color 0 sharpness 0 warmth 0 denoise 0");
+    fn the_log_line_lists_every_setting() {
+        let l = Look { room: -2, face: 1, color: 2, sharpness: -1, warmth: 2, denoise: -1, ..Look::default() };
+        assert_eq!(
+            l.to_string(),
+            "room -2 face 1 color 2 sharpness -1 warmth 2 denoise -1 background off blur 0 segmentation full"
+        );
+        let bg = Look {
+            background: BackgroundMode::Image,
+            blur: -1,
+            background_image: "/b/c.cvbg".into(),
+            segmentation: Segmentation::Light,
+            ..Look::default()
+        };
+        assert_eq!(
+            bg.to_string(),
+            "room 0 face 0 color 0 sharpness 0 warmth 0 denoise 0 background image blur -1 segmentation light image \
+             /b/c.cvbg"
+        );
+    }
+
+    /// A .cvbg file's bytes: the header fields given, `pixels` bytes of pixel data.
+    fn cvbg(magic: &[u8; 4], version: u16, flags: u16, w: u32, h: u32, pixels: usize) -> Vec<u8> {
+        let mut d = magic.to_vec();
+        d.extend(version.to_le_bytes());
+        d.extend(flags.to_le_bytes());
+        d.extend(w.to_le_bytes());
+        d.extend(h.to_le_bytes());
+        d.resize(16 + pixels, 0x5a);
+        d
+    }
+
+    #[test]
+    fn a_cvbg_needs_its_exact_header_and_size() {
+        let size = 1920 * 1080 * 4;
+        let good = cvbg(b"CVBG", 1, 0, 1920, 1080, size);
+        assert_eq!(cvbg_pixels(&good).unwrap().len(), size);
+        let bad = [
+            (cvbg(b"CVBM", 1, 0, 1920, 1080, size), "not a .cvbg file"),
+            (cvbg(b"CVBG", 2, 0, 1920, 1080, size), "version 2"),
+            (cvbg(b"CVBG", 1, 1, 1920, 1080, size), "flags 0x1"),
+            (cvbg(b"CVBG", 1, 0, 1280, 720, 1280 * 720 * 4), "a 1280x720 .cvbg"),
+            (cvbg(b"CVBG", 1, 0, 1080, 1920, size), "a 1080x1920 .cvbg"),
+            (cvbg(b"CVBG", 1, 0, 1920, 1080, size - 1), "bytes"),
+            (cvbg(b"CVBG", 1, 0, 1920, 1080, size + 4), "bytes"),
+            (b"CVBG\x01\x00".to_vec(), "not a .cvbg file"),
+            (Vec::new(), "not a .cvbg file"),
+        ];
+        for (data, want) in bad {
+            let e = format!("{:#}", cvbg_pixels(&data).unwrap_err());
+            assert!(e.contains(want), "{} bytes: {e}", data.len());
+        }
     }
 
     #[test]

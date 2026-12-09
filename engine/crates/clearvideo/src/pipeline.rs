@@ -8,15 +8,30 @@
 //! Face detection runs on its own thread: on a detection frame, YuNet starts as soon as pre submission A has written
 //! its input and runs while the CPU calibrates and the GPU runs pre submission B; the frame joins it before the
 //! backbone (the NPU context takes one call at a time) and before the post-chain needs its boxes.
+//!
+//! Person segmentation, while `background` is blur or image, runs on a third thread (`cv-seg`). It opens its NPU
+//! handle (about 121 ms) when a session's first frame wants it, closes it (about 10 ms) when the background turns
+//! off or the session ends, and reopens it with backoff after an error. A frame that segments writes the network
+//! input at the end of pre submission B and starts the call after its backbone: the call (about 9.5 ms) runs while
+//! the frame finishes its post-chain, in the time the NPU would idle until the next frame's YuNet. The next frame
+//! joins it before its own pre submission B, which first copies the alpha into the older of two mask images: the
+//! mask is one frame late and the frame never waits on the camera's cadence. Every NPU call holds the one `NpuLink`,
+//! so segmentation never overlaps YuNet or the backbone (the first resident dispatch after it reloads the resident
+//! design, about 1.9 ms). At the light rate only the frames without face detection segment. The post-chain's
+//! hand-off (`cv_post::Background`) carries the latest valid mask, or none (the start, an outage, a build without
+//! segmentation: the whole frame is background).
 
 use crate::face::{FaceTracker, SlotState};
-use crate::look::Look;
+use crate::look::{BackgroundMode, Look, Segmentation, load_cvbg};
 use crate::signals;
-use anyhow::{Context, Result, ensure};
-use cv_gpu::{Buffer, DecodeTimings, Decoder, Gpu, Image, Mem, PackOut, Timestamps};
-use cv_npu::{FACE_LUMA_LEN, Faces, Npu, Svdlut};
-use cv_post::{FACE_SLOTS, LookParams, PostChain, PostParams, PostState, PostTimings};
-use cv_pre::{PreChain, RGB224_BYTES};
+use crate::state::BackgroundState;
+use anyhow::{Context, Result, anyhow, ensure};
+use cv_gpu::{Buffer, DecodeTimings, Decoder, Fmt, Gpu, Image, Mem, PackOut, Timestamps};
+use cv_npu::{FACE_LUMA_LEN, Faces, Npu, SEG_ALPHA_BYTES, SEG_IN_ROW, Seg, SegLib, Svdlut};
+use cv_post::{
+    Background, FACE_SLOTS, Fill, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState, PostTimings,
+};
+use cv_pre::{PreChain, RGB224_BYTES, SEG_INPUT_BYTES, SegWork};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -31,6 +46,16 @@ const NPU_RETRY_FIRST: Duration = Duration::from_secs(1);
 const NPU_RETRY_MAX: Duration = Duration::from_secs(30);
 const NPU_FIX: &str = "build and install the NPU design with ./build-npu.sh (in the ClearVideo checkout), or set \
                        enhance = false (--enhance false) for the bypass";
+/// The `background` status in the bypass.
+const BYPASS: &str = "the engine runs without enhancement (enhance = false)";
+
+// The network's input pass, the shim and the mask images agree on the mask's size.
+const _: () = assert!(
+    MASK_W as usize == cv_npu::SEG_W
+        && MASK_H as usize == cv_npu::SEG_H
+        && SEG_INPUT_BYTES == SEG_IN_ROW * cv_npu::SEG_H
+        && SEG_ALPHA_BYTES == (MASK_W * MASK_H) as usize
+);
 
 /// Why a frame produced no image.
 #[derive(Debug)]
@@ -57,6 +82,8 @@ pub struct Timings<'a> {
     pub post: Option<PostTimings>,
     pub backbone_ms: Option<f32>,
     pub face_ms: Option<f32>,
+    /// The segmentation call whose mask this frame uploaded (it ran after the previous frame's backbone).
+    pub seg_ms: Option<f32>,
 }
 
 /// One tracked face after the last frame (`Scalars::faces`).
@@ -73,6 +100,18 @@ pub struct FaceInfo {
     pub median: Option<f32>,
     /// This face's EMA'd log gain (before the ramp); None before its first measurement.
     pub log_gain: Option<f32>,
+}
+
+/// The background of the last frame (`Scalars::background`, None while it is off).
+#[derive(Clone, Copy, Debug)]
+pub struct BackgroundScalars {
+    /// What replaced the background: `Blur`, or `Image` once its picture is in (blur while it loads, is missing or
+    /// is invalid).
+    pub fill: BackgroundMode,
+    pub blur: i8,
+    pub segmentation: Segmentation,
+    /// The mask the frame was given: its source frame and age; None = no mask, the whole frame was background.
+    pub mask: Option<(u64, u64)>,
 }
 
 /// The scalar state after the last frame (enhance only).
@@ -111,6 +150,8 @@ pub struct Scalars {
     pub look: LookParams,
     /// The tables come from this frame's backbone dispatch (false: the NPU is down, the last good tables were used).
     pub npu_ok: bool,
+    /// The background hand-off of this frame (None: off).
+    pub background: Option<BackgroundScalars>,
 }
 
 /// MJPEG -> the final frame packed for output (YUYV or rgb24, from the working image before its u8 clip). With
@@ -129,28 +170,67 @@ impl Pipeline {
     }
 
     /// Back to the initial stage state (a new stream: the next frame is a first frame, the EMAs start over, no
-    /// face). The last good SVDLUT tables are kept for an NPU outage.
+    /// face, no mask). The last good SVDLUT tables are kept for an NPU outage.
     pub fn reset(&mut self) {
         if let Some(e) = &mut self.enhance {
             e.pre.reset();
             e.post.reset();
             e.svdlut.reset();
             e.face.reset();
+            e.drop_masks();
         }
     }
 
-    /// Switches the pre-chain's noise reduction and the post-chain to `look` from the next frame (no state is reset;
-    /// the EMAs ramp, the MCTF history carries over). The bypass has no look to apply.
+    /// The end of a streaming session: [`Pipeline::reset`], and the segmentation handle closes (on its thread) until
+    /// a frame of the next session wants it.
+    pub fn end_session(&mut self) {
+        self.reset();
+        if let Some(e) = &mut self.enhance {
+            e.want_seg(false);
+        }
+    }
+
+    /// Switches the pre-chain's noise reduction, the post-chain and the background to `look` from the next frame (no
+    /// state is reset; the EMAs ramp, the MCTF history carries over). Image mode's picture loads on a helper thread
+    /// (blur until it is in). The bypass has no look to apply.
     pub fn set_look(&mut self, look: &Look) {
         if let Some(e) = &mut self.enhance {
             e.pre.set_denoise(look.denoise_params());
             e.post.set_look(&look.params());
+            e.set_background(look);
+        }
+    }
+
+    /// Waits until the look's background is in force: its picture loaded (or failed) and, with a background mode on,
+    /// the segmentation handle open (or its open failed). `offline` calls it after `set_look`, so that a replay does
+    /// not depend on how fast they were; `run` never waits for them.
+    pub fn settle(&mut self) {
+        if let Some(e) = &mut self.enhance {
+            e.bg.take_loaded(true);
+            if e.bg.mode != BackgroundMode::Off && e.npu.has_seg() {
+                e.npu.open_seg_and_wait();
+                e.seg_wanted = true;
+            }
         }
     }
 
     /// The NPU is in an outage: frames are post-processed with the last good tables and face box.
     pub fn npu_down(&self) -> bool {
         self.enhance.as_ref().is_some_and(|e| e.npu.link().down)
+    }
+
+    /// The `background` status file's line: whether this NPU build segments, and whether segmentation is in an
+    /// outage. No allocation unless the outage's message changed.
+    pub fn background_state(&mut self) -> BackgroundState<'_> {
+        let Some(e) = &mut self.enhance else { return BackgroundState::Unavailable(BYPASS) };
+        if let Some(reason) = &e.seg_unavailable {
+            return BackgroundState::Unavailable(reason);
+        }
+        e.npu.sync_seg_error(&mut e.seg_error);
+        match &e.seg_error.1 {
+            Some(error) => BackgroundState::Error(error),
+            None => BackgroundState::Available,
+        }
     }
 
     /// Processes one camera JPEG captured at `ts_ns` (source time, ns: the capture timestamp live, the frame index at
@@ -183,13 +263,14 @@ impl Pipeline {
     pub fn timings(&self) -> Timings<'_> {
         let decode = self.decoder.timings();
         match &self.enhance {
-            None => Timings { decode, pre: None, post: None, backbone_ms: None, face_ms: None },
+            None => Timings { decode, pre: None, post: None, backbone_ms: None, face_ms: None, seg_ms: None },
             Some(e) => Timings {
                 decode,
                 pre: Some(e.pre.timestamps()),
                 post: Some(e.post.timings()),
                 backbone_ms: e.backbone_ms,
                 face_ms: e.face_ms,
+                seg_ms: e.seg_ms,
             },
         }
     }
@@ -238,6 +319,7 @@ impl Pipeline {
             post,
             look: *e.post.look(),
             npu_ok: e.backbone_ms.is_some(),
+            background: e.background,
         })
     }
 
@@ -245,9 +327,29 @@ impl Pipeline {
     pub fn tables(&self) -> Option<(&[f32], &[f32], [f32; 3])> {
         self.enhance.as_ref().map(|e| e.svdlut.tables())
     }
+
+    /// The last frame's pre-chain output (`offline --dump-seg`).
+    pub fn pre_output(&self) -> Option<&Image> {
+        self.enhance.as_ref().map(|e| e.pre.output())
+    }
+
+    /// `read` of the segmentation input the last frame wrote (`SEG_INPUT_BYTES`), once its call has read it too;
+    /// None when the last frame did not segment (`offline --dump-seg`).
+    pub fn seg_input<T>(&self, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        let e = self.enhance.as_ref().filter(|e| e.seg_ran)?;
+        Some(read(e.npu.seg_input().mapped()))
+    }
+
+    /// The latest valid mask image (R8u 512x320) and the frame it was computed from (`offline --dump-seg`).
+    pub fn mask(&self) -> Option<(&Image, u64)> {
+        let (mask, _) = self.enhance.as_ref()?.masks.latest(0);
+        mask.map(|m| (m.image, m.frame))
+    }
 }
 
 struct Enhance {
+    /// For the background picture's loader thread.
+    gpu: Gpu,
     pre: PreChain,
     post: PostChain,
     svdlut: Svdlut,
@@ -264,17 +366,38 @@ struct Enhance {
     detection: Option<Option<f32>>,
     backbone_ms: Option<f32>,
     face_ms: Option<f32>,
+    bg: BgState,
+    masks: Masks,
+    /// Why this NPU build cannot segment (for the whole run); None: it can.
+    seg_unavailable: Option<String>,
+    /// The segmentation outage's message as last copied from the `cv-seg` thread, with its generation.
+    seg_error: (u64, Option<String>),
+    /// The number of the next frame: frames processed so far.
+    frames: u64,
+    /// What the segmentation thread was last asked for: an open handle.
+    seg_wanted: bool,
+    /// A segmentation call was started and not joined yet.
+    seg_pending: bool,
+    /// The last frame wrote the segmentation input (and started its call).
+    seg_ran: bool,
+    seg_ms: Option<f32>,
+    background: Option<BackgroundScalars>,
 }
 
 impl Enhance {
     fn new(gpu: &Gpu) -> Result<Enhance> {
         let (link, svdlut) = NpuLink::open()?;
         let npu_dir = link.npu.dir().to_path_buf();
+        let (seg, seg_unavailable) = match link.npu.seg_lib() {
+            Ok(lib) => (Some(SegShared::new(gpu, lib)?), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
         Ok(Enhance {
+            gpu: gpu.clone(),
             pre: PreChain::new(gpu)?,
             post: PostChain::new(gpu)?,
             svdlut,
-            npu: NpuWorker::new(link, gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?)?,
+            npu: NpuWorker::new(link, gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?, seg)?,
             npu_dir,
             face: FaceTracker::default(),
             tables: false,
@@ -284,10 +407,67 @@ impl Enhance {
             detection: None,
             backbone_ms: None,
             face_ms: None,
+            bg: BgState::default(),
+            masks: Masks::new(gpu)?,
+            seg_unavailable,
+            seg_error: (0, None),
+            frames: 0,
+            seg_wanted: false,
+            seg_pending: false,
+            seg_ran: false,
+            seg_ms: None,
+            background: None,
         })
     }
 
+    /// The background part of a look change.
+    fn set_background(&mut self, look: &Look) {
+        let bg = &mut self.bg;
+        (bg.mode, bg.blur, bg.rate) = (look.background, look.blur, look.segmentation);
+        match bg.mode {
+            BackgroundMode::Off => {
+                bg.picture = None;
+                bg.loading = None;
+                self.drop_masks();
+                self.want_seg(false);
+            }
+            BackgroundMode::Blur => {
+                bg.picture = None;
+                bg.loading = None;
+            }
+            BackgroundMode::Image => bg.request(&self.gpu, &look.background_image),
+        }
+        if let (true, Some(reason)) = (self.bg.mode != BackgroundMode::Off, &self.seg_unavailable) {
+            eprintln!(
+                "clearvideo: background {} without person segmentation ({reason}): the whole frame is background",
+                self.bg.mode.name()
+            );
+        }
+    }
+
+    /// Asks the segmentation thread to open (or close) its handle, if that changes anything.
+    fn want_seg(&mut self, want: bool) {
+        if want != self.seg_wanted && self.npu.has_seg() {
+            self.npu.want_seg(want);
+            self.seg_wanted = want;
+        }
+    }
+
+    /// No mask is valid any more (a new stream, the background off); a call in flight is joined and dropped.
+    fn drop_masks(&mut self) {
+        if std::mem::take(&mut self.seg_pending) {
+            // Its result is not used; a wedged call fails the next frame that starts one.
+            let _ = self.npu.join_seg();
+        }
+        self.masks.clear();
+    }
+
     fn frame(&mut self, gpu: &Gpu, input: &Image, ts_ns: u64, out: &PackOut) -> Result<()> {
+        let frame = self.frames;
+        self.frames += 1;
+        self.bg.take_loaded(false);
+        let seg_on = self.bg.mode != BackgroundMode::Off && self.npu.has_seg();
+        self.want_seg(seg_on);
         // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.
         self.face.tick(ts_ns, !self.npu.link().down);
         let detect = self.face.due();
@@ -298,10 +478,31 @@ impl Enhance {
         if detect {
             self.npu.start_face(self.tables);
         }
-        let pre = pre.submit_b(gpu);
+        // The previous frame's segmentation call: its mask is this frame's (one frame late), uploaded first thing in
+        // submission B.
+        self.seg_ms = None;
+        let mut fresh = None;
+        if std::mem::take(&mut self.seg_pending) {
+            let (source, result) = self.npu.join_seg()?;
+            if let Ok(ms) = result {
+                self.seg_ms = Some(ms);
+                fresh = seg_on.then_some(source);
+            }
+        }
+        // This frame's segmentation: every frame (full) or the frames without face detection (light), once the
+        // handle is open. Its input is the last pass of submission B.
+        self.seg_ran = seg_on && (self.bg.rate == Segmentation::Full || !detect) && self.npu.seg_ready();
+        let seg_input = self.seg_ran.then(|| self.npu.seg_input());
+        let alpha = fresh.map(|_| self.npu.seg_alpha());
+        let work = SegWork { input: seg_input.as_deref(), mask: alpha.as_deref().map(|a| (a, self.masks.next())) };
+        let pre = pre.submit_b(gpu, work);
+        drop((seg_input, alpha));
         // Joined whatever submission B did: a face job never outlives its frame.
         let found = if detect { self.npu.join_face() } else { Ok(None) };
         let pre = pre?;
+        if let Some(source) = fresh {
+            self.masks.uploaded(source);
+        }
         self.face_ms = None;
         let mut ran = false;
         if let Some((faces, ms)) = found? {
@@ -317,6 +518,21 @@ impl Enhance {
             self.tables = true;
             self.backbone_ms = Some(ms);
         }
+        // Segmentation after the backbone, on cv-seg, while this frame finishes (the next one joins it).
+        if self.seg_ran {
+            self.npu.start_seg(frame);
+            self.seg_pending = true;
+        }
+        let background = handoff(&self.bg, &self.masks, frame, pre.flow);
+        self.background = background.as_ref().map(|b| BackgroundScalars {
+            fill: match b.fill {
+                Fill::Blur => BackgroundMode::Blur,
+                Fill::Image(_) => BackgroundMode::Image,
+            },
+            blur: b.blur,
+            segmentation: self.bg.rate,
+            mask: b.mask.map(|m| (m.frame, m.age)),
+        });
         self.sigma = pre.sigma;
         self.scene_p95 = pre.scene_p95;
         self.face_used = self.face.primary_rect();
@@ -325,6 +541,125 @@ impl Enhance {
         let (gtab, ltab, bias) = self.svdlut.tables();
         let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95 };
         self.post.run_packed(gpu, pre.image, &params, out)
+    }
+}
+
+/// The post-chain's background hand-off for frame `frame` (None: off).
+fn handoff<'a>(bg: &'a BgState, masks: &'a Masks, frame: u64, flow: Option<&'a Image>) -> Option<Background<'a>> {
+    if bg.mode == BackgroundMode::Off {
+        return None;
+    }
+    let fill = match (bg.mode, &bg.picture) {
+        (BackgroundMode::Image, Some((_, picture))) => Fill::Image(picture),
+        _ => Fill::Blur,
+    };
+    let (mask, previous) = masks.latest(frame);
+    Some(Background { fill, blur: bg.blur, mask, previous, flow, frame })
+}
+
+/// The background settings in force and image mode's picture.
+#[derive(Default)]
+struct BgState {
+    mode: BackgroundMode,
+    blur: i8,
+    rate: Segmentation,
+    /// Image mode's picture and its path, once loaded.
+    picture: Option<(PathBuf, Image)>,
+    /// A picture loading on a helper thread (`cv-bg`): its path and the thread.
+    loading: Option<(PathBuf, JoinHandle<Result<Image>>)>,
+}
+
+impl BgState {
+    /// Image mode's picture is `path`: kept if it is the one shown or loading, else loaded and uploaded on a helper
+    /// thread, while the picture shown stays until the new one is in. No picture (blur), logged, when `path` is empty
+    /// or the thread cannot start.
+    fn request(&mut self, gpu: &Gpu, path: &Path) {
+        if self.picture.as_ref().is_some_and(|(p, _)| p == path) {
+            self.loading = None;
+            return;
+        }
+        if self.loading.as_ref().is_some_and(|(p, _)| p == path) {
+            return;
+        }
+        let started = if path.as_os_str().is_empty() {
+            Err(anyhow!("background_image is not set"))
+        } else {
+            let (gpu, file) = (gpu.clone(), path.to_path_buf());
+            // The loader inherits the blocked signals, as do the threads the GPU driver starts on it.
+            signals::blocked(|| std::thread::Builder::new().name("cv-bg".into()).spawn(move || load_cvbg(&gpu, &file)))
+                .context("could not start the background picture loader")
+        };
+        match started {
+            Ok(thread) => self.loading = Some((path.to_path_buf(), thread)),
+            Err(e) => self.fall_back(path, &e),
+        }
+    }
+
+    /// Takes in a finished load (the frame thread, every frame: nothing to do and no allocation unless one finished);
+    /// `wait`: one still running is waited for.
+    fn take_loaded(&mut self, wait: bool) {
+        if !self.loading.as_ref().is_some_and(|(_, thread)| wait || thread.is_finished()) {
+            return;
+        }
+        let (path, thread) = self.loading.take().expect("checked above");
+        match thread.join() {
+            Ok(Ok(picture)) => {
+                eprintln!("clearvideo: background image {}", path.display());
+                self.picture = Some((path, picture));
+            }
+            Ok(Err(e)) => self.fall_back(&path, &e),
+            Err(_) => self.fall_back(&path, &anyhow!("the picture loader panicked")),
+        }
+    }
+
+    /// The picture is unusable: blur at the current strength, logged.
+    fn fall_back(&mut self, path: &Path, e: &anyhow::Error) {
+        eprintln!("clearvideo: background image \"{}\": {e:#}; using blur {}", path.display(), self.blur);
+        self.picture = None;
+        self.loading = None;
+    }
+}
+
+/// The person masks: two R8u 512x320 images, double-buffered (a new mask goes into the older one, so the latest and
+/// the one before stay readable), with the frame each was computed from.
+struct Masks {
+    images: [Image; 2],
+    /// The source frame of each image's mask; None: no valid mask in it.
+    frames: [Option<u64>; 2],
+    /// The image of the latest mask.
+    cur: usize,
+}
+
+impl Masks {
+    fn new(gpu: &Gpu) -> Result<Masks> {
+        let image = || gpu.image(MASK_W, MASK_H, Fmt::R8u);
+        Ok(Masks { images: [image()?, image()?], frames: [None; 2], cur: 0 })
+    }
+
+    /// The image the next mask is uploaded into: the older one.
+    fn next(&self) -> &Image {
+        &self.images[self.cur ^ 1]
+    }
+
+    /// The mask of frame `source` is in [`Masks::next`]: it becomes the latest.
+    fn uploaded(&mut self, source: u64) {
+        self.cur ^= 1;
+        self.frames[self.cur] = Some(source);
+    }
+
+    fn clear(&mut self) {
+        self.frames = [None; 2];
+    }
+
+    /// The latest valid mask and the one before it, as frame `now` sees them.
+    fn latest(&self, now: u64) -> (Option<Mask<'_>>, Option<Mask<'_>>) {
+        let mask = |i: usize| {
+            self.frames[i].map(|frame| Mask { image: &self.images[i], frame, age: now.saturating_sub(frame) })
+        };
+        match mask(self.cur) {
+            Some(latest) => (Some(latest), mask(self.cur ^ 1)),
+            None => (None, None),
+        }
     }
 }
 
@@ -396,20 +731,31 @@ impl NpuLink {
         self.retry_at = Instant::now() + self.backoff;
         self.backoff = (self.backoff * 2).min(NPU_RETRY_MAX);
     }
+
+    /// One segmentation call on `seg` while this link is held, so that it never overlaps YuNet or the backbone: its
+    /// wall ms. A failure is the segmentation handle's alone (the resident design's policy is untouched).
+    fn segment(&mut self, seg: &mut Seg, input: &[u8], alpha: &mut [u8]) -> Result<f32> {
+        let t0 = Instant::now();
+        seg.run(input, SEG_IN_ROW, alpha)?;
+        Ok(t0.elapsed().as_secs_f32() * 1e3)
+    }
 }
 
-/// How long a frame waits for its face job. The shim bounds every call (a hung dispatch returns within about 10 s,
-/// once the driver ended the run), and a reopen before it takes well under a second: a job still running after this
-/// is a wedged face thread, and the frame fails.
-const FACE_JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a frame waits for its face job, or for the previous frame's segmentation call. The shim bounds every
+/// call (a hung dispatch returns within about 10 s, once the driver ended the run), and a reopen before it takes well
+/// under a second: a job still running after this is a wedged NPU thread, and the frame fails.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The NPU on two threads: the frame thread runs the backbone, the face thread YuNet. Both go through the one
-/// `NpuLink` (one context, its failure policy); the frame thread starts a face job only after pre submission A wrote
-/// the face input and joins it before the next NPU or face-input use, so neither is ever touched by both threads at
-/// once. Fixed resources, nothing allocated per frame.
+/// The NPU on three threads: the frame thread runs the backbone, the face thread YuNet, the segmentation thread (with
+/// a build that has it) person segmentation. All go through the one `NpuLink` (one context and its failure policy for
+/// the resident design; the segmentation handle is the segmentation thread's own); the frame thread starts a face
+/// job only after pre submission A wrote the face input, and a segmentation job only after pre submission B wrote its
+/// input, and joins each before the next use of that input (or of the alpha), so no buffer is ever touched by two
+/// threads at once. Fixed resources, nothing allocated per frame.
 struct NpuWorker {
     shared: Arc<NpuShared>,
     thread: Option<JoinHandle<()>>,
+    seg_thread: Option<JoinHandle<()>>,
 }
 
 struct NpuShared {
@@ -420,6 +766,8 @@ struct NpuShared {
     job: Mutex<FaceJob>,
     /// Notified on every change of `job`.
     changed: Condvar,
+    /// None: this NPU build cannot segment.
+    seg: Option<SegShared>,
 }
 
 enum FaceJob {
@@ -434,20 +782,113 @@ enum FaceJob {
     Exit,
 }
 
+/// The segmentation side of `NpuShared`.
+struct SegShared {
+    lib: SegLib,
+    /// The network input (`SEG_INPUT_BYTES`, host-readable, rows of `SEG_IN_ROW`): pre submission B writes it, a job
+    /// reads it.
+    input: Mutex<Buffer>,
+    /// The alpha (`SEG_ALPHA_BYTES`, host-written): a job writes it, the next frame's pre submission B uploads it.
+    alpha: Mutex<Buffer>,
+    state: Mutex<SegState>,
+    /// Notified on every change of `state`.
+    changed: Condvar,
+}
+
+struct SegState {
+    /// The frame thread wants an open handle (a background mode is on in a session).
+    want: bool,
+    /// A handle is open: jobs can run.
+    ready: bool,
+    /// Opens attempted so far.
+    attempts: u64,
+    /// The outage being retried with backoff: the last open or call error; None: none.
+    error: Option<String>,
+    /// Bumped on every change of `error`, so the frame thread copies it only then.
+    error_gen: u64,
+    job: SegJob,
+    /// The segmentation thread ends (after the job in progress), closing its handle.
+    exit: bool,
+}
+
+enum SegJob {
+    Idle,
+    /// Segment the input of frame `frame`.
+    Run {
+        frame: u64,
+    },
+    /// The call's wall ms, or its error.
+    Done {
+        frame: u64,
+        result: Result<f32>,
+    },
+}
+
+impl SegShared {
+    fn new(gpu: &Gpu, lib: SegLib) -> Result<SegShared> {
+        Ok(SegShared {
+            lib,
+            input: Mutex::new(gpu.buffer(SEG_INPUT_BYTES, Mem::Readback)?),
+            alpha: Mutex::new(gpu.buffer(SEG_ALPHA_BYTES, Mem::Upload)?),
+            state: Mutex::new(SegState {
+                want: false,
+                ready: false,
+                attempts: 0,
+                error: None,
+                error_gen: 0,
+                job: SegJob::Idle,
+                exit: false,
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, SegState> {
+        self.state.lock().unwrap()
+    }
+}
+
+impl SegState {
+    /// An open or a call failed: the outage's message (the first of an outage is logged).
+    fn failed(&mut self, e: &anyhow::Error) {
+        if self.error.is_none() {
+            eprintln!(
+                "clearvideo: {e:#}; the whole frame is background until NPU segmentation works again, retrying with \
+                 backoff"
+            );
+        }
+        self.error = Some(format!("{e:#}"));
+        self.error_gen += 1;
+    }
+
+    /// No outage any more (a handle opened, or none is wanted).
+    fn recovered(&mut self) {
+        if self.error.take().is_some() {
+            self.error_gen += 1;
+        }
+    }
+}
+
 impl NpuWorker {
-    fn new(link: NpuLink, luma: Buffer) -> Result<NpuWorker> {
+    fn new(link: NpuLink, luma: Buffer, seg: Option<SegShared>) -> Result<NpuWorker> {
+        let has_seg = seg.is_some();
         let shared = Arc::new(NpuShared {
             link: Mutex::new(link),
             luma: Mutex::new(luma),
             job: Mutex::new(FaceJob::Idle),
             changed: Condvar::new(),
+            seg,
         });
-        let face = shared.clone();
-        // It inherits the blocked signals, as do the XRT threads a reopen on it starts: they stay the frame thread's.
-        let thread =
-            signals::blocked(|| std::thread::Builder::new().name("cv-face".into()).spawn(move || face.serve()))
-                .context("could not start the face-detection thread")?;
-        Ok(NpuWorker { shared, thread: Some(thread) })
+        // They inherit the blocked signals, as do the XRT threads an open or reopen on them starts: the signals stay
+        // the frame thread's.
+        let spawn = |name: &str, serve: fn(&NpuShared)| {
+            let shared = shared.clone();
+            signals::blocked(|| std::thread::Builder::new().name(name.into()).spawn(move || serve(&shared)))
+                .with_context(|| format!("could not start the {name} thread"))
+        };
+        let thread = spawn("cv-face", NpuShared::serve)?;
+        let seg_thread = if has_seg { Some(spawn("cv-seg", NpuShared::serve_seg)?) } else { None };
+        Ok(NpuWorker { shared, thread: Some(thread), seg_thread })
     }
 
     fn link(&self) -> MutexGuard<'_, NpuLink> {
@@ -467,28 +908,101 @@ impl NpuWorker {
     /// Waits for the job `start_face` started: its faces and wall ms, None while the NPU is down.
     fn join_face(&self) -> Result<Option<(Faces, f32)>> {
         let job = self.shared.job.lock().unwrap();
-        let (mut job, wait) = self
-            .shared
-            .changed
-            .wait_timeout_while(job, FACE_JOIN_TIMEOUT, |j| matches!(j, FaceJob::Run { .. }))
-            .unwrap();
-        ensure!(!wait.timed_out(), "NPU face detection did not return within {FACE_JOIN_TIMEOUT:?}");
+        let (mut job, wait) =
+            self.shared.changed.wait_timeout_while(job, JOIN_TIMEOUT, |j| matches!(j, FaceJob::Run { .. })).unwrap();
+        ensure!(!wait.timed_out(), "NPU face detection did not return within {JOIN_TIMEOUT:?}");
         match std::mem::replace(&mut *job, FaceJob::Idle) {
             FaceJob::Done(found) => found,
             _ => unreachable!("join_face without start_face"),
+        }
+    }
+
+    fn has_seg(&self) -> bool {
+        self.shared.seg.is_some()
+    }
+
+    fn seg(&self) -> &SegShared {
+        self.shared.seg.as_ref().expect("only called with segmentation")
+    }
+
+    /// Asks the segmentation thread for an open handle (`true`) or none.
+    fn want_seg(&self, want: bool) {
+        self.seg().state().want = want;
+        self.seg().changed.notify_all();
+    }
+
+    /// Asks for an open handle and waits until one is open or an attempt failed.
+    fn open_seg_and_wait(&self) {
+        let seg = self.seg();
+        let mut state = seg.state();
+        let attempts = state.attempts;
+        state.want = true;
+        seg.changed.notify_all();
+        drop(seg.changed.wait_while(state, |s| !s.ready && s.attempts == attempts).unwrap());
+    }
+
+    fn seg_ready(&self) -> bool {
+        self.seg().state().ready
+    }
+
+    /// Copies the segmentation outage's message into `copy` (generation, message) if it changed since.
+    fn sync_seg_error(&self, copy: &mut (u64, Option<String>)) {
+        let Some(seg) = &self.shared.seg else { return };
+        let state = seg.state();
+        if state.error_gen != copy.0 {
+            *copy = (state.error_gen, state.error.clone());
+        }
+    }
+
+    fn seg_input(&self) -> MutexGuard<'_, Buffer> {
+        self.seg().input.lock().unwrap()
+    }
+
+    fn seg_alpha(&self) -> MutexGuard<'_, Buffer> {
+        self.seg().alpha.lock().unwrap()
+    }
+
+    /// Starts segmenting frame `frame`'s input.
+    fn start_seg(&self, frame: u64) {
+        self.seg().state().job = SegJob::Run { frame };
+        self.seg().changed.notify_all();
+    }
+
+    /// Waits for the call `start_seg` started: its frame, and its wall ms or error (the segmentation thread logged
+    /// the outage and reopens with backoff).
+    fn join_seg(&self) -> Result<(u64, Result<f32>)> {
+        let seg = self.seg();
+        let (mut state, wait) =
+            seg.changed.wait_timeout_while(seg.state(), JOIN_TIMEOUT, |s| matches!(s.job, SegJob::Run { .. })).unwrap();
+        ensure!(!wait.timed_out(), "NPU segmentation did not return within {JOIN_TIMEOUT:?}");
+        match std::mem::replace(&mut state.job, SegJob::Idle) {
+            SegJob::Done { frame, result } => Ok((frame, result)),
+            _ => unreachable!("join_seg without start_seg"),
         }
     }
 }
 
 impl Drop for NpuWorker {
     /// Ends the face thread and joins it, unless a job is still running (after a join timed out): that one may never
-    /// return, and the exit must not wait for it.
+    /// return, and the exit must not wait for it. The segmentation thread finishes a call in progress (bounded by the
+    /// shim), closes its handle and is joined, unless that call is wedged.
     fn drop(&mut self) {
         let running =
             matches!(std::mem::replace(&mut *self.shared.job.lock().unwrap(), FaceJob::Exit), FaceJob::Run { .. });
         self.shared.changed.notify_all();
         if let Some(thread) = self.thread.take()
             && !running
+        {
+            let _ = thread.join();
+        }
+        let Some(seg) = &self.shared.seg else { return };
+        let (mut state, wait) =
+            seg.changed.wait_timeout_while(seg.state(), JOIN_TIMEOUT, |s| matches!(s.job, SegJob::Run { .. })).unwrap();
+        state.exit = true;
+        drop(state);
+        seg.changed.notify_all();
+        if let Some(thread) = self.seg_thread.take()
+            && !wait.timed_out()
         {
             let _ = thread.join();
         }
@@ -514,5 +1028,79 @@ impl NpuShared {
             *job = FaceJob::Done(found);
             self.changed.notify_all();
         }
+    }
+
+    /// The segmentation thread: owns the handle (opened while wanted, after a failure once its backoff passed;
+    /// closed when no longer wanted or poisoned) and runs one call per job holding the link, until `exit`.
+    fn serve_seg(&self) {
+        let seg = self.seg.as_ref().expect("cv-seg runs only with segmentation");
+        let mut handle: Option<Seg> = None;
+        let (mut retry_at, mut backoff) = (Instant::now(), NPU_RETRY_FIRST);
+        let mut state = seg.state();
+        while !state.exit {
+            if let SegJob::Run { frame } = state.job {
+                drop(state);
+                let result = match handle.as_mut() {
+                    Some(h) => {
+                        let (mut input, mut alpha) = (seg.input.lock().unwrap(), seg.alpha.lock().unwrap());
+                        self.link.lock().unwrap().segment(h, input.mapped(), alpha.mapped_mut())
+                    }
+                    None => Err(anyhow!("NPU segmentation has no open handle")),
+                };
+                if result.is_err() {
+                    // Poisoned: closed now, reopened after the backoff.
+                    handle = None;
+                }
+                state = seg.state();
+                if let Err(e) = &result {
+                    state.failed(e);
+                    retry_at = Instant::now() + backoff;
+                    backoff = (backoff * 2).min(NPU_RETRY_MAX);
+                }
+                state.ready = handle.is_some();
+                state.job = SegJob::Done { frame, result };
+                seg.changed.notify_all();
+            } else if state.want && handle.is_none() {
+                let now = Instant::now();
+                if now < retry_at {
+                    state = seg.changed.wait_timeout(state, retry_at - now).unwrap().0;
+                    continue;
+                }
+                drop(state);
+                let opened = Seg::open(&seg.lib);
+                state = seg.state();
+                state.attempts += 1;
+                match opened {
+                    Ok(h) => {
+                        if state.error.is_some() {
+                            eprintln!("clearvideo: NPU segmentation is back");
+                        }
+                        state.recovered();
+                        handle = Some(h);
+                        state.ready = true;
+                        backoff = NPU_RETRY_FIRST;
+                    }
+                    Err(e) => {
+                        state.failed(&e);
+                        retry_at = Instant::now() + backoff;
+                        backoff = (backoff * 2).min(NPU_RETRY_MAX);
+                    }
+                }
+                seg.changed.notify_all();
+            } else if !state.want && handle.is_some() {
+                state.ready = false;
+                drop(state);
+                handle = None;
+                state = seg.state();
+            } else if !state.want && state.error.is_some() {
+                // Nothing to retry while no handle is wanted.
+                state.recovered();
+                (retry_at, backoff) = (Instant::now(), NPU_RETRY_FIRST);
+            } else {
+                state = seg.changed.wait(state).unwrap();
+            }
+        }
+        drop(state);
+        drop(handle);
     }
 }
