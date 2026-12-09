@@ -47,10 +47,11 @@ sys.path.insert(0, str(HERE))
 import lp_plan as P  # noqa: E402
 
 COLS = (0, 1, 2, 3, 4)
-# The first layer of each dispatch after the first: three dispatches of equal length, from the per-layer times
-# (`npu/tests/test_longpipe.py hw --split each --repeat 100`: 7.55 ms of layers, 2.5-2.65 ms per dispatch back to
-# back), so each stays well under 5 ms with the switch into this context on top.
-SPLIT = ("b2.1.dw", "b5.3.pw")
+# The first layer of each dispatch after the first. From the per-layer times (`npu/tests/test_longpipe.py hw --split
+# each --repeat 100`: 7.55 ms of layers, ~0.075 ms per dispatch) and the switch into this context, which the first
+# dispatch of a frame pays (~1.4 ms at 30 Hz beside the resident design: seg_a 3.89 vs 2.48 ms p50 back to back):
+# four dispatches of ~2.3 ms each, the first one's switch included, leaving margin under the 5 ms limit.
+SPLIT = ("b0.0.pwl", "b3.2.dw", "b6.0.dw")
 MAX_BDS = 12                 # outstanding buffer descriptors per shim tile in one TaskGroup (16 exist)
 WORD = 4                     # shim DMA granule
 MAX_WRAP = 1023              # d0 (words) and d1 sizes of a shim BD
