@@ -2,8 +2,8 @@
 
 use crate::calib::{Calib, HIST_BYTES, band_results};
 use crate::stages::{
-    Analysis224, BandStats, Deblock, DenoiseParams, FACE_BYTES, FaceLuma, Flow, FlowGate, FlowWarp, MctfClean,
-    RGB224_BYTES, ScenePercentile, Sigma,
+    Analysis224, BandStats, Deblock, DenoiseParams, FACE_BYTES, FaceLuma, Flow, FlowGate, FlowPyramid, FlowWarp,
+    MctfClean, RGB224_BYTES, ScenePercentile, Sigma,
 };
 use anyhow::{Result, ensure};
 use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, Timestamps};
@@ -29,13 +29,14 @@ pub struct PreOut<'a> {
     pub scene_p95: f32,
 }
 
-/// The pre-chain: owns the calibration state, the history (MCTF blend before the guided clean, deblocked y and
-/// y8 and the gate's half-resolution luma, double-buffered so nothing is copied) and every intermediate image.
+/// The pre-chain: owns the calibration state, the history (MCTF blend before the guided clean, deblocked y, y8 with
+/// its flow pyramid and the gate's half-resolution luma, double-buffered so nothing is copied or rebuilt) and every
+/// intermediate image.
 ///
-/// Per frame, two submissions: deblock, the scene p95, face luma, the half-resolution luma, flow, the flow
-/// significance gate, warp and band statistics; then, after the CPU calibration update from the band histograms,
-/// MCTF, guided clean and the 224² backbone input. The warp and the MCTF use the gated flow. The first frame (after
-/// `new` or `reset`) only deblocks and returns x.
+/// Per frame, two submissions: deblock, the scene p95, face luma, the half-resolution luma, y8's flow pyramid, flow,
+/// the flow significance gate, warp and band statistics; then, after the CPU calibration update from the band
+/// histograms, MCTF, guided clean and the 224² backbone input. The warp and the MCTF use the gated flow. The first
+/// frame (after `new` or `reset`) only deblocks, builds its pyramid and returns x.
 pub struct PreChain {
     w: u32,
     h: u32,
@@ -57,6 +58,8 @@ pub struct PreChain {
     cur: usize,
     y: [Image; 2],
     y8: [Image; 2],
+    /// The flow pyramid of each y8.
+    pyr: [FlowPyramid; 2],
     blend: [Image; 2],
     /// The 2x2 mean of y8 in DN (R32f, the flow's size), the gate's c and p.
     half: [Image; 2],
@@ -87,12 +90,14 @@ impl PreChain {
         let half = || gpu.image(w / 2, h / 2, Fmt::R8u);
         let (fw, fh) = Flow::output_size(w, h);
         let (gw, gh) = FlowGate::output_size(w, h);
+        let flow = Flow::new(gpu, w, h)?;
         Ok(PreChain {
             w,
             h,
             deblock: Deblock::new(gpu, w, h)?,
             sigma_st: Sigma::new(gpu, w, h)?,
-            flow: Flow::new(gpu, w, h)?,
+            pyr: [flow.new_pyramid(gpu)?, flow.new_pyramid(gpu)?],
+            flow,
             gate: FlowGate::new(gpu, w, h)?,
             scene: ScenePercentile::new(gpu, w, h)?,
             warp: FlowWarp::new(gpu, w, h)?,
@@ -163,6 +168,8 @@ impl PreChain {
         cmd.timestamp("face_luma");
         self.gate.record_half(&mut cmd, &self.y8[c], &self.half[c])?;
         cmd.timestamp("half_mean");
+        // Every frame's pyramid, the first's too: the next frame's previous pyramid.
+        self.flow.pyramid(&mut cmd, &self.y8[c], &self.pyr[c])?;
         if first {
             self.an224.record(&mut cmd, &self.blend[c], &self.rgb224)?;
             cmd.timestamp("analysis224");
@@ -180,7 +187,7 @@ impl PreChain {
                 scene_p95,
             });
         }
-        self.flow.record(&mut cmd, &self.y8[c], &self.y8[p], &self.flow_img)?;
+        self.flow.record(&mut cmd, &self.y8[c], &self.pyr[c], &self.y8[p], &self.pyr[p], &self.flow_img)?;
         cmd.timestamp("flow");
         // The NLF before this frame's calibration (the update below).
         self.gate.record(&mut cmd, &self.flow_img, &self.half[p], &self.half[c], &self.calib.nlf, &self.flow_gated)?;

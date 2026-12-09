@@ -174,8 +174,12 @@ struct Level {
     h: u32,
     nx: u32,
     ny: u32,
-    cur: Option<Image>,
-    prev: Option<Image>,
+}
+
+/// One frame's flow pyramid above y8 (levels 1.., R16f), built by `Flow::pyramid`. Kept for the next frame, whose
+/// previous frame it is, as the caller keeps that frame's y8.
+pub struct FlowPyramid {
+    levels: Vec<Image>,
 }
 
 /// Coarse-to-fine optical flow, current -> previous, on half-resolution u8 luma: at each pyramid level a patch
@@ -204,13 +208,8 @@ impl Flow {
         let (mut lw, mut lh) = (w / 2, h / 2);
         for l in 0..FLOW_LEVELS {
             ensure!(lw >= FLOW_PATCH && lh >= FLOW_PATCH, "Flow: {w}x{h} is too small for {FLOW_LEVELS} levels");
-            let (cur, prev) = if l == 0 {
-                (None, None)
-            } else {
-                (Some(gpu.image(lw, lh, Fmt::R16f)?), Some(gpu.image(lw, lh, Fmt::R16f)?))
-            };
             let n = |s: u32| (s - FLOW_PATCH).div_ceil(FLOW_STRIDE) + 1;
-            levels.push(Level { w: lw, h: lh, nx: n(lw), ny: n(lh), cur, prev });
+            levels.push(Level { w: lw, h: lh, nx: n(lw), ny: n(lh) });
             if l > FLOW_FINEST {
                 dense.push(gpu.image(lw, lh, Fmt::Rg32f)?);
             }
@@ -235,26 +234,46 @@ impl Flow {
         ((w / 2) >> FLOW_FINEST, (h / 2) >> FLOW_FINEST)
     }
 
-    pub fn record<'a>(&'a self, cmd: &mut Cmd<'a>, y8: &'a Image, prev_y8: &'a Image, flow: &'a Image) -> Result<()> {
+    /// Storage for one frame's pyramid.
+    pub fn new_pyramid(&self, gpu: &Gpu) -> Result<FlowPyramid> {
+        let levels = self.levels[1..].iter().map(|lv| gpu.image(lv.w, lv.h, Fmt::R16f)).collect::<Result<_>>()?;
+        Ok(FlowPyramid { levels })
+    }
+
+    /// Build `y8`'s pyramid into `pyr`.
+    pub fn pyramid<'a>(&'a self, cmd: &mut Cmd<'a>, y8: &'a Image, pyr: &'a FlowPyramid) -> Result<()> {
+        check(y8, self.w / 2, self.h / 2, Fmt::R8u, "Flow y8")?;
+        for l in 1..FLOW_LEVELS {
+            let lv = &self.levels[l];
+            let src = if l == 1 { y8 } else { &pyr.levels[l - 2] };
+            cmd.dispatch(
+                &self.pyr,
+                &[Res::Image(src), Res::Image(&pyr.levels[l - 1])],
+                push_u32(&[lv.w, lv.h]),
+                [groups(lv.w, 16), groups(lv.h, 16), 1],
+            );
+        }
+        Ok(())
+    }
+
+    /// The flow from `y8` to `prev_y8`, with their pyramids (`pyramid`, recorded before).
+    pub fn record<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        y8: &'a Image,
+        pyr: &'a FlowPyramid,
+        prev_y8: &'a Image,
+        prev_pyr: &'a FlowPyramid,
+        flow: &'a Image,
+    ) -> Result<()> {
         let (w, h) = (self.w, self.h);
         let (fw, fh) = Flow::output_size(w, h);
         check(y8, w / 2, h / 2, Fmt::R8u, "Flow y8")?;
         check(prev_y8, w / 2, h / 2, Fmt::R8u, "Flow prev_y8")?;
         check(flow, fw, fh, Fmt::Rg32f, "Flow output")?;
-        let cur = |l: usize| self.levels[l].cur.as_ref().unwrap_or(y8);
-        let prev = |l: usize| self.levels[l].prev.as_ref().unwrap_or(prev_y8);
+        let cur = |l: usize| if l == 0 { y8 } else { &pyr.levels[l - 1] };
+        let prev = |l: usize| if l == 0 { prev_y8 } else { &prev_pyr.levels[l - 1] };
         let dense = |l: usize| if l == FLOW_FINEST { flow } else { &self.dense[l - FLOW_FINEST - 1] };
-        for l in 1..FLOW_LEVELS {
-            let lv = &self.levels[l];
-            for (src, dst) in [(cur(l - 1), cur(l)), (prev(l - 1), prev(l))] {
-                cmd.dispatch(
-                    &self.pyr,
-                    &[Res::Image(src), Res::Image(dst)],
-                    push_u32(&[lv.w, lv.h]),
-                    [groups(lv.w, 16), groups(lv.h, 16), 1],
-                );
-            }
-        }
         for l in (FLOW_FINEST..FLOW_LEVELS).rev() {
             let lv = &self.levels[l];
             let top = l + 1 == FLOW_LEVELS;

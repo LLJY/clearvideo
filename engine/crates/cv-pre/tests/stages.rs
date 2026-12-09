@@ -329,6 +329,7 @@ fn analysis224_and_face_luma() {
 fn flow_quality() {
     let gpu = Gpu::new().unwrap();
     let flow_st = Flow::new(&gpu, W, H).unwrap();
+    let (pyr, ppyr) = (flow_st.new_pyramid(&gpu).unwrap(), flow_st.new_pyramid(&gpu).unwrap());
     let gate = FlowGate::new(&gpu, W, H).unwrap();
     let warp = FlowWarp::new(&gpu, W, H).unwrap();
     let mctf = MctfClean::new(&gpu, W, H).unwrap();
@@ -356,7 +357,9 @@ fn flow_quality() {
             let (half_c, half_p) = (gpu.image(fw, fh, Fmt::R32f).unwrap(), gpu.image(fw, fh, Fmt::R32f).unwrap());
             let mut cmd = gpu.begin().unwrap();
             cmd.timestamp("start");
-            flow_st.record(&mut cmd, &y8, &py8, &raw).unwrap();
+            flow_st.pyramid(&mut cmd, &py8, &ppyr).unwrap();
+            flow_st.pyramid(&mut cmd, &y8, &pyr).unwrap();
+            flow_st.record(&mut cmd, &y8, &pyr, &py8, &ppyr, &raw).unwrap();
             cmd.timestamp("flow");
             gate.record_half(&mut cmd, &y8, &half_c).unwrap();
             gate.record_half(&mut cmd, &py8, &half_p).unwrap();
@@ -566,6 +569,7 @@ fn gated_960(raw: &[f32], keep: &[bool]) -> Vec<f32> {
 fn flow_gate_matches_reference() {
     let gpu = Gpu::new().unwrap();
     let flow_st = Flow::new(&gpu, W, H).unwrap();
+    let (pyr, ppyr) = (flow_st.new_pyramid(&gpu).unwrap(), flow_st.new_pyramid(&gpu).unwrap());
     let gate = FlowGate::new(&gpu, W, H).unwrap();
     let (fw, fh) = Flow::output_size(W, H);
     let (gw, gh) = FlowGate::output_size(W, H);
@@ -584,7 +588,9 @@ fn flow_gate_matches_reference() {
             let nlf = Golden::band8(&nlf_b, f);
             let mut cmd = gpu.begin().unwrap();
             cmd.timestamp("start");
-            flow_st.record(&mut cmd, &y8, &py8, &raw).unwrap();
+            flow_st.pyramid(&mut cmd, &py8, &ppyr).unwrap();
+            flow_st.pyramid(&mut cmd, &y8, &pyr).unwrap();
+            flow_st.record(&mut cmd, &y8, &pyr, &py8, &ppyr, &raw).unwrap();
             cmd.timestamp("flow");
             gate.record_half(&mut cmd, &y8, &half_c).unwrap();
             gate.record_half(&mut cmd, &py8, &half_p).unwrap();
