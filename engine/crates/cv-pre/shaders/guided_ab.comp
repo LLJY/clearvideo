@@ -1,15 +1,10 @@
 #version 450
-// MctfClean pass 1: the MCTF fused with the guided clean's chroma coefficients, one TW x TH tile per workgroup:
-//   MCTF on the tile plus an 8-pixel halo (BORDER_REFLECT): warped = the history remapped by the flow (remap.glsl,
-//   as FlowWarp), scale = np.interp(y, BINS, rej), w = a_max exp(-(d / (4 scale))^2), blend = x + w (warped - x),
-//   rounded to fp16 as stored; the tile's blend and w are written out (the history and pass 2's inputs)
-//   then the chroma coefficients of cv2.ximgproc.guidedFilter (box means) on the YCrCb of the blend, guide I = its
-//   Y, r 8, eps (6 sigma)^2, for p = Cr and Cb: a = cov(I, p) / (var(I) + eps), b = mean(p) - a mean(I).
-// Each tile recomputes the blend on its halo: 32x16 tiles (3 blends per output) with 25 KB of shared memory, so two
-// workgroups fit per CU (32x32 at 38 KB, 2.25 blends per output, measured slower). The dispatch in stages.rs
-// matches TW x TH. Box sums are sliding windows over runs of RUN_R / RUN_C; the row sums overwrite the YCrCb tile
-// in shared memory (each lane holds its row segment in registers across the barrier). Odd pitches against bank
-// conflicts. sigma is scal[sigma_index]; a_max (the look's history cap, 0.85 shipped) is a push constant.
+// MctfClean pass 2: the chroma coefficients of the guided clean (cv2.ximgproc.guidedFilter, box means) on the YCrCb
+// of the MCTF blend (pass 1's fp16 output, BORDER_REFLECT), guide I = its Y, r 8, eps (6 sigma)^2, for p = Cr and
+// Cb: a = cov(I, p) / (var(I) + eps), b = mean(p) - a mean(I), one TW x TH tile per workgroup reading the blend on
+// an 8-pixel halo. The dispatch in stages.rs matches TW x TH. Box sums are sliding windows over runs of RUN_R /
+// RUN_C; the row sums overwrite the YCrCb tile in shared memory (each lane holds its row segment in registers across
+// the barrier). Odd pitches against bank conflicts. sigma is scal[sigma_index].
 
 #include "common.glsl"
 
@@ -28,25 +23,15 @@
 
 layout(local_size_x = 256) in;
 
-layout(binding = 0, rgba16f) uniform readonly image2D x;
-layout(binding = 1, r32f) uniform readonly image2D y;
-layout(binding = 2) uniform sampler2D prev_out;
-layout(binding = 3) uniform sampler2D flow;
-layout(binding = 4, r16f) uniform readonly image2D d;
-layout(binding = 5) readonly buffer Scal { float s[]; } scal;
-layout(binding = 6, rgba16f) uniform writeonly image2D blend;
-layout(binding = 7, r16f) uniform writeonly image2D wimg;
-layout(binding = 8, rgba16f) uniform writeonly image2D ab_c;   // a_cr, b_cr, a_cb, b_cb
+layout(binding = 0, rgba16f) uniform readonly image2D blend;
+layout(binding = 1) readonly buffer Scal { float s[]; } scal;
+layout(binding = 2, rgba16f) uniform writeonly image2D ab_c;   // a_cr, b_cr, a_cb, b_cb
 
 layout(push_constant) uniform P {
-    float rej[8];
     uint w;
     uint h;
     uint sigma_index;
-    float a_max;
 } pc;
-
-#include "remap.glsl"
 
 // phase 1: I, Cr, Cb tiles (3 x SY * AP); phases 2-3: row sums of I, Cr, Cb, I*I, I*Cr, I*Cb (6 x SY * HP)
 #define LDS_A (3 * SY * AP)
@@ -61,15 +46,7 @@ void main() {
     for (uint i = li; i < SX * SY; i += 256u) {
         ivec2 t = ivec2(i % SX, i / SX) - R;
         ivec2 q = ivec2(reflect1(o.x + t.x, w), reflect1(o.y + t.y, h));
-        float e = imageLoad(d, q).r / (4.0 * interp8(imageLoad(y, q).r, pc.rej));
-        float wt = pc.a_max * exp(-(e * e));
-        vec3 xv = imageLoad(x, q).rgb;
-        vec4 b = rn16(vec4(xv + wt * (textureLod(prev_out, remap_uv(q), 0.0).rgb - xv), 1.0));
-        if (all(greaterThanEqual(t, ivec2(0))) && all(lessThan(t, ivec2(TW, TH))) && q == o + t) {
-            imageStore(blend, q, b);
-            imageStore(wimg, q, rn16(vec4(wt)));
-        }
-        vec3 v = rgb2ycc(b.rgb);
+        vec3 v = rgb2ycc(imageLoad(blend, q).rgb);
         uint j = (i / SX) * AP + i % SX;
         lds[j] = v.x;
         lds[SY * AP + j] = v.y;

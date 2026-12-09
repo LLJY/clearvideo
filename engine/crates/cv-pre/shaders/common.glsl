@@ -35,6 +35,14 @@ vec4 rn16(vec4 x) {
     return ldexp(roundEven(ldexp(x, -k)), k);
 }
 
+// The deblocked RGB x of a decoded input pixel c (Rgba16f, k/255) with its deblocked Y yd: YCrCb -> RGB of (yd, the
+// input's Cr/Cb), as stored in Rgba16f. Deblock writes it on the first frame; afterwards the MCTF computes it from
+// the input and y itself.
+vec4 deblock_x(vec3 c, float yd) {
+    vec3 ycc = rgb2ycc(snap8(c));
+    return rn16(vec4(ycc2rgb(yd, ycc.y, ycc.z), 1.0));
+}
+
 // np.interp(y, BINS, t) with BINS = (i + 0.5) / 8, clamped at both ends.
 float interp8(float y, float t[8]) {
     float p = clamp(y * 8.0 - 0.5, 0.0, 7.0);

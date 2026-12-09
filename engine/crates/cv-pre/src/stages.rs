@@ -38,9 +38,12 @@ fn clear<'a>(clear_p: &'a Pipeline, cmd: &mut Cmd<'a>, dst: &'a Buffer, n: u32) 
 
 /// `chains.deblock_luma` on the OpenCV YCrCb Y of the decoded input, then back to RGB, plus the optical-flow input
 /// y8, in one pass over the input. Input: Rgba16f holding the decoder's k/255 values; threshold t =
-/// `scal[t_index]`. Outputs: y (R32f, deblocked), x (Rgba16f), y8 (R8u, half size: INTER_AREA of trunc(y * 255)).
+/// `scal[t_index]`. Outputs: y (R32f, deblocked), y8 (R8u, half size: INTER_AREA of trunc(y * 255)) and, when given,
+/// x (Rgba16f: the deblocked RGB). Only the first frame needs x as an image: later, `MctfClean` computes x from the
+/// input and y as it reads them.
 pub struct Deblock {
     pipe: Pipeline,
+    pipe_x: Pipeline,
     w: u32,
     h: u32,
 }
@@ -48,7 +51,12 @@ pub struct Deblock {
 impl Deblock {
     pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<Deblock> {
         ensure!(w.is_multiple_of(8) && h.is_multiple_of(8), "Deblock needs a multiple of 8 per side, got {w}x{h}");
-        Ok(Deblock { pipe: pipe(gpu, shaders::DEBLOCK, &[SI, SB, SI, SI, SI], 12)?, w, h })
+        Ok(Deblock {
+            pipe: pipe(gpu, shaders::DEBLOCK, &[SI, SB, SI, SI], 12)?,
+            pipe_x: pipe(gpu, shaders::DEBLOCK_X, &[SI, SB, SI, SI, SI], 12)?,
+            w,
+            h,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -59,21 +67,27 @@ impl Deblock {
         scal: &'a Buffer,
         t_index: u32,
         y: &'a Image,
-        x: &'a Image,
+        x: Option<&'a Image>,
         y8: &'a Image,
     ) -> Result<()> {
         let (w, h) = (self.w, self.h);
         check(input, w, h, Fmt::Rgba16f, "Deblock input")?;
         check(y, w, h, Fmt::R32f, "Deblock y")?;
-        check(x, w, h, Fmt::Rgba16f, "Deblock x")?;
         check(y8, w / 2, h / 2, Fmt::R8u, "Deblock y8")?;
         ensure!(scal.size() >= 4 * (t_index as usize + 1), "Deblock: t index {t_index} beyond the scalar buffer");
-        cmd.dispatch(
-            &self.pipe,
-            &[Res::Image(input), Res::Buffer(scal), Res::Image(y), Res::Image(x), Res::Image(y8)],
-            push_u32(&[w, h, t_index]),
-            [groups(w, 32), groups(h, 32), 1],
-        );
+        let push = [w, h, t_index];
+        let groups = [groups(w, 32), groups(h, 32), 1];
+        match x {
+            Some(x) => {
+                check(x, w, h, Fmt::Rgba16f, "Deblock x")?;
+                let res = [Res::Image(input), Res::Buffer(scal), Res::Image(y), Res::Image(x), Res::Image(y8)];
+                cmd.dispatch(&self.pipe_x, &res, push_u32(&push), groups);
+            }
+            None => {
+                let res = [Res::Image(input), Res::Buffer(scal), Res::Image(y), Res::Image(y8)];
+                cmd.dispatch(&self.pipe, &res, push_u32(&push), groups);
+            }
+        }
         Ok(())
     }
 }
@@ -160,8 +174,12 @@ struct Level {
     h: u32,
     nx: u32,
     ny: u32,
-    cur: Option<Image>,
-    prev: Option<Image>,
+}
+
+/// One frame's flow pyramid above y8 (levels 1.., R16f), built by `Flow::pyramid`. Kept for the next frame, whose
+/// previous frame it is, as the caller keeps that frame's y8.
+pub struct FlowPyramid {
+    levels: Vec<Image>,
 }
 
 /// Coarse-to-fine optical flow, current -> previous, on half-resolution u8 luma: at each pyramid level a patch
@@ -190,13 +208,8 @@ impl Flow {
         let (mut lw, mut lh) = (w / 2, h / 2);
         for l in 0..FLOW_LEVELS {
             ensure!(lw >= FLOW_PATCH && lh >= FLOW_PATCH, "Flow: {w}x{h} is too small for {FLOW_LEVELS} levels");
-            let (cur, prev) = if l == 0 {
-                (None, None)
-            } else {
-                (Some(gpu.image(lw, lh, Fmt::R16f)?), Some(gpu.image(lw, lh, Fmt::R16f)?))
-            };
             let n = |s: u32| (s - FLOW_PATCH).div_ceil(FLOW_STRIDE) + 1;
-            levels.push(Level { w: lw, h: lh, nx: n(lw), ny: n(lh), cur, prev });
+            levels.push(Level { w: lw, h: lh, nx: n(lw), ny: n(lh) });
             if l > FLOW_FINEST {
                 dense.push(gpu.image(lw, lh, Fmt::Rg32f)?);
             }
@@ -221,26 +234,46 @@ impl Flow {
         ((w / 2) >> FLOW_FINEST, (h / 2) >> FLOW_FINEST)
     }
 
-    pub fn record<'a>(&'a self, cmd: &mut Cmd<'a>, y8: &'a Image, prev_y8: &'a Image, flow: &'a Image) -> Result<()> {
+    /// Storage for one frame's pyramid.
+    pub fn new_pyramid(&self, gpu: &Gpu) -> Result<FlowPyramid> {
+        let levels = self.levels[1..].iter().map(|lv| gpu.image(lv.w, lv.h, Fmt::R16f)).collect::<Result<_>>()?;
+        Ok(FlowPyramid { levels })
+    }
+
+    /// Build `y8`'s pyramid into `pyr`.
+    pub fn pyramid<'a>(&'a self, cmd: &mut Cmd<'a>, y8: &'a Image, pyr: &'a FlowPyramid) -> Result<()> {
+        check(y8, self.w / 2, self.h / 2, Fmt::R8u, "Flow y8")?;
+        for l in 1..FLOW_LEVELS {
+            let lv = &self.levels[l];
+            let src = if l == 1 { y8 } else { &pyr.levels[l - 2] };
+            cmd.dispatch(
+                &self.pyr,
+                &[Res::Image(src), Res::Image(&pyr.levels[l - 1])],
+                push_u32(&[lv.w, lv.h]),
+                [groups(lv.w, 16), groups(lv.h, 16), 1],
+            );
+        }
+        Ok(())
+    }
+
+    /// The flow from `y8` to `prev_y8`, with their pyramids (`pyramid`, recorded before).
+    pub fn record<'a>(
+        &'a self,
+        cmd: &mut Cmd<'a>,
+        y8: &'a Image,
+        pyr: &'a FlowPyramid,
+        prev_y8: &'a Image,
+        prev_pyr: &'a FlowPyramid,
+        flow: &'a Image,
+    ) -> Result<()> {
         let (w, h) = (self.w, self.h);
         let (fw, fh) = Flow::output_size(w, h);
         check(y8, w / 2, h / 2, Fmt::R8u, "Flow y8")?;
         check(prev_y8, w / 2, h / 2, Fmt::R8u, "Flow prev_y8")?;
         check(flow, fw, fh, Fmt::Rg32f, "Flow output")?;
-        let cur = |l: usize| self.levels[l].cur.as_ref().unwrap_or(y8);
-        let prev = |l: usize| self.levels[l].prev.as_ref().unwrap_or(prev_y8);
+        let cur = |l: usize| if l == 0 { y8 } else { &pyr.levels[l - 1] };
+        let prev = |l: usize| if l == 0 { prev_y8 } else { &prev_pyr.levels[l - 1] };
         let dense = |l: usize| if l == FLOW_FINEST { flow } else { &self.dense[l - FLOW_FINEST - 1] };
-        for l in 1..FLOW_LEVELS {
-            let lv = &self.levels[l];
-            for (src, dst) in [(cur(l - 1), cur(l)), (prev(l - 1), prev(l))] {
-                cmd.dispatch(
-                    &self.pyr,
-                    &[Res::Image(src), Res::Image(dst)],
-                    push_u32(&[lv.w, lv.h]),
-                    [groups(lv.w, 16), groups(lv.h, 16), 1],
-                );
-            }
-        }
         for l in (FLOW_FINEST..FLOW_LEVELS).rev() {
             let lv = &self.levels[l];
             let top = l + 1 == FLOW_LEVELS;
@@ -275,9 +308,10 @@ fn check_flow(flow: &Image, w: u32, h: u32, what: &str) -> Result<()> {
 }
 
 /// Warp the history by the flow (bilinear, border replicate) and the MCTF difference statistic, in one pass:
-/// warped_y (R32f), d = 7x7 Gaussian of |warped . LUMA - y| (R16f). The flow (Rg32f) is either full resolution or a
-/// smaller dense flow in its own pixels (`Flow`'s output), upsampled bilinearly and scaled. The warped RGB is not
-/// stored: `MctfClean` re-warps the history itself.
+/// warped_y (R32f, only at the calibration sample y[::2, ::2], the half-size image of `FlowWarp::warped_y_size`:
+/// all `BandStats` reads), d = 7x7 Gaussian of |warped . LUMA - y| (R16f). The flow (Rg32f) is either full
+/// resolution or a smaller dense flow in its own pixels (`Flow`'s output), upsampled bilinearly and scaled. The
+/// warped RGB is not stored: `MctfClean` re-warps the history itself.
 pub struct FlowWarp {
     pipe: Pipeline,
     w: u32,
@@ -287,6 +321,11 @@ pub struct FlowWarp {
 impl FlowWarp {
     pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<FlowWarp> {
         Ok(FlowWarp { pipe: pipe(gpu, shaders::WARP, &[TX, TX, TX, SI, SI, SI], 8)?, w, h })
+    }
+
+    /// The size of warped_y for a `w` x `h` frame: y[::2, ::2].
+    pub fn warped_y_size(w: u32, h: u32) -> (u32, u32) {
+        (w.div_ceil(2), h.div_ceil(2))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -305,7 +344,8 @@ impl FlowWarp {
         check(prev_y, w, h, Fmt::R32f, "FlowWarp prev_y")?;
         check(y, w, h, Fmt::R32f, "FlowWarp y")?;
         check_flow(flow, w, h, "FlowWarp")?;
-        check(warped_y, w, h, Fmt::R32f, "FlowWarp warped_y")?;
+        let (sw, sh) = FlowWarp::warped_y_size(w, h);
+        check(warped_y, sw, sh, Fmt::R32f, "FlowWarp warped_y")?;
         check(d, w, h, Fmt::R16f, "FlowWarp d")?;
         cmd.dispatch(
             &self.pipe,
@@ -446,8 +486,9 @@ impl ScenePercentile {
 }
 
 /// The calibration statistics: on y[::2, ::2], flat pixels (Sobel of a sigma-2 Gaussian < 0.02) count per luma
-/// band into histograms of dy_in = y - warped_y and of d (layout in `calib`), accumulated straight into the
-/// host-readable `out` of `HIST_BYTES`. `calib::band_results` turns them into MAD sigma and median(d).
+/// band into histograms of dy_in = y - warped_y (`FlowWarp`'s, at that sample) and of d (layout in `calib`),
+/// accumulated straight into the host-readable `out` of `HIST_BYTES`. `calib::band_results` turns them into MAD
+/// sigma and median(d).
 pub struct BandStats {
     blur_p: Pipeline,
     hist_p: Pipeline,
@@ -478,11 +519,11 @@ impl BandStats {
         out: &'a Buffer,
     ) -> Result<()> {
         let (w, h) = (self.w, self.h);
+        let (sw, sh) = FlowWarp::warped_y_size(w, h);
         check(y, w, h, Fmt::R32f, "BandStats y")?;
-        check(warped_y, w, h, Fmt::R32f, "BandStats warped_y")?;
+        check(warped_y, sw, sh, Fmt::R32f, "BandStats warped_y")?;
         check(d, w, h, Fmt::R16f, "BandStats d")?;
         ensure!(out.size() >= HIST_BYTES, "BandStats: output buffer below {HIST_BYTES} bytes");
-        let (sw, sh) = (w.div_ceil(2), h.div_ceil(2));
         clear(&self.clear_p, cmd, out, (HIST_BYTES / 4) as u32);
         cmd.dispatch(
             &self.blur_p,
@@ -519,17 +560,19 @@ impl Default for DenoiseParams {
     }
 }
 
-/// The motion-compensated temporal blend and the guided-filter clean, in two passes:
-///   1. MCTF, warped = the history `prev_out` remapped by the flow (as `FlowWarp`),
-///      w = a_max exp(-(d / (4 interp(y, BINS, rej)))^2), blend = x + w (warped - x), fused with the chroma
-///      guided-filter coefficients of the blend (each tile recomputes the blend on its 8-pixel halo); writes blend
-///      (Rgba16f, the history) and w (R16f)
-///   2. the clean with sigma = `scal[sigma_index]`: chroma guided by Y (r 8, eps (6 sigma)^2), luma self-guided
-///      (r 2, eps (k sigma)^2) blended by min(1, b + 0.4 (1 - w / a_max)) → dst (Rgba16f)
+/// The motion-compensated temporal blend and the guided-filter clean, in three passes:
+///   1. MCTF, per pixel: x = the deblocked RGB from the decoded `input` and the deblocked `y` (what `Deblock` stores
+///      as x), warped = the history `prev_out` remapped by the flow (as `FlowWarp`),
+///      w = a_max exp(-(d / (4 interp(y, BINS, rej)))^2), blend = x + w (warped - x) → `blend` (Rgba16f: the
+///      history, with w in its alpha)
+///   2. the chroma guided-filter coefficients of the blend (r 8, eps (6 sigma)^2, sigma = `scal[sigma_index]`)
+///   3. the clean: chroma guided by Y with those coefficients, luma self-guided (r 2, eps (k sigma)^2) blended by
+///      min(1, b + 0.4 (1 - w / a_max)) → dst (Rgba16f)
 ///
-/// a_max, k and b are the look's `DenoiseParams` (push constants, 0.85, 3 and 0.45 by default). A timestamp
-/// labelled `mctf_ab` marks the end of the first pass.
+/// a_max, k and b are the look's `DenoiseParams` (push constants, 0.85, 3 and 0.45 by default). Timestamps labelled
+/// `mctf` and `guided_ab` mark the ends of the first two passes.
 pub struct MctfClean {
+    mctf: Pipeline,
     ab: Pipeline,
     out: Pipeline,
     ab_c: Image,
@@ -541,8 +584,9 @@ impl MctfClean {
     pub fn new(gpu: &Gpu, w: u32, h: u32) -> Result<MctfClean> {
         ensure!(w > 8 && h > 8, "MctfClean needs more than 8 pixels per side");
         Ok(MctfClean {
-            ab: pipe(gpu, shaders::MCTF_AB, &[SI, SI, TX, TX, SI, SB, SI, SI, SI], 48)?,
-            out: pipe(gpu, shaders::GUIDED_OUT, &[SI, SI, SI, SB, SI], 24)?,
+            mctf: pipe(gpu, shaders::MCTF, &[SI, SI, TX, TX, SI, SI], 44)?,
+            ab: pipe(gpu, shaders::GUIDED_AB, &[SI, SB, SI], 12)?,
+            out: pipe(gpu, shaders::GUIDED_OUT, &[SI, SI, SB, SI], 24)?,
             ab_c: gpu.image(w, h, Fmt::Rgba16f)?,
             w,
             h,
@@ -553,7 +597,7 @@ impl MctfClean {
     pub fn record<'a>(
         &'a self,
         cmd: &mut Cmd<'a>,
-        x: &'a Image,
+        input: &'a Image,
         y: &'a Image,
         prev_out: &'a Image,
         flow: &'a Image,
@@ -563,49 +607,51 @@ impl MctfClean {
         scal: &'a Buffer,
         sigma_index: u32,
         blend: &'a Image,
-        w_out: &'a Image,
         dst: &'a Image,
     ) -> Result<()> {
         let (w, h) = (self.w, self.h);
-        check(x, w, h, Fmt::Rgba16f, "MctfClean x")?;
+        check(input, w, h, Fmt::Rgba16f, "MctfClean input")?;
         check(y, w, h, Fmt::R32f, "MctfClean y")?;
         check(prev_out, w, h, Fmt::Rgba16f, "MctfClean prev_out")?;
         check_flow(flow, w, h, "MctfClean")?;
         check(d, w, h, Fmt::R16f, "MctfClean d")?;
         check(blend, w, h, Fmt::Rgba16f, "MctfClean blend")?;
-        check(w_out, w, h, Fmt::R16f, "MctfClean w")?;
         check(dst, w, h, Fmt::Rgba16f, "MctfClean output")?;
         ensure!(
             scal.size() >= 4 * (sigma_index as usize + 1),
             "MctfClean: sigma index {sigma_index} beyond the buffer"
         );
-        let mut push = [0u32; 12];
+        let mut push = [0u32; 11];
         for (p, v) in push.iter_mut().zip(rej) {
             *p = v.to_bits();
         }
-        push[8..].copy_from_slice(&[w, h, sigma_index, look.a_max.to_bits()]);
+        push[8..].copy_from_slice(&[w, h, look.a_max.to_bits()]);
         cmd.dispatch(
-            &self.ab,
+            &self.mctf,
             &[
-                Res::Image(x),
+                Res::Image(input),
                 Res::Image(y),
                 Res::Image(prev_out),
                 Res::Image(flow),
                 Res::Image(d),
-                Res::Buffer(scal),
                 Res::Image(blend),
-                Res::Image(w_out),
-                Res::Image(&self.ab_c),
             ],
             push_u32(&push),
-            [groups(w, 32), groups(h, 16), 1], // TW x TH of mctf_ab.comp
+            [groups(w, 16), groups(h, 16), 1],
         );
-        cmd.timestamp("mctf_ab");
+        cmd.timestamp("mctf");
+        cmd.dispatch(
+            &self.ab,
+            &[Res::Image(blend), Res::Buffer(scal), Res::Image(&self.ab_c)],
+            push_u32(&[w, h, sigma_index]),
+            [groups(w, 32), groups(h, 16), 1], // TW x TH of guided_ab.comp
+        );
+        cmd.timestamp("guided_ab");
         cmd.dispatch(
             &self.out,
-            &[Res::Image(blend), Res::Image(w_out), Res::Image(&self.ab_c), Res::Buffer(scal), Res::Image(dst)],
+            &[Res::Image(blend), Res::Image(&self.ab_c), Res::Buffer(scal), Res::Image(dst)],
             push_u32(&[w, h, sigma_index, look.eps_k.to_bits(), look.blend.to_bits(), look.a_max.to_bits()]),
-            [groups(w, 16), groups(h, 16), 1],
+            [groups(w, 32), groups(h, 16), 1], // TW x TH of guided_out.comp
         );
         Ok(())
     }

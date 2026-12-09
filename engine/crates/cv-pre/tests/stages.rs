@@ -4,7 +4,8 @@
 mod common;
 
 use common::{
-    DENOISE_FIXTURES, DENOISE_TAKE, Golden, H, TAKES, W, download, golden, golden_in, max_abs_u8, psnr, scalars, upload,
+    DENOISE_FIXTURES, DENOISE_TAKE, Golden, H, TAKES, W, download, download_alpha, golden, golden_in, max_abs_u8, psnr,
+    scalars, upload,
 };
 use cv_gpu::{Fmt, Gpu, Image, Mem};
 use cv_pre::{
@@ -36,12 +37,25 @@ fn img(gpu: &Gpu, f: Fmt) -> Image {
     gpu.image(W, H, f).unwrap()
 }
 
+/// FlowWarp's warped_y: R32f at y[::2, ::2].
+fn half_img(gpu: &Gpu) -> Image {
+    let (sw, sh) = FlowWarp::warped_y_size(W, H);
+    gpu.image(sw, sh, Fmt::R32f).unwrap()
+}
+
+/// The calibration sample [::2, ::2] of a full-resolution one-channel array (the golden warped_y as FlowWarp keeps
+/// it).
+fn sample2(v: &[f32]) -> Vec<f32> {
+    let sw = (W / 2) as usize;
+    (0..sw * (H / 2) as usize).map(|i| v[2 * (i / sw) * W as usize + 2 * (i % sw)]).collect()
+}
+
 /// Deblock from golden `in` + t: y (fp32, deblocked), x, y8.
 fn deblock(gpu: &Gpu, st: &Deblock, input: &Image, t: f32) -> (Image, Image, Image) {
     let (y, x, y8) = (img(gpu, Fmt::R32f), img(gpu, Fmt::Rgba16f), gpu.image(W / 2, H / 2, Fmt::R8u).unwrap());
     let scal = scalars(gpu, &[t]);
     let mut cmd = gpu.begin().unwrap();
-    st.record(&mut cmd, input, &scal, 0, &y, &x, &y8).unwrap();
+    st.record(&mut cmd, input, &scal, 0, &y, Some(&x), &y8).unwrap();
     cmd.submit_wait().unwrap();
     (y, x, y8)
 }
@@ -100,24 +114,24 @@ fn flow_warp_mctf_guided() {
             let gray = |n: &str| upload(&gpu, &g.sp(f, n), W, H, Fmt::R32f);
             let flow = upload(&gpu, &g.sp(f, "flow"), W, H, Fmt::Rg32f);
             let (prev_out, prev_y, y) = (rgb("prev_out"), gray("prev_y"), gray("y"));
-            let (warped_y, d) = (img(&gpu, Fmt::R32f), img(&gpu, Fmt::R16f));
+            let (warped_y, d) = (half_img(&gpu), img(&gpu, Fmt::R16f));
             let mut cmd = gpu.begin().unwrap();
             warp.record(&mut cmd, &prev_out, &prev_y, &y, &flow, &warped_y, &d).unwrap();
             cmd.submit_wait().unwrap();
-            let pwy = psnr(&download(&gpu, &warped_y), &g.sp(f, "warped_y"));
+            let pwy = psnr(&download(&gpu, &warped_y), &sample2(&g.sp(f, "warped_y")));
             let pd = psnr(&download(&gpu, &d), &g.sp(f, "d"));
 
             // MCTF (re-warping the golden history by the golden flow) + guided clean, from golden x, y, d, rej and
             // sigma
-            let (x, gd) = (rgb("x"), upload(&gpu, &g.sp(f, "d"), W, H, Fmt::R16f));
-            let (out, w, pre) = (img(&gpu, Fmt::Rgba16f), img(&gpu, Fmt::R16f), img(&gpu, Fmt::Rgba16f));
+            let (input, gd) = (rgb("in"), upload(&gpu, &g.sp(f, "d"), W, H, Fmt::R16f));
+            let (out, pre) = (img(&gpu, Fmt::Rgba16f), img(&gpu, Fmt::Rgba16f));
             let scal = scalars(&gpu, &[sigma[f] as f32]);
             let rej = Golden::band8(&rej_a, f);
             let mut cmd = gpu.begin().unwrap();
-            mctf.record(&mut cmd, &x, &y, &prev_out, &flow, &gd, &rej, &look, &scal, 0, &out, &w, &pre).unwrap();
+            mctf.record(&mut cmd, &input, &y, &prev_out, &flow, &gd, &rej, &look, &scal, 0, &out, &pre).unwrap();
             cmd.submit_wait().unwrap();
             let pm = psnr(&download(&gpu, &out), &g.sp(f, "mctf"));
-            let pwt = psnr(&download(&gpu, &w), &g.sp(f, "w"));
+            let pwt = psnr(&download_alpha(&gpu, &out), &g.sp(f, "w"));
             let pp = psnr(&download(&gpu, &pre), &g.sp(f, "pre"));
             println!(
                 "{} f{f:02} (a_max {}, k {}, b {}) FlowWarp: warped_y {pwy:.1}, d {pd:.1} dB | MctfClean: mctf {pm:.1}, w {pwt:.1}, pre {pp:.1} dB",
@@ -130,7 +144,8 @@ fn flow_warp_mctf_guided() {
     }
 }
 
-/// The flat-pixel mask, band and per-band exact statistics on the CPU (test reference for BandStats).
+/// The flat-pixel mask, band and per-band exact statistics on the CPU (test reference for BandStats; wy: warped_y at
+/// the sample, as FlowWarp keeps it).
 fn exact_bands(y: &[f32], wy: &[f32], d: &[f32]) -> [BandResult; 8] {
     let (sw, sh) = ((W / 2) as usize, (H / 2) as usize);
     let ys: Vec<f32> = (0..sh * sw).map(|i| y[(2 * (i / sw)) * W as usize + 2 * (i % sw)]).collect();
@@ -166,7 +181,7 @@ fn exact_bands(y: &[f32], wy: &[f32], d: &[f32]) -> [BandResult; 8] {
             if gx.abs() + gy.abs() < 0.02 {
                 let p = 2 * r * W as usize + 2 * c;
                 let band = ((y[p] * 8.0) as i32).clamp(0, 7) as usize;
-                dy[band].push((y[p] - wy[p]) as f64);
+                dy[band].push((y[p] - wy[r * sw + c]) as f64);
                 dd[band].push(d[p] as f64);
             }
         }
@@ -223,7 +238,7 @@ fn band_stats_update() {
             let flow = upload(&gpu, &g.sp(f, "flow"), W, H, Fmt::Rg32f);
             let gd = g.sp(f, "d");
             let d = upload(&gpu, &gd, W, H, Fmt::R16f);
-            let (warped_y, d_mine) = (img(&gpu, Fmt::R32f), img(&gpu, Fmt::R16f));
+            let (warped_y, d_mine) = (half_img(&gpu), img(&gpu, Fmt::R16f));
             let mut hist = gpu.buffer(HIST_BYTES, Mem::Readback).unwrap();
             let mut cmd = gpu.begin().unwrap();
             warp.record(&mut cmd, &prev_out, &prev_y, &y, &flow, &warped_y, &d_mine).unwrap();
@@ -320,14 +335,15 @@ fn analysis224_and_face_luma() {
 }
 
 /// Flow quality against the prototype's DIS-medium flow on the spatial frames: endpoint difference, and what
-/// matters for the MCTF, the warp residual and the resulting blend weight (higher w = more denoising). The golden
-/// flow is the gated one (the flow the MCTF warps with; the DIS flow before the gate is not stored), so mine is
-/// the engine's flow after `FlowGate` too: against the gated DIS, every noise vector the gate rejects would count
-/// as an error of the raw flow.
+/// matters for the MCTF, the warp residual (on y[::2, ::2], where FlowWarp keeps warped_y) and the resulting blend
+/// weight (higher w = more denoising). The golden flow is the gated one (the flow the MCTF warps with; the DIS flow
+/// before the gate is not stored), so mine is the engine's flow after `FlowGate` too: against the gated DIS, every
+/// noise vector the gate rejects would count as an error of the raw flow.
 #[test]
 fn flow_quality() {
     let gpu = Gpu::new().unwrap();
     let flow_st = Flow::new(&gpu, W, H).unwrap();
+    let (pyr, ppyr) = (flow_st.new_pyramid(&gpu).unwrap(), flow_st.new_pyramid(&gpu).unwrap());
     let gate = FlowGate::new(&gpu, W, H).unwrap();
     let warp = FlowWarp::new(&gpu, W, H).unwrap();
     let mctf = MctfClean::new(&gpu, W, H).unwrap();
@@ -355,7 +371,9 @@ fn flow_quality() {
             let (half_c, half_p) = (gpu.image(fw, fh, Fmt::R32f).unwrap(), gpu.image(fw, fh, Fmt::R32f).unwrap());
             let mut cmd = gpu.begin().unwrap();
             cmd.timestamp("start");
-            flow_st.record(&mut cmd, &y8, &py8, &raw).unwrap();
+            flow_st.pyramid(&mut cmd, &py8, &ppyr).unwrap();
+            flow_st.pyramid(&mut cmd, &y8, &pyr).unwrap();
+            flow_st.record(&mut cmd, &y8, &pyr, &py8, &ppyr, &raw).unwrap();
             cmd.timestamp("flow");
             gate.record_half(&mut cmd, &y8, &half_c).unwrap();
             gate.record_half(&mut cmd, &py8, &half_p).unwrap();
@@ -365,11 +383,11 @@ fn flow_quality() {
             let gflow = g.sp(f, "flow");
             let golden_flow = upload(&gpu, &gflow, W, H, Fmt::Rg32f);
             let mflow = upsample_flow(&download(&gpu, &mine), gw, gh);
-            let (prev_out, prev_y, y, x) = (
+            let (prev_out, prev_y, y, input) = (
                 upload(&gpu, &g.sp(f, "prev_out"), W, H, Fmt::Rgba16f),
                 upload(&gpu, &g.sp(f, "prev_y"), W, H, Fmt::R32f),
                 upload(&gpu, &g.sp(f, "y"), W, H, Fmt::R32f),
-                upload(&gpu, &g.sp(f, "x"), W, H, Fmt::Rgba16f),
+                upload(&gpu, &g.sp(f, "in"), W, H, Fmt::Rgba16f),
             );
             let gy = g.sp(f, "y");
             let moving: Vec<bool> = gflow.as_chunks::<2>().0.iter().map(|v| v[0].hypot(v[1]) > 2.0).collect();
@@ -389,14 +407,14 @@ fn flow_quality() {
             }
             let mut res = Vec::new();
             for fl in [&golden_flow, &mine] {
-                let (warped_y, d) = (img(&gpu, Fmt::R32f), img(&gpu, Fmt::R16f));
-                let (out, w, pre) = (img(&gpu, Fmt::Rgba16f), img(&gpu, Fmt::R16f), img(&gpu, Fmt::Rgba16f));
+                let (warped_y, d) = (half_img(&gpu), img(&gpu, Fmt::R16f));
+                let (out, pre) = (img(&gpu, Fmt::Rgba16f), img(&gpu, Fmt::Rgba16f));
                 let mut cmd = gpu.begin().unwrap();
                 warp.record(&mut cmd, &prev_out, &prev_y, &y, fl, &warped_y, &d).unwrap();
                 let look = DenoiseParams::default();
                 mctf.record(
                     &mut cmd,
-                    &x,
+                    &input,
                     &y,
                     &prev_out,
                     fl,
@@ -406,26 +424,32 @@ fn flow_quality() {
                     &scal,
                     0,
                     &out,
-                    &w,
                     &pre,
                 )
                 .unwrap();
                 cmd.submit_wait().unwrap();
                 let wy = download(&gpu, &warped_y);
-                let wv = download(&gpu, &w);
-                let (mut r_all, mut r_mov, mut w_all, mut w_mov) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-                for i in 0..gy.len() {
-                    let r = (wy[i] - gy[i]).abs() as f64 * 255.0;
+                let wv = download_alpha(&gpu, &out);
+                let sw = (W / 2) as usize;
+                let (mut r_all, mut r_mov, mut n_rmov) = (0.0f64, 0.0f64, 0usize);
+                for (i, &v) in wy.iter().enumerate() {
+                    let p = 2 * (i / sw) * W as usize + 2 * (i % sw);
+                    let r = (v - gy[p]).abs() as f64 * 255.0;
                     r_all += r;
-                    w_all += wv[i] as f64;
-                    if moving[i] {
+                    if moving[p] {
                         r_mov += r;
-                        w_mov += wv[i] as f64;
+                        n_rmov += 1;
                     }
                 }
-                let n = gy.len() as f64;
+                let (mut w_all, mut w_mov) = (0.0f64, 0.0f64);
+                for (i, &v) in wv.iter().enumerate() {
+                    w_all += v as f64;
+                    if moving[i] {
+                        w_mov += v as f64;
+                    }
+                }
                 let m = n_mov.max(1) as f64;
-                res.push((r_all / n, r_mov / m, w_all / n, w_mov / m));
+                res.push((r_all / wy.len() as f64, r_mov / n_rmov.max(1) as f64, w_all / wv.len() as f64, w_mov / m));
             }
             let (gr, mr) = (res[0], res[1]);
             println!(
@@ -566,6 +590,7 @@ fn gated_960(raw: &[f32], keep: &[bool]) -> Vec<f32> {
 fn flow_gate_matches_reference() {
     let gpu = Gpu::new().unwrap();
     let flow_st = Flow::new(&gpu, W, H).unwrap();
+    let (pyr, ppyr) = (flow_st.new_pyramid(&gpu).unwrap(), flow_st.new_pyramid(&gpu).unwrap());
     let gate = FlowGate::new(&gpu, W, H).unwrap();
     let (fw, fh) = Flow::output_size(W, H);
     let (gw, gh) = FlowGate::output_size(W, H);
@@ -584,7 +609,9 @@ fn flow_gate_matches_reference() {
             let nlf = Golden::band8(&nlf_b, f);
             let mut cmd = gpu.begin().unwrap();
             cmd.timestamp("start");
-            flow_st.record(&mut cmd, &y8, &py8, &raw).unwrap();
+            flow_st.pyramid(&mut cmd, &py8, &ppyr).unwrap();
+            flow_st.pyramid(&mut cmd, &y8, &pyr).unwrap();
+            flow_st.record(&mut cmd, &y8, &pyr, &py8, &ppyr, &raw).unwrap();
             cmd.timestamp("flow");
             gate.record_half(&mut cmd, &y8, &half_c).unwrap();
             gate.record_half(&mut cmd, &py8, &half_p).unwrap();
