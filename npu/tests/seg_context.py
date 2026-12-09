@@ -3,11 +3,11 @@
 process as the resident ResNet/YuNet context, and what do the alternating dispatches cost?
 
     . ~/.cache/clearvoice/npu/iron_env.sh
-    python npu/tests/seg_context.py DIR [--seconds S] [--second passthrough|seg --seg-dir D]
+    python npu/tests/seg_context.py DIR [--seconds S] [--hz HZ]
 
-DIR is an installed (or staged) resident design (`build-npu.sh`). The "second" context is a design compiled for all 8
-columns: by default a one-core passthrough (the cheapest possible array program, so the numbers are the cost of the
-context switch itself), or with `--second seg` the real segmentation design of --seg-dir (`npu/seg_design.py --export`).
+DIR is an installed (or staged) resident design (`build-npu.sh`). The "second" context is a one-core passthrough
+compiled for all 8 columns (the cheapest possible array program, so the numbers are the cost of the context switch
+itself). The real segmentation design's numbers: `npu/tests/test_resnet18.py cadence DIR --seg`.
 
 Per frame (30 Hz, or 15 Hz with --hz 15) the process runs backbone_a, backbone_b, then the second context's dispatch,
 and checks both against their references (the oracle's pooled sums; the passthrough's input). It prints each

@@ -219,8 +219,9 @@ class SegShim:
 
 def cmd_shim(a) -> None:
     """Every frame through cvv_seg of a shim build (bit-exact against the oracle), a padded row pitch, back-to-back
-    and 30 Hz times, and the failure path (CVV_NPU_FAULT=timeout: the call fails, the handle stays poisoned, a fresh
-    handle works)."""
+    times, the failure path (CVV_NPU_FAULT=timeout: the call fails, the handle stays poisoned, a fresh handle works),
+    and blur off: the resident backbone's time with no segmentation handle open, while one runs, and after it is
+    closed."""
     import os
 
     shim = SegShim(a.dir)
@@ -267,6 +268,27 @@ def cmd_shim(a) -> None:
     f.close()
     print(f"failure path (fails as a timeout, stays poisoned, a fresh handle is bit-exact): {'ok' if ok else 'FAIL'}")
     bad += not ok
+    import test_resnet18 as T
+
+    x224 = T.load_ref(T.TAKES[0])["rgb224"]
+    rn = T.Shim(a.dir, shim.lib)
+
+    def backbone(n: int, seg: SegShim | None = None) -> float:
+        t = []
+        for i in range(n):
+            t.append(rn.backbone(x224[i % len(x224)])[1])
+            if seg:
+                seg.seg(x0)
+        return pct(t, .5)
+
+    before = backbone(300)
+    f = SegShim(a.dir, shim.lib)
+    during = backbone(100, f)
+    f.close()
+    after = backbone(300)
+    print(f"cvv_backbone p50, back to back: no segmentation handle open {before:.3f} ms, alternating with cvv_seg "
+          f"{during:.3f} ms, after cvv_seg_close {after:.3f} ms")
+    rn.close()
     sys.exit(1 if bad else 0)
 
 

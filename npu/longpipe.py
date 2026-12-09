@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Longpipe medium (512x320 person matting, MIT) as the NPU sees it: the graph, an fp32 reference, the int8
+"""Longpipe medium (512x320 person matting, MIT) as the NPU sees it: the graph, an fp32 reference, the integer
 quantization with its calibration, and the integer oracle the NPU must match bit for bit.
 
 Run with ~/.cache/clearvideo/venv/bin/python (torch CPU, onnx, onnxruntime, OpenCV). Sub-commands:
 
-    longpipe.py inventory            the graph: every layer with shapes, MACs, weights
     longpipe.py check                the fp32 reference against ONNX Runtime (every intermediate tensor, one frame)
     longpipe.py calibrate            choose the activation scales on the user's takes, write <BUILD>/longpipe_q.npz
-    longpipe.py quality              the int8 oracle against fp32 ONNX Runtime after the guided upsample (the gate)
-    longpipe.py ref                  oracle tensors of the hardware test frames -> <OUT>/longpipe_ref.npz
+    longpipe.py quality              the integer oracle against fp32 ONNX Runtime after the guided upsample (the gate)
+
+The hardware test frames' oracle outputs: `npu/tests/test_longpipe.py ref`.
 
 THE MODEL (`medium_matting_landscape.onnx`, 737 nodes, 62 convolutions; input `rgb` float32 [1,3,320,512] in [0,1]
 (RGB, no mean/std: the area-averaged downscale of the pre-chain output / 255); output `alpha` [1,1,320,512]):
@@ -28,17 +28,18 @@ THE MODEL (`medium_matting_landscape.onnx`, 737 nodes, 62 convolutions; input `r
     alpha   sigmoid(conv3x3([c0, c1, R, G, B]; up_combine) + bias)
 
 Ops the IRON kernel library did not have: 6 bilinear x2 Resize (half_pixel), depthwise 5x5 stride 1 (x7) and 2 (x2),
-depthwise 3x3 stride 2 (x2), the final Sigmoid (a 256-entry table), Clip as ReLU6 (a saturating requantize: u8 scale
-<= 6/255), asymmetric stride-2 padding. The Tanh/Sigmoid/Mul/Sub gate needs no kernel (identity, above).
+depthwise 3x3 stride 2 (x2), the final Sigmoid (a 256-entry table), Clip as ReLU6 (a saturating requantize),
+asymmetric stride-2 padding. The Tanh/Sigmoid/Mul/Sub gate needs no kernel (identity, above).
 
-QUANTIZATION (`npu/oracle.py`'s conventions): activations are u8 (post-ReLU/ReLU6 and the input) or s8, zero point 0,
-one scale per tensor (a Concat tensor carries one scale per source, which the consuming convolution folds into its
-weights); weights s8 with one scale per output channel; biases s32; acc = sum(x w) in int32;
-y = clip(rne_S((acc + bias[c]) mult[c] [+ skip skip_mult]), lo, hi) with int32 mult scaled to 2^22. ReLU6 is the
-saturation at 255 with scale min(6, p)/255. Resize is integer on the quantized values (weights 1 and 3 over 4 in each
-direction, (sum + 8) >> 4), so the scale is unchanged. The head resizes the 2-channel expand tensor, convolves
-[c0, c1, R, G, B] 3x3 to one int32 sum, requantizes it to an s8 index and maps that through a 256-entry sigmoid table
-to the u8 alpha.
+QUANTIZATION (the calibrated defaults, `Scheme`; 8-bit weights or activations fail the quality gate): activations
+are 12-bit values in int16 (u12 after a ReLU/ReLU6 and the input's u8, else s12), zero point 0, one scale per tensor
+(a Concat tensor carries one scale per source, which the consuming convolution folds into its weights); weights
+12-bit (GPTQ) with one scale per output channel; biases s32; acc = sum(x w) exactly;
+y = clip(rne_S((acc + bias[c]) mult[c] [+ skip skip_mult]), lo, hi). ReLU6 is the saturation at 4095 with scale
+min(6, p)/4095. Resize is integer on the quantized values (weights 1 and 3 over 4 in each direction, (sum + 8) >> 4),
+so the scale is unchanged. The head resizes the 2-channel expand tensor, convolves [c0, c1, R, G, B] 3x3 with 8-bit
+weights to one sum, requantizes it to an s8 index and maps that through a 256-entry sigmoid table to the u8 alpha.
+`npu/lp_plan.py` describes how the NPU computes the same numbers (two int8 weight slices, int32 sums).
 """
 from __future__ import annotations
 
