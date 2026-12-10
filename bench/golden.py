@@ -187,7 +187,9 @@ Sequence arrays (N frames; first_frame 1: no row for frame 0, which has no flow)
     z_<state>_valid (N,) u1          0: no valid mask (none yet, or the newest older than HOLD_NS): all background
     mask_from_<state> (N,) i4        the frame whose mask reached the state on this frame, -1 none
   states: `full` (30 Hz), `light` (15 Hz: the network on odd frames), `fail` (multi-synth-a only: 30 Hz, the network
-  from frame 4 on and none from frame 10 on, so frames 0-4 and 25-27 have no mask and 24 is the last held one).
+  from frame 4 on and none from frame 10 on, so frames 0-4 and 25-27 have no mask and 24 is the last held one),
+  `current_full` / `current_light` (the dark take and multi-synth-a: segmentation_timing "current", 30 / 15 Hz: the
+  frame's own mask blended into the warped state at once; mask_from_<state> = the frame itself).
 
 Spatial arrays (f<NN>/...; frames 1 and N-1 for the cases blur0, blur2, image; N-1 for edge_m2, edge_p2; 0, 5, 24, 25
 for fail):
@@ -204,7 +206,8 @@ for fail):
     out_<case>    (H,W,3) f2      the final pass's image before packing: bg + alpha (fg - bg), fg = AdaptiveSharpen(I)
                                   with the frame's sigma, bg the blur or the picture; bg alone without a mask
   cases: blur0 (blur step 0), blur2 (step 2: the widest kernel), image (`background.cvbg` in the fixture directory,
-  the generated "mosaic"), edge_m2 / edge_p2 (image with `edge` -2 / +2), fail (blur step 0 on the fail state).
+  the generated "mosaic"), edge_m2 / edge_p2 (image with `edge` -2 / +2), fail (blur step 0 on the fail state),
+  current_30 / current_15 (blur step 0 on the current_full / current_light state; the dark take and multi-synth-a).
   index.json `background.cases.<case>.edge` = the resolved {step, eps, r, lo, hi, k} (k = fp32(1 / (hi - lo)), the
   final pass's uniform). The reference rounds I to fp16 as the engine does;
   the prototype chain keeps float32: index.json `stage_vs_fixture` is the difference to chains.Background's output.
@@ -762,6 +765,9 @@ BG_TAKES = {"20261206-143831": (5, 12), DARK: (565, 12), "multi-synth-a": (40, 2
 BG_CASES = {"blur0": {"background": "blur"}, "blur2": {"background": "blur", "blur": 2}, "image": {"background": "image"},
             "edge_m2": {"background": "image", "edge": -2}, "edge_p2": {"background": "image", "edge": 2}}
 BG_LAST_ONLY = ("edge_m2", "edge_p2")  # cases on the last frame only (the others: frames 1 and N-1)
+# segmentation_timing "current" (the frame waits for its own mask), the default blur, at 30 and 15 Hz: these takes only
+BG_CURRENT = {"current_30": "current_full", "current_15": "current_light"}  # case -> its mask state
+BG_CURRENT_TAKES = (DARK, "multi-synth-a")
 BG_FAIL_TAKE, BG_READY, BG_OUTAGE = "multi-synth-a", 4, 10  # fail closed: the network from frame 4 on, none from 10 on
 BG_FAIL_SPATIAL = (0, 5, 24, 25)  # no mask yet, the first mask, the last held frame, the first frame after the hold
 BG_PICTURE = "mosaic"  # the image case's picture (background.make_backgrounds), stored as background.cvbg
@@ -868,6 +874,13 @@ def render_background(take, root=GOLDEN_BG, force=False):
     has = [False] + [True] * (n - 1)
     feeds = {"full": bg.feed_args("full"), "light": bg.feed_args("light")}
     plans = {"full": (0, ()), "light": (0, ())}
+    current = take in BG_CURRENT_TAKES
+    if current:
+        for s, rate in (("current_full", "full"), ("current_light", "light")):
+            feeds[s], plans[s] = bg.feed_args(rate, "current"), (0, ())
+    case_state = {c: "full" for c in BG_CASES} | (BG_CURRENT if current else {})
+    case_look = looks | ({c: {"background": "blur", "segmentation": "full" if c == "current_30" else "light",
+                              "segmentation_timing": "current"} for c in BG_CURRENT} if current else {})
     if fail:
         feeds["fail"], plans["fail"] = bg.feed_args("full"), (BG_READY, range(BG_OUTAGE, n))
     z = {s: [zs[s] for _, zs, _ in bg.simulate(masks, at_mask, has, 0, {s: feeds[s]}, n, *plans[s])] for s in feeds}
@@ -888,8 +901,9 @@ def render_background(take, root=GOLDEN_BG, force=False):
         wr._add(f"mask_from_{s}", np.array(_arrivals(feeds[s], n, *plans[s]), np.int32), first_frame=0)
     stage_diff = {}
     for k in spatial:
-        states = {"full": z["full"][k]} if k in regular else {}
-        cases = {c: (looks[c], "full") for c in BG_CASES if k == n - 1 or c not in BG_LAST_ONLY} if k in regular else {}
+        cases = {c: (case_look[c], s) for c, s in case_state.items() if k == n - 1 or c not in BG_LAST_ONLY} \
+            if k in regular else {}
+        states = {s: z[s][k] for _, s in cases.values()}
         if fail and k in BG_FAIL_SPATIAL:
             states["fail"], cases["fail"] = z["fail"][k], (looks["blur0"], "fail")
         arrays = _bg_spatial(bg, chains, facetone[k], seq["toe_b"][k], seq["sigma"][k], states, cases, picture)
@@ -908,11 +922,11 @@ def render_background(take, root=GOLDEN_BG, force=False):
                 "blur_sigma": list(chains.LOOK["blur"]), "timing": bg.TIMING, "picture": "background.cvbg",
                 "states": {s: {"feed": list(feeds[s]), "ready": plans[s][0],
                                "outage_from": plans[s][1][0] if plans[s][1] else None} for s in feeds},
-                "cases": {c: {"look": looks.get(c, looks["blur0"]), "state": "fail" if c == "fail" else "full",
+                "cases": {c: {"look": case_look.get(c, looks["blur0"]), "state": case_state.get(c, "fail"),
                               "frames": (list(BG_FAIL_SPATIAL) if c == "fail" else [n - 1] if c in BG_LAST_ONLY
                                          else list(regular)),
-                              "edge": _edge_params(chains, looks.get(c, looks["blur0"]))}
-                          for c in [*BG_CASES, *(["fail"] if fail else [])]},
+                              "edge": _edge_params(chains, case_look.get(c, looks["blur0"]))}
+                          for c in [*case_state, *(["fail"] if fail else [])]},
                 "stage_vs_fixture": {str(k): v for k, v in stage_diff.items()}},
             "arrays": wr.entries, "complete": True}
     (d / "index.json").write_text(json.dumps(meta, indent=1))
