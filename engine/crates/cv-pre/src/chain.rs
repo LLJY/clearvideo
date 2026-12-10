@@ -3,7 +3,7 @@
 use crate::calib::{Calib, HIST_BYTES, band_results};
 use crate::stages::{
     Analysis224, BandStats, Deblock, DenoiseParams, FaceLuma, Flow, FlowGate, FlowPyramid, FlowWarp, MctfClean,
-    RGB224_BYTES, ScenePercentile, Sigma,
+    RGB224_BYTES, ScenePercentile, SegInput, Sigma,
 };
 use anyhow::{Result, ensure};
 use cv_gpu::{Buffer, Fmt, Gpu, Image, Mem, Timestamps};
@@ -25,6 +25,20 @@ pub struct PreOut<'a> {
     /// np.percentile(y[::8, ::8], 95) of the deblocked luma y (sRGB [0, 1]), on every frame including the first: the
     /// scene's brightness, for the face lift's fade in very dark scenes.
     pub scene_p95: f32,
+    /// The gated optical flow this frame's MCTF used (`FlowGate`'s output: Rg32f 960x540, current -> previous frame,
+    /// in 960x540 pixels: the previous frame's sample position is p + flow); None on a first frame.
+    pub flow: Option<&'a Image>,
+}
+
+/// Submission B's person-segmentation work; the default is none (the background is off).
+#[derive(Clone, Copy, Default)]
+pub struct SegWork<'b> {
+    /// This frame runs segmentation: [`SegInput`] writes the network input of this frame's output here (at least
+    /// `SEG_INPUT_BYTES`, host-readable).
+    pub input: Option<&'b Buffer>,
+    /// A mask the NPU returned for an earlier frame, host-written (`SEG_W * SEG_H` u8), and the R8u `SEG_W` x `SEG_H`
+    /// image it is copied into, first thing in the submission.
+    pub mask: Option<(&'b Buffer, &'b Image)>,
 }
 
 /// A frame whose submission A has completed: [`PreA::submit_b`] runs the rest of it, on the same input (the MCTF
@@ -42,8 +56,9 @@ pub struct PreA<'a> {
 /// Per frame, two submissions: A ([`PreChain::submit_a`]) deblock, the scene p95, the face-detection luma (on the
 /// frames that detect), the half-resolution luma, y8's flow pyramid, flow, the flow significance gate, warp and band
 /// statistics; then B ([`PreA::submit_b`]), after the CPU calibration update from the band histograms, MCTF (from the
-/// input), guided clean and the 224² backbone input. The warp and the MCTF use the gated flow. The first frame (after
-/// `new` or `reset`) only deblocks, builds its pyramid and returns x.
+/// input), guided clean, the 224² backbone input and, while a background mode is on, the segmentation work
+/// ([`SegWork`]). The warp and the MCTF use the gated flow. The first frame (after `new` or `reset`) only deblocks,
+/// builds its pyramid and returns x (and runs its segmentation work in a submission of its own).
 pub struct PreChain {
     w: u32,
     h: u32,
@@ -56,6 +71,7 @@ pub struct PreChain {
     bands: BandStats,
     mctf: MctfClean,
     an224: Analysis224,
+    seg: SegInput,
     face: FaceLuma,
 
     calib: Calib,
@@ -84,6 +100,8 @@ pub struct PreChain {
     deblock_sigma: f32,
     deblock_t: f32,
     ts: [Option<Timestamps>; 2],
+    /// The last frame was a first frame: its output is x in the history slot, not `pre`.
+    out_first: bool,
 }
 
 impl PreChain {
@@ -112,6 +130,7 @@ impl PreChain {
             bands: BandStats::new(gpu, w, h)?,
             mctf: MctfClean::new(gpu, w, h)?,
             an224: Analysis224::new(gpu)?,
+            seg: SegInput::new(gpu, w, h)?,
             face: FaceLuma::new(gpu)?,
             calib: Calib::default(),
             denoise: DenoiseParams::default(),
@@ -132,6 +151,7 @@ impl PreChain {
             deblock_sigma: 0.0,
             deblock_t: 0.0,
             ts: [None, None],
+            out_first: false,
         })
     }
 
@@ -147,9 +167,9 @@ impl PreChain {
         self.first = true;
     }
 
-    /// One frame: [`PreChain::submit_a`], then [`PreA::submit_b`].
+    /// One frame: [`PreChain::submit_a`], then [`PreA::submit_b`] without segmentation work.
     pub fn run<'a>(&'a mut self, gpu: &Gpu, input: &'a Image, face_luma: Option<&Buffer>) -> Result<PreOut<'a>> {
-        self.submit_a(gpu, input, face_luma)?.submit_b(gpu)
+        self.submit_a(gpu, input, face_luma)?.submit_b(gpu, SegWork::default())
     }
 
     /// Submission A of a frame (of the first frame: all of it), returned once it has completed. `face_luma`: on a
@@ -238,29 +258,54 @@ impl PreChain {
         (self.deblock_sigma, self.deblock_t)
     }
 
-    /// GPU timestamps of the last frame's submissions (the first frame has one).
+    /// GPU timestamps of the last frame's submissions (the first frame has one, or two with segmentation work).
     pub fn timestamps(&self) -> &[Option<Timestamps>; 2] {
         &self.ts
+    }
+
+    /// The last frame's output (its `PreOut::image`), until the next frame.
+    pub fn output(&self) -> &Image {
+        if self.out_first { &self.blend[self.cur ^ 1] } else { &self.pre }
     }
 }
 
 impl<'a> PreA<'a> {
-    /// The rest of the frame: the CPU calibration update from A's band statistics, then submission B (MCTF from the
-    /// input, guided clean, the backbone input), returned once it has completed. The first frame has no B.
-    pub fn submit_b(self, gpu: &Gpu) -> Result<PreOut<'a>> {
+    /// The rest of the frame: the CPU calibration update from A's band statistics, then submission B (`seg`'s mask
+    /// upload, MCTF from the input, guided clean, the backbone input, `seg`'s input pass), returned once it has
+    /// completed. The first frame has no B: its segmentation work, if any, runs in a submission of its own.
+    pub fn submit_b(self, gpu: &Gpu, seg: SegWork<'_>) -> Result<PreOut<'a>> {
         let PreA { chain: s, input, scene_p95 } = self;
         let (c, p) = (s.cur, s.cur ^ 1);
         if s.first {
             s.first = false;
+            s.out_first = true;
             s.cur = p;
+            if seg.input.is_some() || seg.mask.is_some() {
+                let mut cmd = gpu.begin()?;
+                cmd.timestamp("start");
+                if let Some((alpha, mask)) = seg.mask {
+                    cmd.copy_buffer_to_image(alpha, mask);
+                    cmd.timestamp("mask_upload");
+                }
+                if let Some(out) = seg.input {
+                    s.seg.record(&mut cmd, &s.blend[c], out)?;
+                    cmd.timestamp("seg_input");
+                }
+                s.ts[1] = Some(cmd.submit_wait()?);
+            }
             let sigma = s.deblock_sigma;
-            return Ok(PreOut { image: &s.blend[c], rgb224: s.rgb224.mapped(), sigma, scene_p95 });
+            return Ok(PreOut { image: &s.blend[c], rgb224: s.rgb224.mapped(), sigma, scene_p95, flow: None });
         }
         let bands = band_results(s.hist.mapped());
+        s.out_first = false;
         s.calib.update(&bands);
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
+        if let Some((alpha, mask)) = seg.mask {
+            cmd.copy_buffer_to_image(alpha, mask);
+            cmd.timestamp("mask_upload");
+        }
         s.sigma_st.luma(&mut cmd, &s.y[c], &s.calib.nlf, &s.scal, SIGMA_PUBLISHED)?;
         cmd.timestamp("sigma");
         s.mctf.record(
@@ -280,9 +325,13 @@ impl<'a> PreA<'a> {
         cmd.timestamp("guided_out");
         s.an224.record(&mut cmd, &s.pre, &s.rgb224)?;
         cmd.timestamp("analysis224");
+        if let Some(out) = seg.input {
+            s.seg.record(&mut cmd, &s.pre, out)?;
+            cmd.timestamp("seg_input");
+        }
         s.ts[1] = Some(cmd.submit_wait()?);
         let sigma = s.read_scalar(SIGMA_PUBLISHED).0;
         s.cur = p;
-        Ok(PreOut { image: &s.pre, rgb224: s.rgb224.mapped(), sigma, scene_p95 })
+        Ok(PreOut { image: &s.pre, rgb224: s.rgb224.mapped(), sigma, scene_p95, flow: Some(&s.flow_gated) })
     }
 }

@@ -17,6 +17,7 @@
 //!
 //! Images are sRGB-encoded Rgba16f; the SVDLUT, fused tone and active toe clip, but the chain output does not.
 
+mod background;
 mod opencv;
 mod sharpen;
 mod svdlut;
@@ -28,6 +29,7 @@ mod shaders {
     include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 }
 
+pub use background::{BLUR_STEPS, Background, Fill, MASK_H, MASK_W, Mask};
 pub use sharpen::Sharpen;
 pub use svdlut::SvdlutApply;
 pub use toe::{LumaPercentile, ShadowToe, TOE_BLACK, TOE_PIVOT};

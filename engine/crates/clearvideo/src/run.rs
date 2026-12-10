@@ -4,8 +4,9 @@
 //! is closed, so its controls are restored, and the engine sleeps in the kernel until a consumer arrives.
 //!
 //! SIGHUP re-reads look.toml: in the idle wait (which then waits on) and at the frame boundary while streaming,
-//! before the next frame is processed. The engine's state (`idle`, `streaming`, `error ...`) is published for the
-//! tray on transitions only.
+//! before the next frame is processed. The engine's state (`idle`, `streaming`, `error ...`) and whether background
+//! blur and replacement can work (`available`, `unavailable ...`, `error ...`) are published for the tray on
+//! transitions only.
 
 use crate::clip;
 use crate::config::Config;
@@ -53,10 +54,12 @@ impl Drop for Engine {
     }
 }
 
-/// What `run` keeps besides the pipeline: the look file SIGHUP re-reads and the state file.
+/// What `run` keeps besides the pipeline: the look file SIGHUP re-reads and the status files.
 struct Control {
     looks: LookFile,
     state: StateFile,
+    /// Whether background blur and replacement can work (`state::BackgroundState`).
+    background: StateFile,
 }
 
 impl Control {
@@ -72,12 +75,18 @@ pub fn run(cfg: &Config, stats: Option<&Path>, record: Option<&Path>) -> Result<
     install_signal_handlers();
     // Before any thread exists (Vulkan, XRT): they inherit the blocked mask.
     let signals = Signals::block();
-    let mut ctl =
-        Control { looks: LookFile::new(Look::default_path()), state: StateFile::new(StateFile::default_path()) };
+    let mut ctl = Control {
+        looks: LookFile::new(Look::default_path()),
+        state: StateFile::new(StateFile::default_path()),
+        background: StateFile::new(StateFile::background_path()),
+    };
     let result = serve(cfg, stats, record, &signals, &mut ctl);
-    // A clean exit leaves no state file; a failure leaves its `error` line (systemd restarts the service).
+    // A clean exit leaves no status files; a failure leaves its `error` line (systemd restarts the service).
     match &result {
-        Ok(()) => ctl.state.remove(),
+        Ok(()) => {
+            ctl.state.remove();
+            ctl.background.remove();
+        }
         Err(e) => ctl.state.set(State::Error(&format!("{e:#}"))),
     }
     result
@@ -125,6 +134,7 @@ fn serve(
     }
     let mut e = Engine { gpu, pipe, yuyv, sink, rec, clip };
     ctl.state.set(State::Idle);
+    ctl.background.set(e.pipe.background_state());
     // Everything the unit's `active` promises is up: GPU, pipeline (NPU open), loopback, and (long since) the SIGHUP
     // hold. Init failures never get here: the process exits non-zero without READY=1 and systemd fails the start.
     notify::ready();
@@ -136,6 +146,7 @@ fn serve(
             signals.opened(|| stream(&mut e, cfg, signals, ctl))?;
         } else {
             ctl.state.set(State::Idle);
+            ctl.background.set(e.pipe.background_state());
             signals.wait_pri(e.sink.demand_fd())?;
         }
     }
@@ -169,7 +180,8 @@ fn stream(e: &mut Engine, cfg: &Config, signals: &Signals, ctl: &mut Control) ->
         eprintln!("clearvideo: cannot write the black end-of-session frame: {err}");
     }
     drop(cam);
-    e.pipe.reset();
+    // The stage state starts over and the segmentation handle closes until the next session wants it.
+    e.pipe.end_session();
     let exiting = result.is_err() || shutdown_requested();
     if !exiting {
         ctl.state.set(State::Idle);
@@ -267,6 +279,7 @@ fn frames(
             }
         }
         ctl.state.set(if e.pipe.npu_down() { State::Error(NPU_DOWN) } else { State::Streaming });
+        ctl.background.set(e.pipe.background_state());
         roi.update(cam, e.pipe.face(), ts_ns);
     }
     Ok(())

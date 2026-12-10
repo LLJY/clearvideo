@@ -1,0 +1,42 @@
+#version 450
+// SegInput: the person-segmentation network's input, 512x320 RGBX u8 (X = 255), written straight into a
+// host-readable buffer: cv2.resize(u, (512, 320), interpolation=cv2.INTER_AREA) of the pre-chain output's u8 values
+// u = trunc(clip(v, 0, 1) * 255 + 0.5), bit for bit. That is OpenCV's area resize for a non-integer scale
+// (resizeArea_<uchar, float>): for each source row of the output row's taps in order, buf = the sum over the
+// output column's taps in order of u * alpha, then sum += beta * buf, in float32, rounded half to even and
+// saturated. The taps (a first source index, a count and the float32 weights of computeResizeAreaTab) come from
+// the CPU. `precise` makes every product and sum a separately rounded float32 operation (no fused multiply-add),
+// as in OpenCV's scalar loop.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+// Per output column x (entry x), then per output row y (entry 512 + y): STRIDE words, the first source index in
+// the low 16 bits and the tap count in the high 16 bits, then the float32 weights.
+layout(binding = 1) readonly buffer Taps { uint t[]; } taps;
+layout(binding = 2) writeonly buffer Out { uint px[]; } dst;
+
+#define OW 512u
+#define OH 320u
+#define STRIDE 6u
+
+void main() {
+    uvec2 o = gl_GlobalInvocationID.xy;
+    if (o.x >= OW || o.y >= OH) return;
+    uint xe = o.x * STRIDE, ye = (OW + o.y) * STRIDE;
+    int x0 = int(taps.t[xe] & 0xffffu), nx = int(taps.t[xe] >> 16);
+    int y0 = int(taps.t[ye] & 0xffffu), ny = int(taps.t[ye] >> 16);
+    precise vec3 sum = vec3(0.0);
+    for (int j = 0; j < ny; j++) {
+        float beta = uintBitsToFloat(taps.t[ye + 1u + uint(j)]);
+        precise vec3 buf = vec3(0.0);
+        for (int k = 0; k < nx; k++) {
+            float alpha = uintBitsToFloat(taps.t[xe + 1u + uint(k)]);
+            precise vec3 u = floor(clamp(imageLoad(src, ivec2(x0 + k, y0 + j)).rgb, 0.0, 1.0) * 255.0 + 0.5);
+            buf = buf + u * alpha;
+        }
+        sum = sum + beta * buf;
+    }
+    uvec3 q = uvec3(clamp(roundEven(sum), 0.0, 255.0));
+    dst.px[o.y * OW + o.x] = q.r | (q.g << 8) | (q.b << 16) | (255u << 24);
+}

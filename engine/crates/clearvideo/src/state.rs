@@ -1,12 +1,23 @@
-//! `$XDG_RUNTIME_DIR/clearvideo/state`: the engine's state for clearvideo-tray, one line:
+//! The engine's one-line status files for clearvideo-tray, in `$XDG_RUNTIME_DIR/clearvideo/`.
 //!
+//! `state` ([`State`]):
 //! - `idle`: running, no consumer, camera closed;
 //! - `streaming`: a consumer is attached;
 //! - `error <short message>`: a failure (NPU down, camera unopenable, a fatal error on the way out).
 //!
-//! Written atomically (a temp file, then rename) and only when the state changes, so asking for the current state
-//! every frame costs a comparison. Removed on a clean exit; a fatal exit leaves its `error` line for the tray.
+//! `background` ([`BackgroundState`]), whether background blur and replacement can work:
+//! - `available`: the NPU build has person segmentation (the shim exports `cvv_seg_*` and the design files are
+//!   there), and no segmentation error is being retried;
+//! - `unavailable <reason>`: it has not (decided once at NPU open, for the whole run): the tray greys out Blur and
+//!   Image;
+//! - `error <reason>`: opening or running segmentation failed and is retried with backoff; meanwhile a background
+//!   mode treats the whole frame as background. `available` again after a successful reopen.
+//!
+//! Each is written atomically (a temp file, then rename) and only when its line changes, so asking for the current
+//! state every frame costs a comparison and no allocation. Removed on a clean exit; a fatal exit leaves its last
+//! lines for the tray.
 
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -21,66 +32,104 @@ pub enum State<'a> {
     Error(&'a str),
 }
 
+/// The `background` file's line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundState<'a> {
+    Available,
+    Unavailable(&'a str),
+    Error(&'a str),
+}
+
+/// `prefix` and the message as one line: bounded to `MAX_MESSAGE` bytes, control characters (newlines) as spaces.
+fn with_message(f: &mut fmt::Formatter<'_>, prefix: &str, msg: &str) -> fmt::Result {
+    f.write_str(prefix)?;
+    let mut room = MAX_MESSAGE;
+    for c in msg.trim().chars() {
+        if c.len_utf8() > room {
+            break;
+        }
+        room -= c.len_utf8();
+        f.write_char(if c.is_control() { ' ' } else { c })?;
+    }
+    Ok(())
+}
+
+/// The `state` file's line.
+impl fmt::Display for State<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            State::Idle => f.write_str("idle"),
+            State::Streaming => f.write_str("streaming"),
+            State::Error(msg) => with_message(f, "error ", msg),
+        }
+    }
+}
+
+impl fmt::Display for BackgroundState<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackgroundState::Available => f.write_str("available"),
+            BackgroundState::Unavailable(reason) => with_message(f, "unavailable ", reason),
+            BackgroundState::Error(reason) => with_message(f, "error ", reason),
+        }
+    }
+}
+
+/// Whether `state` renders as exactly `line`, compared as it is formatted: no allocation.
+fn renders_as(state: &impl fmt::Display, line: &str) -> bool {
+    struct Rest<'a>(Option<&'a str>);
+    impl fmt::Write for Rest<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 = self.0.and_then(|rest| rest.strip_prefix(s));
+            Ok(())
+        }
+    }
+    let mut rest = Rest(Some(line));
+    let _ = write!(rest, "{state}");
+    rest.0 == Some("")
+}
+
+/// One status file.
 pub struct StateFile {
     /// None: no runtime directory, nothing is written.
     path: Option<PathBuf>,
-    /// The state last written (or attempted).
-    last: Option<Owned>,
+    /// The line last written (or attempted).
+    last: Option<String>,
 }
 
-#[derive(PartialEq, Eq)]
-enum Owned {
-    Idle,
-    Streaming,
-    Error(String),
-}
-
-impl Owned {
-    fn is(&self, state: State<'_>) -> bool {
-        match (self, state) {
-            (Owned::Idle, State::Idle) | (Owned::Streaming, State::Streaming) => true,
-            (Owned::Error(m), State::Error(n)) => m == n,
-            _ => false,
-        }
-    }
+/// `$XDG_RUNTIME_DIR/clearvideo/<name>` (None without `XDG_RUNTIME_DIR`).
+fn runtime_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|d| PathBuf::from(d).join("clearvideo").join(name))
 }
 
 impl StateFile {
     /// `$XDG_RUNTIME_DIR/clearvideo/state` (None without `XDG_RUNTIME_DIR`).
     pub fn default_path() -> Option<PathBuf> {
-        std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()).map(|d| PathBuf::from(d).join("clearvideo/state"))
+        runtime_path("state")
+    }
+
+    /// `$XDG_RUNTIME_DIR/clearvideo/background` (None without `XDG_RUNTIME_DIR`).
+    pub fn background_path() -> Option<PathBuf> {
+        runtime_path("background")
     }
 
     pub fn new(path: Option<PathBuf>) -> StateFile {
         StateFile { path, last: None }
     }
 
-    /// Publishes `state` unless it is the one already published (no allocation then). A failed write is logged once
-    /// and not retried until the state changes: the state file never stops the engine.
-    pub fn set(&mut self, state: State<'_>) {
-        if self.path.is_none() || self.last.as_ref().is_some_and(|l| l.is(state)) {
+    /// Publishes `state`'s line ([`State`], [`BackgroundState`]) unless it is the one already published (no
+    /// allocation then). A failed write is logged once and not retried until the line changes: a status file never
+    /// stops the engine.
+    pub fn set(&mut self, state: impl fmt::Display) {
+        if self.path.is_none() || self.last.as_deref().is_some_and(|l| renders_as(&state, l)) {
             return;
         }
-        self.last = Some(match state {
-            State::Idle => Owned::Idle,
-            State::Streaming => Owned::Streaming,
-            State::Error(m) => Owned::Error(m.to_owned()),
-        });
-        if let Err(e) = self.write(&line(state)) {
-            eprintln!("clearvideo: cannot write the state file {}: {e}", self.path.as_ref().unwrap().display());
+        let line = self.last.insert(state.to_string());
+        if let Err(e) = write(self.path.as_ref().expect("checked above"), line) {
+            eprintln!("clearvideo: cannot write the status file {}: {e}", self.path.as_ref().unwrap().display());
         }
-    }
-
-    fn write(&self, line: &str) -> std::io::Result<()> {
-        let path = self.path.as_ref().expect("checked by set");
-        fs::create_dir_all(path.parent().expect("the state file has a directory"))?;
-        let tmp = path.with_extension("tmp");
-        let mut f = fs::File::create(&tmp)?;
-        writeln!(f, "{line}")?;
-        drop(f);
-        fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
-        })
     }
 
     /// Clean exit: the file goes away (a missing file means "no engine running").
@@ -92,25 +141,15 @@ impl StateFile {
     }
 }
 
-/// The file's line for `state`: one line, an error message bounded to `MAX_MESSAGE` bytes with control characters
-/// (newlines) turned into spaces.
-fn line(state: State<'_>) -> String {
-    match state {
-        State::Idle => "idle".into(),
-        State::Streaming => "streaming".into(),
-        State::Error(msg) => {
-            let mut out = String::from("error ");
-            let mut room = MAX_MESSAGE;
-            for c in msg.trim().chars() {
-                if c.len_utf8() > room {
-                    break;
-                }
-                room -= c.len_utf8();
-                out.push(if c.is_control() { ' ' } else { c });
-            }
-            out
-        }
-    }
+fn write(path: &std::path::Path, line: &str) -> std::io::Result<()> {
+    fs::create_dir_all(path.parent().expect("a status file has a directory"))?;
+    let tmp = path.with_extension("tmp");
+    let mut f = fs::File::create(&tmp)?;
+    writeln!(f, "{line}")?;
+    drop(f);
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 #[cfg(test)]
@@ -216,6 +255,37 @@ mod tests {
         let mut s = StateFile::new(Some(d.join("blocker/state")));
         s.set(State::Idle);
         s.set(State::Idle);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_background_file_has_its_three_lines_and_is_written_on_change_only() {
+        let d = dir("background");
+        let path = d.join("background");
+        let mut s = StateFile::new(Some(path.clone()));
+        for (state, line) in [
+            (BackgroundState::Available, "available\n"),
+            (
+                BackgroundState::Error("NPU segmentation open failed:\nbusy"),
+                "error NPU segmentation open failed: busy\n",
+            ),
+            (BackgroundState::Available, "available\n"),
+            (
+                BackgroundState::Unavailable("the NPU build has no seg/longpipe.xclbin"),
+                "unavailable the NPU build has no seg/longpipe.xclbin\n",
+            ),
+        ] {
+            s.set(state);
+            assert_eq!(read(&path), line);
+            let inode = fs::metadata(&path).unwrap().ino();
+            s.set(state);
+            assert_eq!(fs::metadata(&path).unwrap().ino(), inode, "{state:?} rewritten");
+        }
+        // A message that only shares a prefix with the last line is a change.
+        s.set(BackgroundState::Unavailable("the NPU build"));
+        assert_eq!(read(&path), "unavailable the NPU build\n");
+        s.remove();
+        assert!(!path.exists());
         fs::remove_dir_all(d).unwrap();
     }
 }
