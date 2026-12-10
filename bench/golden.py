@@ -189,17 +189,24 @@ Sequence arrays (N frames; first_frame 1: no row for frame 0, which has no flow)
   states: `full` (30 Hz), `light` (15 Hz: the network on odd frames), `fail` (multi-synth-a only: 30 Hz, the network
   from frame 4 on and none from frame 10 on, so frames 0-4 and 25-27 have no mask and 24 is the last held one).
 
-Spatial arrays (f<NN>/...; frames 1 and N-1 for the cases blur0, blur2, image; 0, 5, 24, 25 for fail):
+Spatial arrays (f<NN>/...; frames 1 and N-1 for the cases blur0, blur2, image; N-1 for edge_m2, edge_p2; 0, 5, 24, 25
+for fail):
     facetone      (H,W,3) f2      the final pass's input (MafTone's output: the pass applies the toe as it loads)
     guide_lo      (270,480) f4    4 x 4 means of y = BT.601 luma of I = fp16(toe(facetone)) (the toe at toe_b, rounded
                                   to fp16 as the engine's final pass rounds every texel it toes)
     coef_<state>  (270,480,2) f4  the box-averaged guided-filter coefficients (A, B)                     [valid state]
     alpha_<state> (H,W) f2        clamp(A y + B, 0, 1), A and B bilinear from 270x480                   [valid state]
-    blur_lo_<case> (270,480,4) f4 the blurred (I w, w), w = (1 - alpha)^2 (1 without a mask)             [blur cases]
+    coef_<case>   (270,480,2) f4  the coefficients with the case's edge (eps, r), where they differ from step 0's
+    alpha_<case>  (H,W) f2        the case's composited alpha (its own coefficients, then the edge's choke), where it
+                                  differs from alpha_<state>
+    blur_lo_<case> (270,480,4) f4 the blurred (I w, w), w = (1 - alpha)^2 of the unchoked alpha (1 without a mask)
+                                                                                                      [blur cases]
     out_<case>    (H,W,3) f2      the final pass's image before packing: bg + alpha (fg - bg), fg = AdaptiveSharpen(I)
                                   with the frame's sigma, bg the blur or the picture; bg alone without a mask
   cases: blur0 (blur step 0), blur2 (step 2: the widest kernel), image (`background.cvbg` in the fixture directory,
-  the generated "mosaic"), fail (blur step 0 on the fail state). The reference rounds I to fp16 as the engine does;
+  the generated "mosaic"), edge_m2 / edge_p2 (image with `edge` -2 / +2), fail (blur step 0 on the fail state).
+  index.json `background.cases.<case>.edge` = the resolved {step, eps, r, lo, hi, k} (k = fp32(1 / (hi - lo)), the
+  final pass's uniform). The reference rounds I to fp16 as the engine does;
   the prototype chain keeps float32: index.json `stage_vs_fixture` is the difference to chains.Background's output.
 """
 import argparse
@@ -752,7 +759,9 @@ GOLDEN_BG = Path.home() / ".cache/clearvideo/golden-bg"
 # take -> (first source frame, frames): lit and still; the dark take's motion section (where the teacher's run is);
 # the synthetic take as person B enters fast, which also holds the fail-closed case (it needs HOLD_NS of outage)
 BG_TAKES = {"20261206-143831": (5, 12), DARK: (565, 12), "multi-synth-a": (40, 28)}
-BG_CASES = {"blur0": {"background": "blur"}, "blur2": {"background": "blur", "blur": 2}, "image": {"background": "image"}}
+BG_CASES = {"blur0": {"background": "blur"}, "blur2": {"background": "blur", "blur": 2}, "image": {"background": "image"},
+            "edge_m2": {"background": "image", "edge": -2}, "edge_p2": {"background": "image", "edge": 2}}
+BG_LAST_ONLY = ("edge_m2", "edge_p2")  # cases on the last frame only (the others: frames 1 and N-1)
 BG_FAIL_TAKE, BG_READY, BG_OUTAGE = "multi-synth-a", 4, 10  # fail closed: the network from frame 4 on, none from 10 on
 BG_FAIL_SPATIAL = (0, 5, 24, 25)  # no mask yet, the first mask, the last held frame, the first frame after the hold
 BG_PICTURE = "mosaic"  # the image case's picture (background.make_backgrounds), stored as background.cvbg
@@ -781,13 +790,27 @@ def _bg_spatial(bg, chains, facetone, toe_b, sigma, states, cases, picture):
             alphas[s] = bg.alpha_full(out[f"coef_{s}"], y)
             out[f"alpha_{s}"] = alphas[s].astype(np.float16)
     for c, (look, s) in cases.items():
+        eps, r, lo, hi = chains.look_value(look, "edge")
+        raw = alphas[s]
+        if (eps, r) != (bg.GF_EPS, bg.GF_R) and states[s] is not None:
+            out[f"coef_{c}"] = bg.gf_coeffs(bg.resample(states[s], bg.LO_W, bg.LO_H), g, r, eps)
+            raw = bg.alpha_full(out[f"coef_{c}"], y)
+        alpha = bg.remap(raw, lo, hi)  # the composite's alpha; the blur's weights take the unchoked one
+        if alpha is not alphas[s]:
+            out[f"alpha_{c}"] = alpha.astype(np.float16)
         if look["background"] == "image":
             back = picture.astype(np.float32) / np.float32(255)
         else:
-            out[f"blur_lo_{c}"] = bg.blur_lo(bg.premult_lo(img, alphas[s]), chains.look_value(look, "blur") / bg.LO)
+            out[f"blur_lo_{c}"] = bg.blur_lo(bg.premult_lo(img, raw), chains.look_value(look, "blur") / bg.LO)
             back = bg.unpremult(out[f"blur_lo_{c}"])
-        out[f"out_{c}"] = bg.composite(fg, alphas[s], back).astype(np.float16)
+        out[f"out_{c}"] = bg.composite(fg, alpha, back).astype(np.float16)
     return out
+
+
+def _edge_params(chains, look):
+    """A case's resolved `edge`: {step, eps, r, lo, hi, k}, k = fp32(1 / (hi - lo)) as the final pass's uniform."""
+    eps, r, lo, hi = chains.look_value(look, "edge")
+    return {"step": look.get("edge", 0), "eps": eps, "r": r, "lo": lo, "hi": hi, "k": float(np.float32(1 / (hi - lo)))}
 
 
 def render_background(take, root=GOLDEN_BG, force=False):
@@ -866,7 +889,7 @@ def render_background(take, root=GOLDEN_BG, force=False):
     stage_diff = {}
     for k in spatial:
         states = {"full": z["full"][k]} if k in regular else {}
-        cases = {c: (looks[c], "full") for c in BG_CASES} if k in regular else {}
+        cases = {c: (looks[c], "full") for c in BG_CASES if k == n - 1 or c not in BG_LAST_ONLY} if k in regular else {}
         if fail and k in BG_FAIL_SPATIAL:
             states["fail"], cases["fail"] = z["fail"][k], (looks["blur0"], "fail")
         arrays = _bg_spatial(bg, chains, facetone[k], seq["toe_b"][k], seq["sigma"][k], states, cases, picture)
@@ -886,7 +909,9 @@ def render_background(take, root=GOLDEN_BG, force=False):
                 "states": {s: {"feed": list(feeds[s]), "ready": plans[s][0],
                                "outage_from": plans[s][1][0] if plans[s][1] else None} for s in feeds},
                 "cases": {c: {"look": looks.get(c, looks["blur0"]), "state": "fail" if c == "fail" else "full",
-                              "frames": list(BG_FAIL_SPATIAL) if c == "fail" else list(regular)}
+                              "frames": (list(BG_FAIL_SPATIAL) if c == "fail" else [n - 1] if c in BG_LAST_ONLY
+                                         else list(regular)),
+                              "edge": _edge_params(chains, looks.get(c, looks["blur0"]))}
                           for c in [*BG_CASES, *(["fail"] if fail else [])]},
                 "stage_vs_fixture": {str(k): v for k, v in stage_diff.items()}},
             "arrays": wr.entries, "complete": True}
