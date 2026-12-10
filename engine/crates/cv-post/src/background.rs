@@ -4,12 +4,12 @@
 //!
 //! Where the parts come from (`clearvideo::pipeline`):
 //! - **Mask.** The NPU segments the 512x320 network input of a frame's pre-chain output (the pre-chain's
-//!   `SegInput`, after the frame's backbone dispatch, on the NPU worker), and the alpha is copied into one of two R8
+//!   `SegInput`, after the frame's resident dispatches, on the NPU worker), and the alpha is copied into one of two R8
 //!   images (double-buffered): with `segmentation_timing = "previous"` by the next frame, at the start of its pre
-//!   submission B, so the mask is normally one frame old (`age` 1; at the light rate, `segmentation = "light"`, 1 or
-//!   2); with "current" by the frame itself, in a submission of its own before its post-chain (`age` 0; at the light
-//!   rate 0 or 1). After NPU errors the last valid mask stays, ageing without bound. The images are written only
-//!   while no post submission can read them.
+//!   submission B, so the mask is normally one frame old (`age` 1; at the light rate, `segmentation = "light"`, 15 Hz
+//!   on the face-detection frames, 1 or 2); with "current" by the frame itself, in a submission of its own after its
+//!   segmentation call and before its post-chain (`age` 0; at the light rate 0 or 1). After NPU errors the last valid
+//!   mask stays, ageing without bound. The images are written only while no post submission can read them.
 //! - **Fill.** Blur at the look's `blur` step, or the user's picture (`.cvbg`, uploaded off the frame thread). Image
 //!   mode falls back to `Fill::Blur` while its picture is missing, invalid or still loading.
 //! - **Flow.** The pre-chain's gated optical flow of this frame, for warping the mask state onto it.

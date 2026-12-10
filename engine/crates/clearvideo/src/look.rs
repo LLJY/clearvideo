@@ -13,12 +13,13 @@
 //! edge = 0                   # the person's edge step -2..2 (Tighter .. Softer), for "blur" and "image"
 //! background_image = ""      # absolute path of a .cvbg file, for "image"
 //! segmentation = "full"      # "full" = 30 Hz, "light" = 15 Hz
+//! segmentation_timing = "previous"  # "previous": a frame gets the previous segmentation's mask; "current": its own
 //! ```
 //!
-//! A missing file or key means its default (0, "off", "", "full"). An unknown key, a non-integer step, a step
-//! outside -2..2, an unknown `background` or `segmentation` value or a `background_image` that is neither empty nor
-//! an absolute path makes the file invalid: [`LookFile::reload`] then logs one line and keeps the look it had. The
-//! mapping table is the contract's; `bench/chains.py` `LOOK` mirrors it.
+//! A missing file or key means its default (0, "off", "", "full", "previous"). An unknown key, a non-integer step, a
+//! step outside -2..2, an unknown `background`, `segmentation` or `segmentation_timing` value or a `background_image`
+//! that is neither empty nor an absolute path makes the file invalid: [`LookFile::reload`] then logs one line and
+//! keeps the look it had. The mapping table is the contract's; `bench/chains.py` `LOOK` mirrors it.
 
 use crate::config::xdg_dir;
 use anyhow::{Context, Result, ensure};
@@ -97,7 +98,7 @@ pub enum Segmentation {
     /// Every frame (30 Hz).
     #[default]
     Full,
-    /// The frames without face detection (15 Hz): half the NPU time.
+    /// The frames with face detection (15 Hz): half the NPU time.
     Light,
 }
 
@@ -107,6 +108,29 @@ impl Segmentation {
         match self {
             Segmentation::Full => "full",
             Segmentation::Light => "light",
+        }
+    }
+}
+
+/// `segmentation_timing`: which mask a frame that segments is given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SegmentationTiming {
+    /// The latest mask before this frame's own (one frame old at the full rate): the call overlaps the frame's
+    /// post-chain and the next frame takes its result.
+    #[default]
+    Previous,
+    /// Its own (age 0): the frame waits for its call before its post-chain. Frames that do not segment (at the light
+    /// rate) keep the latest mask.
+    Current,
+}
+
+impl SegmentationTiming {
+    /// The look.toml value.
+    pub fn name(self) -> &'static str {
+        match self {
+            SegmentationTiming::Previous => "previous",
+            SegmentationTiming::Current => "current",
         }
     }
 }
@@ -144,6 +168,7 @@ pub struct Look {
     #[serde(deserialize_with = "picture")]
     pub background_image: PathBuf,
     pub segmentation: Segmentation,
+    pub segmentation_timing: SegmentationTiming,
 }
 
 fn step<'de, D: Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
@@ -240,7 +265,8 @@ impl fmt::Display for Look {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "room {} face {} color {} sharpness {} warmth {} denoise {} background {} blur {} edge {} segmentation {}",
+            "room {} face {} color {} sharpness {} warmth {} denoise {} background {} blur {} edge {} segmentation {} \
+             segmentation_timing {}",
             self.room,
             self.face,
             self.color,
@@ -250,7 +276,8 @@ impl fmt::Display for Look {
             self.background.name(),
             self.blur,
             self.edge,
-            self.segmentation.name()
+            self.segmentation.name(),
+            self.segmentation_timing.name()
         )?;
         if !self.background_image.as_os_str().is_empty() {
             write!(f, " image {}", self.background_image.display())?;
@@ -348,7 +375,7 @@ mod tests {
         let text = "# Written by clearvideo-tray.\nroom = -2\nface = 1\ncolor = 2\nsharpness = -1\nwarmth = 2\n\
                     denoise = -1\nbackground = \"image\"\nblur = 2\nedge = -1\n\
                     background_image = \"/home/u/.local/share/clearvideo/backgrounds/0123456789abcdef.cvbg\"\n\
-                    segmentation = \"light\"\n";
+                    segmentation = \"light\"\nsegmentation_timing = \"current\"\n";
         let l = parse(text).unwrap();
         let want = Look {
             room: -2,
@@ -362,6 +389,7 @@ mod tests {
             edge: -1,
             background_image: "/home/u/.local/share/clearvideo/backgrounds/0123456789abcdef.cvbg".into(),
             segmentation: Segmentation::Light,
+            segmentation_timing: SegmentationTiming::Current,
         };
         assert_eq!(l, want);
     }
@@ -377,7 +405,10 @@ mod tests {
         let before_warmth = "# Written by clearvideo-tray.\nroom = -1\nface = 0\ncolor = 2\nsharpness = 1\n";
         assert_eq!(parse(before_warmth).unwrap(), Look { room: -1, color: 2, sharpness: 1, ..Look::default() });
         let l = parse("room = 1\ndenoise = 1\n").unwrap();
-        assert_eq!((l.background, l.blur, l.segmentation), (BackgroundMode::Off, 0, Segmentation::Full));
+        assert_eq!(
+            (l.background, l.blur, l.segmentation, l.segmentation_timing),
+            (BackgroundMode::Off, 0, Segmentation::Full, SegmentationTiming::Previous)
+        );
         assert!(l.background_image.as_os_str().is_empty());
     }
 
@@ -387,14 +418,25 @@ mod tests {
         assert_eq!(blur, Look { background: BackgroundMode::Blur, ..Look::default() });
         assert_eq!(parse("blur = -2\n").unwrap(), Look { blur: -2, ..Look::default() });
         assert_eq!(parse("segmentation = \"light\"\n").unwrap().segmentation, Segmentation::Light);
-        assert_eq!(parse("background = \"off\"\nsegmentation = \"full\"\n").unwrap(), Look::default());
+        let current = parse("segmentation_timing = \"current\"\n").unwrap();
+        assert_eq!(current, Look { segmentation_timing: SegmentationTiming::Current, ..Look::default() });
+        let defaults = "background = \"off\"\nsegmentation = \"full\"\nsegmentation_timing = \"previous\"\n";
+        assert_eq!(parse(defaults).unwrap(), Look::default());
     }
 
     #[test]
     fn unknown_background_values_are_invalid() {
         assert!(err("background = \"blurred\"\n").contains("unknown variant `blurred`"));
         assert!(err("segmentation = \"half\"\n").contains("unknown variant `half`"));
-        for text in ["background = \"Blur\"\n", "background = 1\n", "background = \"\"\n", "segmentation = true\n"] {
+        assert!(err("segmentation_timing = \"next\"\n").contains("unknown variant `next`"));
+        for text in [
+            "background = \"Blur\"\n",
+            "background = 1\n",
+            "background = \"\"\n",
+            "segmentation = true\n",
+            "segmentation_timing = \"Current\"\n",
+            "segmentation_timing = 0\n",
+        ] {
             assert!(parse(text).is_err(), "{text} parsed");
         }
         for text in ["blur = 3\n", "blur = -3\n", "edge = 3\n", "edge = -3\n"] {
@@ -530,7 +572,8 @@ mod tests {
         let l = Look { room: -2, face: 1, color: 2, sharpness: -1, warmth: 2, denoise: -1, ..Look::default() };
         assert_eq!(
             l.to_string(),
-            "room -2 face 1 color 2 sharpness -1 warmth 2 denoise -1 background off blur 0 edge 0 segmentation full"
+            "room -2 face 1 color 2 sharpness -1 warmth 2 denoise -1 background off blur 0 edge 0 segmentation full \
+             segmentation_timing previous"
         );
         let bg = Look {
             background: BackgroundMode::Image,
@@ -538,12 +581,13 @@ mod tests {
             edge: 2,
             background_image: "/b/c.cvbg".into(),
             segmentation: Segmentation::Light,
+            segmentation_timing: SegmentationTiming::Current,
             ..Look::default()
         };
         assert_eq!(
             bg.to_string(),
             "room 0 face 0 color 0 sharpness 0 warmth 0 denoise 0 background image blur -1 edge 2 segmentation light \
-             image /b/c.cvbg"
+             segmentation_timing current image /b/c.cvbg"
         );
     }
 

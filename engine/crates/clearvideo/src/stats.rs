@@ -413,18 +413,19 @@ pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
     Ok(())
 }
 
-/// `,"background":{"fill":"blur","blur":0,"edge":0,"segmentation":"full","mask":{"frame":N,"age":1},"matte":true}`:
-/// what replaced the background (`image` once its picture is in, else `blur`), the blur and edge steps, the
-/// segmentation rate, the mask the frame was given (null: none) and whether the frame was composited with a mask
-/// state (false: the whole frame was background).
+/// `,"background":{"fill":"blur","blur":0,"edge":0,"segmentation":"full","timing":"previous","mask":{"frame":N,
+/// "age":1},"matte":true}`: what replaced the background (`image` once its picture is in, else `blur`), the blur and
+/// edge steps, the segmentation rate and timing, the mask the frame was given (null: none) and whether the frame was
+/// composited with a mask state (false: the whole frame was background).
 fn background(w: &mut impl Write, b: &BackgroundScalars) -> io::Result<()> {
     write!(
         w,
-        ",\"background\":{{\"fill\":\"{}\",\"blur\":{},\"edge\":{},\"segmentation\":\"{}\",\"mask\":",
+        ",\"background\":{{\"fill\":\"{}\",\"blur\":{},\"edge\":{},\"segmentation\":\"{}\",\"timing\":\"{}\",\"mask\":",
         b.fill.name(),
         b.blur,
         b.edge,
-        b.segmentation.name()
+        b.segmentation.name(),
+        b.timing.name()
     )?;
     match b.mask {
         Some((frame, age)) => write!(w, "{{\"frame\":{frame},\"age\":{age}}}")?,

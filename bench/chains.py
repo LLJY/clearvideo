@@ -490,11 +490,16 @@ LOOK = {
     # noise reduction, (a_max, k, b) per step, see denoise_params; the shipped step is the middle one
     "denoise": ((0.70, 2.0, 0.25), (0.78, 2.5, 0.35), (0.85, 3.0, 0.45), (0.90, 3.5, 0.55), (0.93, 4.0, 0.60)),
     "blur": (6.0, 9.0, 13.0, 19.0, 28.0),  # background blur (Light .. Strong): Gaussian sigma in 1080p pixels, background.py
+    # the background's edge (Tighter .. Softer), (eps, r, lo, hi): the guided filter's eps and box radius (at 1/4
+    # resolution), and the composite's choke clamp((alpha - lo) / (hi - lo), 0, 1); step 0 = today's (no remap). background.py
+    "edge": ((1e-3, 2, 0.40, 0.90), (1e-3, 2, 0.25, 0.85), (1e-3, 2, 0.0, 1.0), (4e-3, 3, 0.0, 1.0), (1.6e-2, 4, 0.0, 1.0)),
 }
 # The look's keys that are not steps: a choice (the first is the default) or a path ("" by default). `background`: Off
 # (the chain unchanged), Blur, Image (`background_image`, a .cvbg; missing or invalid falls back to the blur at the
-# `blur` step); `segmentation`: the person mask at 30 Hz ("full") or 15 Hz ("light").
-LOOK_CHOICES = {"background": ("off", "blur", "image"), "segmentation": ("full", "light")}
+# `blur` step); `segmentation`: the person mask at 30 Hz ("full") or 15 Hz ("light"); `segmentation_timing`: the mask
+# of the previous frame, warped to this one ("previous"), or the frame waits for its own ("current"): background.TIMING.
+LOOK_CHOICES = {"background": ("off", "blur", "image"), "segmentation": ("full", "light"),
+                "segmentation_timing": ("previous", "current")}
 LOOK_PATHS = ("background_image",)
 ANCHOR_FLOOR = 0.4  # the anchor never darkens by more than this factor (cannot bind at the default target)
 FACE_FADE_P95 = (0.15, 0.40)  # MafTone's face lift fades out as the pre-chain's scene p95 (sRGB luma) falls through this range
@@ -868,10 +873,11 @@ class Background:
     the sharpened image over the blurred one or the picture. bench/background.py holds the algorithm and its GPU spec;
     this drives it per frame. The network runs on the pre-chain output (ctx["pre"]) of every frame (`segmentation`
     "full", 30 Hz) or of the frames the face detector skips ("light", 15 Hz); its mask reaches the stage as
-    `background.TIMING[rate]` says, warped by the pre-chain's gated flow (ctx["flow"]). AdaptiveSharpen's input
-    (ctx["post_in"]) is the guide and the blur source. No mask (before the first one arrives): the whole frame is
-    background. A missing or invalid image falls back to the blur at the `blur` step (logged once). `oracle`: the
-    network (default: the integer oracle, `background.Oracle`). The startup delay and an outage: background.simulate."""
+    `background.TIMING[segmentation_timing]` says, warped by the pre-chain's gated flow (ctx["flow"]).
+    AdaptiveSharpen's input (ctx["post_in"]) is the guide and the blur source. No mask (before the first one arrives):
+    the whole frame is background. A missing or invalid image falls back to the blur at the `blur` step (logged once).
+    `oracle`: the network (default: the integer oracle, `background.Oracle`). The startup delay and an outage:
+    background.simulate."""
 
     def __init__(self, look=None, oracle=None):
         import background as bg
@@ -879,13 +885,14 @@ class Background:
         assert mode != "off", "Off has no background stage"
         self.bg, self.oracle = bg, oracle
         self.sigma, self.rate = look_value(look, "blur"), look_value(look, "segmentation")
+        self.edge = look_value(look, "edge")
         self.image = None
         if mode == "image":
             try:
                 self.image = bg.read_cvbg(look_value(look, "background_image")).astype(np.float32) / np.float32(255)
             except (OSError, bg.CvbgError) as e:
                 print(f"background image unusable ({e}); using the blur", file=sys.stderr)
-        self.feed, self.i = bg.Feed(self.rate, **bg.TIMING[self.rate]), 0
+        self.feed, self.i = bg.Feed(self.rate, **bg.TIMING[look_value(look, "segmentation_timing")]), 0
 
     def __call__(self, x, ctx):
         i, bg = self.i, self.bg
@@ -898,9 +905,10 @@ class Background:
         flow = ctx["flow"]
         z = self.feed.step(i, mask, None if flow is None else bg.flow_at_mask(flow))
         guide = ctx["post_in"]
-        alpha = bg.matte(z, guide)
-        back = self.image if self.image is not None else bg.blur_background(guide, alpha, self.sigma)
-        return bg.composite(x, alpha, back)
+        eps, r, lo, hi = self.edge
+        raw = bg.matte(z, guide, eps, r)  # the blur's weights; the edge's remap is the composite's alone
+        back = self.image if self.image is not None else bg.blur_background(guide, raw, self.sigma)
+        return bg.composite(x, bg.remap(raw, lo, hi), back)
 
 
 class Model:

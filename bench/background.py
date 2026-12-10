@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Background blur and replacement: the prototype of cv-post's background stage (look keys `background`, `blur`,
-`background_image`, `segmentation`; `chains.Background` runs it in the chain), the .cvbg reader, and the review
-material. The spec below is what the GPU implementation must compute; the functions are its reference, and
-bench/golden.py --background holds fixtures of every array it names.
+`background_image`, `segmentation`, `segmentation_timing`, `edge`; `chains.Background` runs it in the chain), the
+.cvbg reader, and the review material. The spec below is what the GPU implementation must compute; the functions are
+its reference, and bench/golden.py --background holds fixtures of every array it names.
 
     P=~/.cache/clearvideo/venv/bin/python
-    $P bench/background.py review [--only blur,image,timing,rate,failclosed]   review material -> REVIEW (~25 min)
+    $P bench/background.py review [--only blur,image,edge,timing,rate,failclosed]   review material -> REVIEW (~25 min)
     $P bench/background.py dump                                               only the chain runs it renders from
     $P bench/background.py cvbg SRC.png DST.cvbg                              cover-fit any image into a .cvbg
 
@@ -30,21 +30,28 @@ Inputs (where they come from in the engine):
 Per frame (frame i at source time t_i; all passes go into cv-post's submission 3, before the final pass; ~0.5 ms
 [estimate from the bytes moved, not measured]):
  1. MaskState, 512x320, R32f ping-pong z (+ CPU bookkeeping: valid, t_z). `segmentation` "full": the network runs on
-    every frame; "light": on odd frames (i % 2 == 1, the frames YuNet skips). TIMING: the mask of frame i reaches the
-    state on frame i + 1 (the network runs after the pre-chain of frame i, off the critical path; its result is ready
-    before frame i + 1's post-chain). On frame i, with d the flow of frame i:
+    every frame; "light": on odd frames (i % 2 == 1, the frames YuNet skips). `segmentation_timing` (TIMING):
+    "previous" (default): the mask of frame i reaches the state on frame i + 1 (the network runs after the pre-chain
+    of frame i, off the critical path; its result is ready before frame i + 1's post-chain); "current": on frame i
+    itself (the frame waits for its own mask). On frame i, with d the flow of frame i:
       d(x, y) = bilinear(flow, (x + 0.5) * 960 / 512 - 0.5, (y + 0.5) * 540 / 320 - 0.5) * (512 / 960, 320 / 540)
       a. if valid and t_i - t_z > HOLD_NS (500 ms): valid = false (fail closed: the newest mask is too old).
-      b. if a mask arrived (from frame j): T = m if not valid, else z + EMA_A (m - z) (per texel, EMA_A = 0.5);
-         valid = true, t_z = t_j. Else T = z.
+      "previous":
+      b. if a mask arrived (from frame j = i - 1): T = m if not valid, else z + EMA_A (m - z) (per texel, EMA_A =
+         0.5); valid = true, t_z = t_j. Else T = z.
       c. if valid: z'(x, y) = bilinear(T, x + d.x, y + d.y) (frame 0 has no flow: z' = T). One pass: the 4 texels
          of T are blended in b before the bilinear mix, in that order.
+      "current":
+      b. if valid: z_w(x, y) = bilinear(z, x + d.x, y + d.y) (frame 0: z_w = z); else no z_w.
+      c. if this frame's mask m arrived: z' = m if not valid, else z_w + EMA_A (m - z_w) (m unwarped); valid = true,
+         t_z = t_i. Else z' = z_w (at 15 Hz the frames without a mask keep warping z). One pass as well.
     Not valid: no mask (startup: cvv_seg_open takes ~121 ms, an NPU outage, a poisoned handle): every pass below
     takes alpha = 0, and the frame is all background.
  2. GuideLo, 480x270 R32f: g = the mean of the 16 values y(I) of the texel's 4 x 4 block (sum / 16).
- 3. GuideAB, 480x270: p = resample(z' -> 480x270). With box(.) = the mean over the 5 x 5 window (GF_R = 2), edge
-    texels replicated: (mg, mp, mgp, mgg) = box(g, p, g p, g g); a = (mgp - mg mp) / (mgg - mg mg + GF_EPS), GF_EPS =
-    1e-3; b = mp - a mg. Then (A, B) = box(a, b), Rg32f (two box passes: halo 4 texels in one tiled pass).
+ 3. GuideAB, 480x270: p = resample(z' -> 480x270). With box(.) = the mean over the (2r + 1)^2 window, edge texels
+    replicated: (mg, mp, mgp, mgg) = box(g, p, g p, g g); a = (mgp - mg mp) / (mgg - mg mg + eps); b = mp - a mg. Then
+    (A, B) = box(a, b), Rg32f (two box passes: halo 2r texels in one tiled pass). (eps, r) by the look's `edge` step
+    (LOOK["edge"]): -2..2 = (1e-3, 2), (1e-3, 2), (1e-3, 2), (4e-3, 3), (1.6e-2, 4); r <= 4.
  4. BlurDown (Blur mode, and Image mode without a usable picture), 480x270 Rgba32f: per texel the mean of the 16
     full-resolution (I w, w), w = (1 - alpha)^2 with alpha = clamp(A' y(I) + B', 0, 1), (A', B') = bilinear((A, B),
     (px + 0.5) / 4 - 0.5, (py + 0.5) / 4 - 0.5) at the full-resolution pixel (px, py); w = 1 without a mask.
@@ -53,11 +60,14 @@ Per frame (frame i at source time t_i; all passes go into cv-post's submission 3
     sigma_lo) = 5, 7, 10, 15, 21 (float64 on the CPU at a look change, stored fp32); taps outside the image are
     skipped (zero), no renormalisation: w carries it. Rows first, then columns, each sum t = -R .. R in order.
  6. The final pass (sharpen.glsl, after `o[j]` = the sharpened fg): alpha as in 4 (A', B' bilinear at the pixel, y of
-    the pixel's own I); bg = Blur: u = bilinear(blurred, (px + 0.5) / 4 - 0.5, ...), bg = u.rgb / max(u.a, 1e-12);
-    Image: P at the pixel. out = bg + alpha (fg - bg); no mask: out = bg. Then packed as today (YUYV or rgb24).
-Constants: SEG 512x320, FLOW 960x540, LO = 4 (480x270), EMA_A 0.5, GF_R 2, GF_EPS 1e-3, W_FLOOR 1e-12, HOLD_NS 5e8,
-blur sigmas (6, 9, 13, 19, 28). Memory, allocated at the mode change (never per frame): z 2 x 640 KB, mask 160 KB,
-guide 518 KB, (a, b) and (A, B) 2 x 1 MB, blur 2 x 2.1 MB, the picture 8.3 MB.
+    the pixel's own I), then the edge's choke alpha' = clamp((alpha - lo) k, 0, 1), k = fp32(1 / (hi - lo)) (float64
+    on the CPU), (lo, hi) by the `edge` step: -2..2 = (0.40, 0.90), (0.25, 0.85), (0, 1), (0, 1), (0, 1); (0, 1) is
+    no remap (skip it). The choke is the composite's alone: BlurDown's weights take the unchoked alpha. bg = Blur:
+    u = bilinear(blurred, (px + 0.5) / 4 - 0.5, ...), bg = u.rgb / max(u.a, 1e-12); Image: P at the pixel.
+    out = bg + alpha' (fg - bg); no mask: out = bg. Then packed as today (YUYV or rgb24).
+Constants: SEG 512x320, FLOW 960x540, LO = 4 (480x270), EMA_A 0.5, the edge's (eps, r, lo, hi) (step 0: 1e-3, 2, 0,
+1), W_FLOOR 1e-12, HOLD_NS 5e8, blur sigmas (6, 9, 13, 19, 28). Memory, allocated at the mode change (never per frame):
+z 2 x 640 KB, mask 160 KB, guide 518 KB, (a, b) and (A, B) 2 x 1 MB, blur 2 x 2.1 MB, the picture 8.3 MB.
 Tolerances the golden tests can hold (fp32 vs numpy fp32; the reductions' order differs): z 1e-5, coefficients
 1e-4 relative, alpha 2e-3 (fp16-stored in the fixture), out 2 fp16 ULP; the u8 output +-1 on < 0.1 % of pixels.
 
@@ -78,6 +88,11 @@ same-frame mask (IoU drop, F@3, mean contour distance): one frame late, not warp
 the warped ones are the closest to it (IoU 0.871 at 30 Hz, 0.878 at 15 Hz, vs 0.852 for the raw same-frame mask). At
 15 Hz, warped: 0.053, 0.49, 9.9 px (held with the EMA: 0.088, 0.19, 16.9 px; held raw: 0.056, 0.35, 10.5 px). The EMA
 halves the flicker of a still edge (dark 5.9 -> 3.4 %, lit 3.7 -> 2.4 %).
+Edge (seg_eval `edge`, seg/edge.txt; the lit hair, within 8 px of the teacher's contour): the background's alpha
+outside (the fringe) / the person's 1 - alpha inside / the transition width per contour px, steps -2..2: 3.6 / 9.3 /
+6.6, 8.1 / 5.5 / 7.1, 18.8 / 9.9 / 19.8, 20.4 / 13.3 / 29.1, 25.2 / 20.5 / 44.0; IoU vs the teacher 0.938-0.939
+throughout; the blur's bleed 1.8 % (steps -2..0), 2.4 %, 3.2 %. eps alone widens little (1.6e-2: 27 px): the soft steps
+also widen the box.
 """
 import argparse
 import contextlib
@@ -328,9 +343,10 @@ class Feed:
         return self.track.step(now, *(arrived or (None, None)), d)
 
 
-# The mask's timing per `segmentation` rate (Feed's arguments): the mask is one frame late (the network runs off the
-# frame's critical path, while the next frame decodes) and warped by the pre-chain's flow every frame.
-TIMING = {"full": dict(late=True, warp_on=True), "light": dict(late=True, warp_on=True)}
+# The mask's timing per look `segmentation_timing` (Feed's arguments), at either rate: "previous" (the default) is one
+# frame late (the network runs off the frame's critical path, while the next frame decodes), "current" waits for the
+# frame's own mask; both warp the state by the pre-chain's flow every frame.
+TIMING = {"previous": dict(late=True, warp_on=True), "current": dict(late=False, warp_on=True)}
 
 
 def simulate(masks, flows, has_flow, i0, variants, n, ready=0, outage=()):
@@ -388,12 +404,21 @@ def alpha_full(coef, y):
     return np.clip(c[..., 0] * y + c[..., 1], F32(0), F32(1))
 
 
-def matte(z, img):
-    """The 1080p alpha of a mask state z (320 x 512) on the final pass's image `img` (H, W, 3); None -> None."""
+def remap(alpha, lo, hi):
+    """The edge's choke, in the final composite only: clamp((alpha - lo) k, 0, 1), k = fp32(1 / (hi - lo)) (computed
+    in float64); (0, 1) is the identity and is skipped; None (no mask) stays None."""
+    if alpha is None or (lo, hi) == (0.0, 1.0):
+        return alpha
+    return np.clip((alpha - F32(lo)) * F32(1 / (hi - lo)), F32(0), F32(1))
+
+
+def matte(z, img, eps=GF_EPS, r=GF_R):
+    """The 1080p alpha of a mask state z (320 x 512) on the final pass's image `img` (H, W, 3), before the edge's
+    remap (the blur's weights use it as it is); None -> None. `eps`, `r`: the guided filter's, by the look's `edge`."""
     if z is None:
         return None
     y = luma(img)
-    return alpha_full(gf_coeffs(resample(z, LO_W, LO_H), mean4(y)), y)
+    return alpha_full(gf_coeffs(resample(z, LO_W, LO_H), mean4(y), r, eps), y)
 
 
 # --- the background ---------------------------------------------------------------------------------------------------
@@ -533,16 +558,18 @@ def frame_of(dm, k):
     return dm["post_in"][k].astype(F32) / F32(255), dm["final"][k].astype(F32) / F32(255)
 
 
-def render(dm, k, z, mode, sigma=None, image=None):
+def render(dm, k, z, mode, sigma=None, image=None, edge=None):
     """The background stage's u8 output for dump frame k and mask state z: mode "blur" (sigma), "image" (float
-    picture), "plain" (a blur that is not mask-aware, for comparison) or "off"."""
+    picture), "plain" (a blur that is not mask-aware, for comparison) or "off"; `edge`: (eps, r, lo, hi), None = step 0."""
     guide, fg = frame_of(dm, k)
     if mode == "off":
         return u8(fg)
-    alpha = matte(z, guide)
+    eps, r, lo, hi = edge or chains.LOOK["edge"][2]
+    raw = matte(z, guide, eps, r)
+    alpha = remap(raw, lo, hi)
     if mode == "image":
         return u8(composite(fg, alpha, image))
-    return u8(composite(fg, alpha, blur_background(guide, None if mode == "plain" else alpha, sigma)))
+    return u8(composite(fg, alpha, blur_background(guide, None if mode == "plain" else raw, sigma)))
 
 
 def label(img, text, org=(10, 28), scale=0.75):
@@ -739,14 +766,14 @@ def videos_timing():
           mover_centres("synth", SYNTH_MOTION, "B"))
 
 
-def feed_args(rate):
-    """The Feed arguments the stage ships at `rate`: (rate, late, warp_on, a)."""
-    return rate, TIMING[rate]["late"], TIMING[rate]["warp_on"], EMA_A
+def feed_args(rate, timing="previous"):
+    """The Feed arguments of the stage at `rate` and `timing` (look `segmentation_timing`): (rate, late, warp_on, a)."""
+    return rate, TIMING[timing]["late"], TIMING[timing]["warp_on"], EMA_A
 
 
 def video_rate():
     """rate_30_vs_15.mp4: 30 Hz as shipped against 15 Hz held and 15 Hz warped, on the dark take's motion section."""
-    t = TIMING["full"]
+    t = TIMING["previous"]
     v = {"full": ("30 Hz: " + ("1 frame late" if t["late"] else "same frame") + " + EMA" + (", warped" if t["warp_on"] else ""),
                   feed_args("full")),
          "hold": ("15 Hz: 1 frame late + EMA, held", ("light", True, False, EMA_A)),
@@ -788,7 +815,33 @@ def sheet_failclosed():
     save(np.vstack([np.hstack(r) for r in rows]), "failclosed.png")
 
 
-REVIEWS = {"blur": sheet_blur, "image": sheet_image, "timing": videos_timing, "rate": video_rate,
+EDGE_LABELS = ("Tighter", "Tight", "Default", "Soft", "Softer")
+EDGE_FLAT = {"lit": (24, 34, 70), "dark": (205, 208, 212)}  # a picture that contrasts with each room's own background
+
+
+def sheet_edge():
+    """edge.png: the 5 `edge` steps in Image mode over a flat picture that contrasts with the room (dark navy behind the
+    lit frame, light grey behind the dark one: a fringe of the original background shows most there); per row the lit
+    frame and 1:1 crops of the hair and the left shoulder of the lit and the dark frame."""
+    rows = []
+    for step, edge in zip(range(-2, 3), chains.LOOK["edge"]):
+        cells = []
+        for name, k in (("lit", LIT_FRAME), ("dark", DARK_STILL)):
+            dm = load_dump(name)
+            z = dm["mask"][k].astype(F32) / F32(255)
+            pic = np.broadcast_to(np.array(EDGE_FLAT[name], F32) / F32(255), (H, W, 3))
+            img = render(dm, k, z, "image", image=pic, edge=edge)
+            cc = crop_centres(dm["faces"][k], matte(z, frame_of(dm, k)[0]))
+            if name == "lit":
+                text = f"edge {step:+d} {EDGE_LABELS[step + 2]}: eps {edge[0]:g} r {edge[1]} lo {edge[2]:g} hi {edge[3]:g}"
+                cells.append(label(cv2.resize(img, (640, 360), interpolation=cv2.INTER_AREA), text, (8, 24), 0.5))
+            cells += [label(crop(img, cc[part], 360, 360), f"{name} {part}", (8, 24), 0.6)
+                      for part in ("hair", "left shoulder")]
+        rows.append(np.hstack(cells))
+    save(np.vstack(rows), "edge.png")
+
+
+REVIEWS = {"blur": sheet_blur, "image": sheet_image, "edge": sheet_edge, "timing": videos_timing, "rate": video_rate,
            "failclosed": sheet_failclosed}
 
 

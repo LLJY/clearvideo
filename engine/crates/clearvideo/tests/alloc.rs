@@ -8,7 +8,7 @@
 
 use clearvideo::clip;
 use clearvideo::face::FACE_EVERY;
-use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Segmentation};
+use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Segmentation, SegmentationTiming};
 use clearvideo::offline::Offline;
 use clearvideo::state::BackgroundState;
 use clearvideo::stats::{FrameRecord, Recorder};
@@ -142,10 +142,11 @@ fn steady_state_frames_do_not_allocate() {
     assert!(lines.iter().skip(3).all(|l| l.contains("\"face_detect\":") && l.ends_with('}')), "with the scalars");
 }
 
-/// The same with the background on, Blur and then Image, each at the full rate and then at the light one: every
-/// measured frame gets the previous segmenting frame's mask (age 1 at the full rate, 1 or 2 at the light one) and is
-/// composited with a mask state, while the look's edge and blur steps change every few frames (a look change within a
-/// mode); neither the frame thread nor the NPU threads allocate. Skips (with a message) when the NPU build cannot
+/// The same with the background on, Blur and then Image, at both rates and both timings, switched live: every measured
+/// frame gets the mask its schedule gives (with "previous" timing the previous segmenting frame's, age 1 at the full
+/// rate and 1 or 2 at the light one; with "current" a segmenting frame's own, age 0, and 0 or 1 at the light rate) and
+/// is composited with a mask state, while the look's edge and blur steps change every few frames (a look change within
+/// a mode); neither the frame thread nor the NPU threads allocate. Skips (with a message) when the NPU build cannot
 /// segment.
 #[test]
 fn segmentation_frames_do_not_allocate() {
@@ -172,17 +173,19 @@ fn segmentation_frames_do_not_allocate() {
     let stats_path = std::env::temp_dir().join(format!("cv-alloc-seg-{}.jsonl", std::process::id()));
     let rec = Recorder::create(&stats_path).unwrap();
     let mut index = 0usize;
-    for (mode, rate, ages) in [
-        (BackgroundMode::Blur, Segmentation::Full, "\"age\":1}"),
-        (BackgroundMode::Blur, Segmentation::Light, "\"age\":"),
-        (BackgroundMode::Image, Segmentation::Full, "\"age\":1}"),
-        (BackgroundMode::Image, Segmentation::Light, "\"age\":"),
-    ] {
-        // The looks of this mode and rate: every edge step, with the blur step against it.
+    let (full, light) = (Segmentation::Full, Segmentation::Light);
+    let (previous, current) = (SegmentationTiming::Previous, SegmentationTiming::Current);
+    let settings =
+        [(full, previous, &[1][..]), (light, previous, &[1, 2]), (full, current, &[0]), (light, current, &[0, 1])];
+    for (mode, (rate, timing, ages)) in
+        [BackgroundMode::Blur, BackgroundMode::Image].into_iter().flat_map(|m| settings.map(|s| (m, s)))
+    {
+        // The looks of this setting: every edge step, with the blur step against it.
         let looks: Vec<Look> = (-2..=2)
             .map(|edge| Look {
                 background: mode,
                 segmentation: rate,
+                segmentation_timing: timing,
                 edge,
                 blur: -edge,
                 background_image: picture.clone(),
@@ -211,7 +214,7 @@ fn segmentation_frames_do_not_allocate() {
             assert_eq!(off.pipeline_mut().background_state(), BackgroundState::Available);
             index += 1;
         };
-        // Warm-up: the first frames of a mode and rate (a new schedule, its first mask; the compositor's images).
+        // Warm-up: the first frames of a setting (a new schedule, its first mask; the compositor's images).
         packets[..3].iter().for_each(|p| frame(p, &mut json));
         let (counted, face_counted, seg_counted) = (
             ALLOCATIONS.with(Cell::get),
@@ -224,24 +227,20 @@ fn segmentation_frames_do_not_allocate() {
         let face_allocations = FACE_ALLOCATIONS.load(Ordering::Relaxed) - face_counted;
         let seg_allocations = SEG_ALLOCATIONS.load(Ordering::Relaxed) - seg_counted;
         let records: Vec<&str> = std::str::from_utf8(&json[measured_from..]).unwrap().lines().collect();
-        let masked = records.iter().filter(|r| r.contains(ages)).count();
-        let late = records.iter().filter(|r| r.contains("\"age\":2}")).count();
+        let counts: Vec<usize> =
+            ages.iter().map(|a| records.iter().filter(|r| r.contains(&format!("\"age\":{a}}}"))).count()).collect();
         let fill = format!("\"fill\":\"{}\"", mode.name());
         let composited = records.iter().filter(|r| r.contains(&fill) && r.contains("\"matte\":true")).count();
         println!(
-            "{mode:?} {rate:?}: {allocations} heap allocations ({face_allocations} on the face thread, \
-             {seg_allocations} on the segmentation thread) in {} measured frames with a mask ({late} of them 2 frames \
-             old)",
+            "{mode:?} {rate:?} {timing:?}: {allocations} heap allocations ({face_allocations} on the face thread, \
+             {seg_allocations} on the segmentation thread) in {} measured frames, with masks of age {ages:?}: {counts:?}",
             records.len()
         );
-        assert_eq!(
-            masked,
-            records.len(),
-            "{mode:?} {rate:?}: every measured frame must have a mask of the expected age"
-        );
-        assert_eq!(composited, records.len(), "{mode:?} {rate:?}: every measured frame composited with a mask state");
-        assert_eq!(late > 0, rate == Segmentation::Light, "{rate:?}: masks 2 frames old only at the light rate");
-        assert_eq!((allocations, face_allocations, seg_allocations), (0, 0, 0), "{mode:?} {rate:?}");
+        let setting = format!("{mode:?} {rate:?} {timing:?}");
+        assert_eq!(counts.iter().sum::<usize>(), records.len(), "{setting}: every frame needs a mask of age {ages:?}");
+        assert!(counts.iter().all(|&n| n > 0), "{setting}: masks of each age in {ages:?}");
+        assert_eq!(composited, records.len(), "{setting}: every measured frame composited with a mask state");
+        assert_eq!((allocations, face_allocations, seg_allocations), (0, 0, 0), "{setting}");
     }
     std::fs::remove_file(&picture).unwrap();
     assert_eq!(rec.dropped(), 0);

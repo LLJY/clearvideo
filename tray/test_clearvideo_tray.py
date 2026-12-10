@@ -614,9 +614,13 @@ IMAGE = "/home/u/.local/share/clearvideo/backgrounds/0123456789abcdef.cvbg"
 class BackgroundLookTest(TempDirCase):
     def test_round_trip_of_the_background_keys(self):
         images = ["", IMAGE, '/tmp/a "quoted" \\ name\twith tab/ünïcödé ☃.cvbg', "/x/\x7fdel\x01.cvbg"]
-        modes, qualities = tray.CHOICES["background"], tray.CHOICES["segmentation"]
-        for mode, blur, image, quality in itertools.product(modes, range(-2, 3), images, qualities):
-            look = Look(room=-1, denoise=2, background=mode, blur=blur, background_image=image, segmentation=quality)
+        modes, qualities, steps = tray.CHOICES["background"], tray.CHOICES["segmentation"], range(-2, 3)
+        timings = tray.CHOICES["segmentation_timing"]
+        for mode, blur, edge, image, quality, timing in itertools.product(
+            modes, steps, steps, images, qualities, timings
+        ):
+            look = Look(room=-1, denoise=2, background=mode, blur=blur, edge=edge, background_image=image,
+                        segmentation=quality, segmentation_timing=timing)
             with self.subTest(look=look):
                 self.assertEqual(tray.parse_look(tray.format_look(look)), look)
         tray.write_look(self.file, look)
@@ -630,21 +634,30 @@ class BackgroundLookTest(TempDirCase):
         )
 
     def test_background_keys_are_written_together_once_one_is_set(self):
-        self.assertTrue(
-            tray.format_look(Look(blur=1)).endswith(
-                tray.BACKGROUND_HEADER + 'background = "off"\nblur = 1\nbackground_image = ""\nsegmentation = "full"\n'
-            )
+        defaults = (
+            'background = "off"\nblur = 0\nedge = 0\nbackground_image = ""\nsegmentation = "full"\n'
+            'segmentation_timing = "previous"\n'
         )
-        tray.write_look(self.file, Look(background="image", background_image=IMAGE, segmentation="light"))
+        cases = [("blur", 1, "blur = 1"), ("edge", -1, "edge = -1")]
+        cases += [("segmentation_timing", "current", 'segmentation_timing = "current"')]
+        for key, value, line in cases:
+            with self.subTest(key):
+                expected = "".join(f"{line}\n" if d.startswith(f"{key} =") else f"{d}\n" for d in defaults.splitlines())
+                self.assertTrue(tray.format_look(Look(**{key: value})).endswith(tray.BACKGROUND_HEADER + expected))
+        tray.write_look(self.file, Look(background="image", edge=2, background_image=IMAGE, segmentation="light"))
         self.assertIn(
-            f'denoise = 0\n{tray.BACKGROUND_HEADER}background = "image"\nblur = 0\nbackground_image = "{IMAGE}"\n'
-            'segmentation = "light"\n',
+            f'denoise = 0\n{tray.BACKGROUND_HEADER}background = "image"\nblur = 0\nedge = 2\n'
+            f'background_image = "{IMAGE}"\nsegmentation = "light"\nsegmentation_timing = "previous"\n',
             self.file.read_text(),
         )
 
     def test_missing_background_keys_are_their_defaults(self):
         self.assertEqual(tray.parse_look('room = 1\nbackground = "blur"\n'), Look(room=1, background="blur"))
         self.assertEqual(tray.parse_look("blur = -2\n"), Look(blur=-2))
+        self.assertEqual(tray.parse_look('background = "image"\nedge = 2\n'), Look(background="image", edge=2))
+        before = tray.parse_look('background = "blur"\nblur = 1\nsegmentation = "light"\n')  # an older file
+        self.assertEqual((before.edge, before.segmentation_timing), (0, "previous"))
+        self.assertEqual(tray.parse_look('segmentation_timing = "current"\n'), Look(segmentation_timing="current"))
 
     def test_invalid_background_values_invalidate_the_file(self):
         invalid = {
@@ -656,8 +669,16 @@ class BackgroundLookTest(TempDirCase):
             "blur too light": "blur = -3\n",
             "blur as a string": 'blur = "1"\n',
             "blur float": "blur = 0.5\n",
+            "edge too tight": "edge = -3\n",
+            "edge too soft": "edge = 3\n",
+            "edge as a string": 'edge = "soft"\n',
+            "edge as a bool": "edge = true\n",
             "unknown quality": 'segmentation = "half"\n',
             "quality as a number": "segmentation = 15\n",
+            "unknown timing": 'segmentation_timing = "next"\n',
+            "timing in capitals": 'segmentation_timing = "Current"\n',
+            "timing as a number": "segmentation_timing = 0\n",
+            "timing as a bool": "segmentation_timing = true\n",
             "relative picture": 'background_image = "backgrounds/a.cvbg"\n',
             "picture as a number": "background_image = 1\n",
             "picture as a list": 'background_image = ["/a.cvbg"]\n',
@@ -672,7 +693,8 @@ class BackgroundLookTest(TempDirCase):
 
     def test_reset_keeps_the_background(self):
         looks = []
-        background = dict(background="image", blur=2, background_image=IMAGE, segmentation="light")
+        background = dict(background="image", blur=2, edge=-2, background_image=IMAGE, segmentation="light",
+                          segmentation_timing="current")
         fake = types.SimpleNamespace(look=Look(room=2, warmth=-1, **background), _set_look=looks.append)
         tray.ClearVideoTray._on_reset(fake, None)
         self.assertEqual(looks, [Look(**background)])
@@ -697,6 +719,56 @@ class BackgroundLookTest(TempDirCase):
             self.assertEqual(tray.background_status_path(), Path("/run/u/clearvideo/background"))
         with mock.patch.dict(os.environ, {"XDG_DATA_HOME": "", "HOME": "/home/x"}):
             self.assertEqual(cvbg.backgrounds_dir(), Path("/home/x/.local/share/clearvideo/backgrounds"))
+
+
+@unittest.skipUnless(tray.Gtk.init_check()[0], "needs a display")
+class BackgroundMenuWidgetsTest(TempDirCase):
+    """The real Gtk menu, built without an indicator, systemd or engine."""
+
+    def build(self, look, line):
+        t = tray.ClearVideoTray.__new__(tray.ClearVideoTray)
+        t.look, t.backgrounds, t.indicator = look, self.dir / "backgrounds", None
+        t._background, t._converting = tray.parse_background_status(line), None
+        t._build_menu()
+        return t
+
+    def test_submenus_sit_in_order_and_show_the_look(self):
+        t = self.build(Look(background="blur", edge=1, segmentation_timing="current"), "available")
+        items = [c.get_label() for c in t._bg_menu.get_children() if not isinstance(c, tray.Gtk.SeparatorMenuItem)]
+        start = items.index("Blur strength")
+        self.assertEqual(items[start : start + 4], ["Blur strength", "Edge", "Quality", "Timing"])
+        self.assertEqual(
+            [(item.get_label(), item.get_active()) for _, item, _ in t._radios["edge"]],
+            [("Tighter", False), ("Tight", False), ("Default", False), ("Soft", True), ("Softer", False)],
+        )
+        self.assertEqual(
+            [(item.get_label(), item.get_active()) for _, item, _ in t._radios["segmentation_timing"]],
+            [
+                ("Low latency (previous frame, motion-matched)", False),
+                ("Exact (current frame, about 10 ms more latency)", True),
+            ],
+        )
+
+    def test_options_are_greyed_out_together(self):
+        for line, on in [("available", True), ("error NPU reset", True), ("unavailable no seg", False)]:
+            with self.subTest(line):
+                t = self.build(Look(background="image"), line)
+                options = (t._mi_strength, t._mi_edge, t._mi_quality, t._mi_timing)
+                self.assertEqual([item.get_sensitive() for item in options], [on] * 4)
+
+    def test_picking_an_edge_step_or_a_timing_applies_it(self):
+        t = self.build(Look(background="blur", blur=-1), "available")
+        looks = []
+        t._set_look = looks.append
+        next(item for value, item, _ in t._radios["edge"] if value == -2).set_active(True)
+        next(item for value, item, _ in t._radios["segmentation_timing"] if value == "current").set_active(True)
+        self.assertEqual(
+            looks,
+            [
+                Look(background="blur", blur=-1, edge=-2),
+                Look(background="blur", blur=-1, segmentation_timing="current"),
+            ],
+        )
 
 
 class BackgroundStatusTest(TempDirCase):
