@@ -9,7 +9,7 @@ $XDG_RUNTIME_DIR/clearvideo/ (`state`, and `background` where the engine says wh
 background), through an inotify directory monitor. Nothing polls: everything is read once at start and then updated
 only by events.
 
-Background pictures are converted to the engine's .cvbg by cvbg.py (beside this script), in its own process.
+Background pictures are converted to the engine's .cvbg by cvbg.py (beside this script), in its own process group.
 
 Try it against another unit: python3 tray/clearvideo-tray.py --unit clearvideo-try
 """
@@ -22,6 +22,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -62,7 +63,7 @@ DEFAULT_UNIT = "clearvideo.service"
 STEP_MIN, STEP_MAX = -2, 2
 ACTION_TIMEOUT = 15  # enable/disable --now start or stop the engine
 QUERY_TIMEOUT = 1.5  # `systemctl is-active` before a SIGHUP; anything slower is a hang
-CONVERT_TIMEOUT = 180  # converting one picture (a large HEIC or TIFF takes a few seconds)
+CONVERT_TIMEOUT = cvbg.DECODER_TIMEOUT + 60  # the decoders' deadline, then reading, scaling and writing the picture
 DBUS_TIMEOUT_MS = 5000
 
 SYSTEMD = "org.freedesktop.systemd1"  # the user manager, on the session bus
@@ -303,15 +304,34 @@ def convert_command(src: Path) -> list[str]:
     return [sys.executable, str(Path(cvbg.__file__).resolve()), str(src)]
 
 
-def convert_image(src: Path, run=subprocess.run) -> tuple[Path | None, str | None]:
+def run_converter(cmd: list[str], timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """subprocess.run for the converter, in a session of its own. On a timeout its whole process group is killed (the
+    converter and the decoder it waits for), the temp files it was writing among the backgrounds are removed, and
+    TimeoutExpired is raised."""
+    with subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True
+    ) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)  # not reaped yet, so the group ID is still the converter's
+            proc.communicate()
+            cvbg.remove_temps(cvbg.backgrounds_dir(), proc.pid)
+            raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def convert_image(src: Path, run=run_converter) -> tuple[Path | None, str | None]:
     """(the .cvbg of the picture at `src`, None), or (None, an error message for the user). A decoder's memory,
-    crash or hang stays in the converter's process."""
-    try:
-        r = run(convert_command(src), capture_output=True, text=True, timeout=CONVERT_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return None, f"{src.name}: converting took longer than {CONVERT_TIMEOUT} s"
-    except OSError as e:
-        return None, f"cannot run the picture converter: {e.strerror or e}"
+    crash or hang stays in the converter's process group, and its temp files in a directory of this call (the
+    converter's TMPDIR), removed whatever happened."""
+    with tempfile.TemporaryDirectory(prefix="clearvideo-convert.") as tmp:
+        try:
+            r = run(convert_command(src), timeout=CONVERT_TIMEOUT, env={**os.environ, "TMPDIR": tmp})
+        except subprocess.TimeoutExpired:
+            return None, f"{src.name}: converting took longer than {CONVERT_TIMEOUT} s"
+        except OSError as e:
+            return None, f"cannot run the picture converter: {e.strerror or e}"
     if r.returncode == 0:
         return Path(r.stdout.strip()), None
     if r.returncode < 0:

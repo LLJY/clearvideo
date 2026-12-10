@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -883,6 +884,46 @@ class ConvertImageTest(TempDirCase):
         self.assertTrue(cvbg.is_background(path))
         self.assertEqual(cvbg.recent(path.parent), [path])
         self.assertEqual(tray.convert_image(self.dir / "gone.png")[1], "gone.png: No such file or directory")
+
+    def test_a_timeout_kills_the_decoder_too_and_leaves_no_temp_files(self):
+        """A converter hangs in its decoder while it writes a background: the timeout kills both, and neither the
+        decoder's output (in the converter's TMPDIR) nor the background's temp file stays."""
+        info = self.dir / "info"
+        converter = (
+            "import subprocess, sys, tempfile, time\n"
+            f"sys.path.insert(0, {str(Path(cvbg.__file__).parent)!r})\n"
+            "import cvbg\n"
+            "decoder = subprocess.Popen(['sleep', '60'])\n"
+            "_, output = tempfile.mkstemp()\n"
+            "def chunks():\n"
+            "    open(sys.argv[1], 'w').write(f'{decoder.pid} {output}')\n"
+            "    time.sleep(60)\n"
+            "    yield b''\n"
+            "cvbg.write_atomic(cvbg.backgrounds_dir() / '0123456789abcdef.cvbg', chunks())\n"
+        )
+        with (
+            mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.dir / "data")}),
+            mock.patch.object(tray, "convert_command", lambda src: [sys.executable, "-c", converter, str(info)]),
+            mock.patch.object(tray, "CONVERT_TIMEOUT", 2),
+        ):
+            result = tray.convert_image(self.dir / "photo.heic")
+        pid, output = info.read_text().split()
+
+        def alive():
+            try:
+                return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+            except FileNotFoundError:
+                return False
+
+        self.addCleanup(lambda: alive() and os.kill(int(pid), 9))
+        self.addCleanup(Path(output).unlink, missing_ok=True)
+        self.assertEqual(result, (None, "photo.heic: converting took longer than 2 s"))
+        self.assertFalse(Path(output).exists())
+        self.assertEqual(list((self.dir / "data/clearvideo/backgrounds").iterdir()), [])
+        deadline = time.monotonic() + 5  # SIGKILL lands at once; this only waits for the scheduler
+        while alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive())
 
     def test_touching_a_vanished_background_is_an_error(self):
         self.assertEqual(tray.touch_background(self.dir / "a.cvbg"), "cannot use a.cvbg: No such file or directory")
