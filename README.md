@@ -151,6 +151,7 @@ on the NPU finds you in each frame; like everything else, it stays on the machin
 |---|---|
 | Mode | **Off** · Blur · Image |
 | Blur strength | Lightest · Light · **Default** · Strong · Strongest |
+| Edge | Tighter · Tight · **Default** · Soft · Softer: how sharply you are cut out, in Blur and Image |
 | Quality | **Full (30 fps)** · Light (15 fps, less power) |
 | Choose image… | a picture from your files; the five most recent ones are listed below it |
 
@@ -177,6 +178,7 @@ The tray saves the background in `look.toml` too, once you have changed it:
 ```toml
 background = "off"       # "off", "blur" or "image"
 blur = 0                 # strength, a step from -2 (lightest) to 2 (strongest)
+edge = 0                 # your outline, a step from -2 (tighter) to 2 (softer)
 background_image = ""    # the converted picture: an absolute path to a .cvbg file
 segmentation = "full"    # Quality: "full" (30 fps) or "light" (15 fps)
 ```
