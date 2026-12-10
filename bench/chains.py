@@ -872,8 +872,8 @@ class Background:
     """The background (look `background` "blur" or "image"), after AdaptiveSharpen: the final output pass composites
     the sharpened image over the blurred one or the picture. bench/background.py holds the algorithm and its GPU spec;
     this drives it per frame. The network runs on the pre-chain output (ctx["pre"]) of every frame (`segmentation`
-    "full", 30 Hz) or of the frames the face detector skips ("light", 15 Hz); its mask reaches the stage as
-    `background.TIMING[segmentation_timing]` says, warped by the pre-chain's gated flow (ctx["flow"]).
+    "full", 30 Hz) or of the face-detection frames ("light", 15 Hz: frames 0, 2, 4, ...); its mask reaches the stage
+    as `background.TIMING[segmentation_timing]` says, warped by the pre-chain's gated flow (ctx["flow"]).
     AdaptiveSharpen's input (ctx["post_in"]) is the guide and the blur source. No mask (before the first one arrives):
     the whole frame is background. A missing or invalid image falls back to the blur at the `blur` step (logged once).
     `oracle`: the network (default: the integer oracle, `background.Oracle`). The startup delay and an outage:
