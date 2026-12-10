@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Background blur and replacement: the prototype of cv-post's background stage (look keys `background`, `blur`,
-`background_image`, `segmentation`; `chains.Background` runs it in the chain), the .cvbg reader, and the review
-material. The spec below is what the GPU implementation must compute; the functions are its reference, and
-bench/golden.py --background holds fixtures of every array it names.
+`background_image`, `segmentation`, `segmentation_timing`, `edge`; `chains.Background` runs it in the chain), the
+.cvbg reader, and the review material. The spec below is what the GPU implementation must compute; the functions are
+its reference, and bench/golden.py --background holds fixtures of every array it names.
 
     P=~/.cache/clearvideo/venv/bin/python
     $P bench/background.py review [--only blur,image,edge,timing,rate,failclosed]   review material -> REVIEW (~25 min)
@@ -30,15 +30,21 @@ Inputs (where they come from in the engine):
 Per frame (frame i at source time t_i; all passes go into cv-post's submission 3, before the final pass; ~0.5 ms
 [estimate from the bytes moved, not measured]):
  1. MaskState, 512x320, R32f ping-pong z (+ CPU bookkeeping: valid, t_z). `segmentation` "full": the network runs on
-    every frame; "light": on odd frames (i % 2 == 1, the frames YuNet skips). TIMING: the mask of frame i reaches the
-    state on frame i + 1 (the network runs after the pre-chain of frame i, off the critical path; its result is ready
-    before frame i + 1's post-chain). On frame i, with d the flow of frame i:
+    every frame; "light": on odd frames (i % 2 == 1, the frames YuNet skips). `segmentation_timing` (TIMING):
+    "previous" (default): the mask of frame i reaches the state on frame i + 1 (the network runs after the pre-chain
+    of frame i, off the critical path; its result is ready before frame i + 1's post-chain); "current": on frame i
+    itself (the frame waits for its own mask). On frame i, with d the flow of frame i:
       d(x, y) = bilinear(flow, (x + 0.5) * 960 / 512 - 0.5, (y + 0.5) * 540 / 320 - 0.5) * (512 / 960, 320 / 540)
       a. if valid and t_i - t_z > HOLD_NS (500 ms): valid = false (fail closed: the newest mask is too old).
-      b. if a mask arrived (from frame j): T = m if not valid, else z + EMA_A (m - z) (per texel, EMA_A = 0.5);
-         valid = true, t_z = t_j. Else T = z.
+      "previous":
+      b. if a mask arrived (from frame j = i - 1): T = m if not valid, else z + EMA_A (m - z) (per texel, EMA_A =
+         0.5); valid = true, t_z = t_j. Else T = z.
       c. if valid: z'(x, y) = bilinear(T, x + d.x, y + d.y) (frame 0 has no flow: z' = T). One pass: the 4 texels
          of T are blended in b before the bilinear mix, in that order.
+      "current":
+      b. if valid: z_w(x, y) = bilinear(z, x + d.x, y + d.y) (frame 0: z_w = z); else no z_w.
+      c. if this frame's mask m arrived: z' = m if not valid, else z_w + EMA_A (m - z_w) (m unwarped); valid = true,
+         t_z = t_i. Else z' = z_w (at 15 Hz the frames without a mask keep warping z). One pass as well.
     Not valid: no mask (startup: cvv_seg_open takes ~121 ms, an NPU outage, a poisoned handle): every pass below
     takes alpha = 0, and the frame is all background.
  2. GuideLo, 480x270 R32f: g = the mean of the 16 values y(I) of the texel's 4 x 4 block (sum / 16).
@@ -337,9 +343,10 @@ class Feed:
         return self.track.step(now, *(arrived or (None, None)), d)
 
 
-# The mask's timing per `segmentation` rate (Feed's arguments): the mask is one frame late (the network runs off the
-# frame's critical path, while the next frame decodes) and warped by the pre-chain's flow every frame.
-TIMING = {"full": dict(late=True, warp_on=True), "light": dict(late=True, warp_on=True)}
+# The mask's timing per look `segmentation_timing` (Feed's arguments), at either rate: "previous" (the default) is one
+# frame late (the network runs off the frame's critical path, while the next frame decodes), "current" waits for the
+# frame's own mask; both warp the state by the pre-chain's flow every frame.
+TIMING = {"previous": dict(late=True, warp_on=True), "current": dict(late=False, warp_on=True)}
 
 
 def simulate(masks, flows, has_flow, i0, variants, n, ready=0, outage=()):
@@ -759,14 +766,14 @@ def videos_timing():
           mover_centres("synth", SYNTH_MOTION, "B"))
 
 
-def feed_args(rate):
-    """The Feed arguments the stage ships at `rate`: (rate, late, warp_on, a)."""
-    return rate, TIMING[rate]["late"], TIMING[rate]["warp_on"], EMA_A
+def feed_args(rate, timing="previous"):
+    """The Feed arguments of the stage at `rate` and `timing` (look `segmentation_timing`): (rate, late, warp_on, a)."""
+    return rate, TIMING[timing]["late"], TIMING[timing]["warp_on"], EMA_A
 
 
 def video_rate():
     """rate_30_vs_15.mp4: 30 Hz as shipped against 15 Hz held and 15 Hz warped, on the dark take's motion section."""
-    t = TIMING["full"]
+    t = TIMING["previous"]
     v = {"full": ("30 Hz: " + ("1 frame late" if t["late"] else "same frame") + " + EMA" + (", warped" if t["warp_on"] else ""),
                   feed_args("full")),
          "hold": ("15 Hz: 1 frame late + EMA, held", ("light", True, False, EMA_A)),

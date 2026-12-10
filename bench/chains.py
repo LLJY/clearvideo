@@ -496,8 +496,10 @@ LOOK = {
 }
 # The look's keys that are not steps: a choice (the first is the default) or a path ("" by default). `background`: Off
 # (the chain unchanged), Blur, Image (`background_image`, a .cvbg; missing or invalid falls back to the blur at the
-# `blur` step); `segmentation`: the person mask at 30 Hz ("full") or 15 Hz ("light").
-LOOK_CHOICES = {"background": ("off", "blur", "image"), "segmentation": ("full", "light")}
+# `blur` step); `segmentation`: the person mask at 30 Hz ("full") or 15 Hz ("light"); `segmentation_timing`: the mask
+# of the previous frame, warped to this one ("previous"), or the frame waits for its own ("current"): background.TIMING.
+LOOK_CHOICES = {"background": ("off", "blur", "image"), "segmentation": ("full", "light"),
+                "segmentation_timing": ("previous", "current")}
 LOOK_PATHS = ("background_image",)
 ANCHOR_FLOOR = 0.4  # the anchor never darkens by more than this factor (cannot bind at the default target)
 FACE_FADE_P95 = (0.15, 0.40)  # MafTone's face lift fades out as the pre-chain's scene p95 (sRGB luma) falls through this range
@@ -871,10 +873,11 @@ class Background:
     the sharpened image over the blurred one or the picture. bench/background.py holds the algorithm and its GPU spec;
     this drives it per frame. The network runs on the pre-chain output (ctx["pre"]) of every frame (`segmentation`
     "full", 30 Hz) or of the frames the face detector skips ("light", 15 Hz); its mask reaches the stage as
-    `background.TIMING[rate]` says, warped by the pre-chain's gated flow (ctx["flow"]). AdaptiveSharpen's input
-    (ctx["post_in"]) is the guide and the blur source. No mask (before the first one arrives): the whole frame is
-    background. A missing or invalid image falls back to the blur at the `blur` step (logged once). `oracle`: the
-    network (default: the integer oracle, `background.Oracle`). The startup delay and an outage: background.simulate."""
+    `background.TIMING[segmentation_timing]` says, warped by the pre-chain's gated flow (ctx["flow"]).
+    AdaptiveSharpen's input (ctx["post_in"]) is the guide and the blur source. No mask (before the first one arrives):
+    the whole frame is background. A missing or invalid image falls back to the blur at the `blur` step (logged once).
+    `oracle`: the network (default: the integer oracle, `background.Oracle`). The startup delay and an outage:
+    background.simulate."""
 
     def __init__(self, look=None, oracle=None):
         import background as bg
@@ -889,7 +892,7 @@ class Background:
                 self.image = bg.read_cvbg(look_value(look, "background_image")).astype(np.float32) / np.float32(255)
             except (OSError, bg.CvbgError) as e:
                 print(f"background image unusable ({e}); using the blur", file=sys.stderr)
-        self.feed, self.i = bg.Feed(self.rate, **bg.TIMING[self.rate]), 0
+        self.feed, self.i = bg.Feed(self.rate, **bg.TIMING[look_value(look, "segmentation_timing")]), 0
 
     def __call__(self, x, ctx):
         i, bg = self.i, self.bg
