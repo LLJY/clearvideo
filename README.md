@@ -153,6 +153,7 @@ on the NPU finds you in each frame; like everything else, it stays on the machin
 | Blur strength | Lightest · Light · **Default** · Strong · Strongest |
 | Edge | Tighter · Tight · **Default** · Soft · Softer: how sharply you are cut out, in Blur and Image |
 | Quality | **Full (30 fps)** · Light (15 fps, less power) |
+| Timing | **Low latency (previous frame, motion-matched)** · Exact (current frame, about 10 ms more latency) |
 | Choose image… | a picture from your files; the five most recent ones are listed below it |
 
 - **Off** is the enhanced camera alone: segmentation does not run.
@@ -181,6 +182,7 @@ blur = 0                 # strength, a step from -2 (lightest) to 2 (strongest)
 edge = 0                 # your outline, a step from -2 (tighter) to 2 (softer)
 background_image = ""    # the converted picture: an absolute path to a .cvbg file
 segmentation = "full"    # Quality: "full" (30 fps) or "light" (15 fps)
+segmentation_timing = "previous"   # Timing: "previous" (low latency) or "current" (exact)
 ```
 
 To convert a picture by hand: `python3 /usr/lib/clearvideo/cvbg.py PICTURE` (`tray/cvbg.py` in a checkout) prints the
