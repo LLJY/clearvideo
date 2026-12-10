@@ -231,11 +231,17 @@ impl Pipeline {
     }
 
     /// The `background` status file's line: whether this NPU build segments, and whether segmentation is in an
-    /// outage. No allocation unless the outage's message changed.
+    /// outage. An outage lasts while a background mode is on in a session: once no handle is wanted (the background
+    /// off, the session over) segmentation is available again at once, before the segmentation thread has dropped
+    /// the outage, so the line the engine publishes as it goes idle is never a stale error. No allocation unless the
+    /// outage's message changed.
     pub fn background_state(&mut self) -> BackgroundState<'_> {
         let Some(e) = &mut self.enhance else { return BackgroundState::Unavailable(BYPASS) };
         if let Some(reason) = &e.seg_unavailable {
             return BackgroundState::Unavailable(reason);
+        }
+        if !e.seg_wanted {
+            return BackgroundState::Available;
         }
         e.npu.sync_seg_error(&mut e.seg_error);
         match &e.seg_error.1 {
