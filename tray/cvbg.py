@@ -15,6 +15,10 @@ digits of the sha256 of the source bytes>.cvbg, written atomically, next to a 64
 holds the source's file name (the tray's list of recent backgrounds). The same source always gives the same file;
 the directory keeps the RECENT_LIMIT most recently used.
 
+A picture of more than MAX_PIXELS is refused from its header, before anything decodes it. The external decoders run
+within one deadline per picture and with limits on their memory and on the files they write. An SVG is rendered
+from its own bytes alone, so it cannot pull in the files beside it or anything from the network.
+
 The tray runs this file as a separate process, so a decoder's memory, crash or hang never reaches the tray:
 
     python3 tray/cvbg.py IMAGE...    convert; prints one .cvbg path per image, errors on stderr, exit 1 on any
@@ -29,11 +33,16 @@ import io
 import logging
 import math
 import os
+import re
+import resource
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
+import warnings
 import zlib
 from pathlib import Path
 from typing import NamedTuple
@@ -44,7 +53,13 @@ FILE_SIZE = len(HEADER) + WIDTH * HEIGHT * 4
 THUMB_SIZE = (64, 36)
 RECENT_LIMIT = 5  # recent backgrounds kept on disk (8.3 MB each), all of them in the tray's menu
 MAX_SOURCE_BYTES = 512 << 20
-DECODER_TIMEOUT = 120  # seconds an external decoder may take
+# Larger pictures are refused. 120 MP still takes the 108 MP photos of some phones; at that size the hungriest decoder
+# (heif-dec, a 10-bit HEIC with alpha) needs 2.2 GB of address space and writes a 0.96 GB PNG.
+MAX_PIXELS = 120_000_000
+DECODER_TIMEOUT = 120  # seconds all the external decoder runs of one picture may take together
+DECODER_MEMORY = 3 << 30  # address space of one decoder process (RLIMIT_AS)
+DECODER_FILE_SIZE = MAX_PIXELS * 8 + (64 << 20)  # one file a decoder writes (RLIMIT_FSIZE): a 16-bit RGBA PNG
+DJXL_THREADS = 8  # djxl's address space grows with its threads: at MAX_PIXELS 2.6 GB with 24, 1.4 GB with 8, as fast
 
 log = logging.getLogger("cvbg")
 
@@ -67,9 +82,10 @@ def thumbnail_path(background: Path) -> Path:
 
 def write_atomic(path: Path, chunks, mode: int = 0o644) -> None:
     """Atomic replace: a unique temp file in the same directory (several writers may race), fsync, rename, fsync the
-    directory. A failure leaves the old file and no temp."""
+    directory. A failure leaves the old file and no temp; a writer killed outright leaves its temp, which carries its
+    process ID for remove_temps."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=f".{os.getpid()}.tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             os.fchmod(f.fileno(), mode)  # mkstemp creates 0600
@@ -89,6 +105,12 @@ def write_atomic(path: Path, chunks, mode: int = 0o644) -> None:
             os.close(dir_fd)
     except OSError:
         pass
+
+
+def remove_temps(directory: Path, pid: int) -> None:
+    """Delete the temp files that write_atomic left in `directory` when process `pid` was killed while writing."""
+    for p in directory.glob(f".*.{pid}.tmp"):
+        p.unlink(missing_ok=True)
 
 
 def recent(directory: Path, limit: int = RECENT_LIMIT) -> list[Path]:
@@ -134,6 +156,7 @@ class Codec(NamedTuple):
     pillow: tuple[str, ...] = ()  # Pillow plugin names (the only ones it may use for this format)
     feature: str | None = None  # the Pillow feature the plugin needs
     command: str | None = None  # an external decoder
+    probe: str | None = None  # the program that reads its size without decoding it
 
 
 CODECS = {
@@ -142,12 +165,13 @@ CODECS = {
     "WebP": Codec("WebP", "Pillow (libwebp)", "libwebp", ("image/webp",), ("WEBP",), "webp"),
     "AVIF": Codec("AVIF", "Pillow (libavif)", "libavif", ("image/avif",), ("AVIF",), "avif"),
     "HEIF": Codec(
-        "HEIC/HEIF", "heif-dec (libheif)", "libheif", ("image/heic", "image/heif"), command="heif-dec"
+        "HEIC/HEIF", "heif-dec (libheif)", "libheif", ("image/heic", "image/heif"), command="heif-dec",
+        probe="heif-info",
     ),
     "GIF": Codec("GIF", "Pillow", "python-pillow", ("image/gif",), ("GIF",)),
     "BMP": Codec("BMP", "Pillow", "python-pillow", ("image/bmp",), ("BMP",)),
     "TIFF": Codec("TIFF", "Pillow (libtiff)", "python-pillow", ("image/tiff",), ("TIFF",), "libtiff"),
-    "JXL": Codec("JPEG XL", "djxl (libjxl)", "libjxl", ("image/jxl",), command="djxl"),
+    "JXL": Codec("JPEG XL", "djxl (libjxl)", "libjxl", ("image/jxl",), command="djxl", probe="jxlinfo"),
     "SVG": Codec(
         "SVG", "rsvg-convert (librsvg)", "librsvg", ("image/svg+xml", "image/svg+xml-compressed"),
         command="rsvg-convert",
@@ -161,7 +185,7 @@ HEIF_BRANDS = frozenset((b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b
 
 def available(codec: Codec) -> bool:
     if codec.command:
-        return shutil.which(codec.command) is not None
+        return all(shutil.which(c) for c in (codec.command, codec.probe) if c)
     if codec.feature:
         from PIL import features
 
@@ -399,10 +423,19 @@ class Decoded(NamedTuple):
     profile: bytes | None  # the ICC profile to convert from (None: sRGB)
 
 
+def _too_large() -> ConvertError:
+    return ConvertError(f"the picture is larger than {MAX_PIXELS / 1e6:g} megapixels")
+
+
+def _check_pixels(pixels: float) -> None:
+    if pixels > MAX_PIXELS:
+        raise _too_large()
+
+
 def _pillow(data: bytes, codec: Codec):
     from PIL import ExifTags, Image
 
-    im = Image.open(io.BytesIO(data), formats=codec.pillow)
+    im = Image.open(io.BytesIO(data), formats=codec.pillow)  # the header only; it refuses more than MAX_PIXELS
     if im.format in ("JPEG", "MPO"):
         # Decode at 1/2, 1/4 or 1/8 scale when that still covers the output: a 48 MP photo then costs 3 MP.
         w, h = im.size
@@ -414,14 +447,36 @@ def _pillow(data: bytes, codec: Codec):
     return im
 
 
-def _run_decoder(cmd: list[str], codec: Codec) -> None:
+def _limit_decoder() -> None:
+    """A decoder's preexec_fn: caps its address space (an allocation beyond it fails) and each file it writes (beyond
+    it, SIGXFSZ), and turns off core dumps. A lower hard limit the converter inherited stays."""
+    for res, value in (
+        (resource.RLIMIT_AS, DECODER_MEMORY),
+        (resource.RLIMIT_FSIZE, DECODER_FILE_SIZE),
+        (resource.RLIMIT_CORE, 0),
+    ):
+        hard = resource.getrlimit(res)[1]
+        value = value if hard == resource.RLIM_INFINITY else min(value, hard)
+        resource.setrlimit(res, (value, value))
+
+
+def _run(cmd: list[str], deadline: float, stdin: bytes | None = None) -> str:
+    """Runs one decoder program within the picture's decoding deadline and the decoder limits; its standard output."""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=DECODER_TIMEOUT)
+        r = subprocess.run(
+            cmd,
+            input=stdin,
+            capture_output=True,
+            timeout=max(deadline - time.monotonic(), 0),
+            preexec_fn=_limit_decoder,
+        )
     except subprocess.TimeoutExpired:
-        raise ConvertError(f"{codec.command} took longer than {DECODER_TIMEOUT} s") from None
+        raise ConvertError(f"decoding took longer than {DECODER_TIMEOUT} s") from None
     if r.returncode != 0:
-        lines = [ln.strip() for ln in (r.stderr or r.stdout).splitlines() if ln.strip()]
-        raise ConvertError(f"{codec.command} cannot read it ({lines[-1] if lines else f'exit {r.returncode}'})")
+        lines = [ln.strip() for ln in (r.stderr or r.stdout).decode(errors="replace").splitlines() if ln.strip()]
+        why = lines[-1] if lines else signal.strsignal(-r.returncode) if r.returncode < 0 else f"exit {r.returncode}"
+        raise ConvertError(f"{cmd[0]} cannot read it ({why})")
+    return r.stdout.decode(errors="replace")
 
 
 def _open_png(path: Path):
@@ -432,31 +487,44 @@ def _open_png(path: Path):
     return im
 
 
-def _heif(src: Path, codec: Codec, tmp: Path):
+def _heif(src: Path, data: bytes, codec: Codec, tmp: Path, deadline: float):
+    """heif-dec writes every top-level image (out-1.png, out-2.png, ...; the first one is used), so together they
+    must fit MAX_PIXELS; heif-info lists them from the file's boxes."""
+    info = _run([codec.probe, str(src)], deadline)
+    _check_pixels(sum(int(w) * int(h) for w, h in re.findall(r"^image: (\d+)x(\d+)", info, re.M)))
     out = tmp / "out.png"
-    _run_decoder([codec.command, "--quiet", "--png-compression-level", "0", str(src), str(out)], codec)
-    if not out.exists():  # several top-level images: out-1.png, out-2.png, ...; the first one is used
+    _run([codec.command, "--quiet", "--png-compression-level", "0", str(src), str(out)], deadline)
+    if not out.exists():
         out = tmp / "out-1.png"
     return _open_png(out)
 
 
-def _jxl(src: Path, codec: Codec, tmp: Path):
+def _jxl(src: Path, data: bytes, codec: Codec, tmp: Path, deadline: float):
+    """djxl decodes every frame of an animation (they all land in the PNG), so frames x size must fit MAX_PIXELS;
+    jxlinfo reads both from the headers."""
+    info = _run([codec.probe, str(src)], deadline)
+    w, h = map(int, re.search(r"^JPEG XL (?:image|animation), (\d+)x(\d+)", info, re.M).groups())
+    _check_pixels(w * h * max(1, len(re.findall(r"^Frame:", info, re.M))))
     out = tmp / "out.png"
-    _run_decoder([codec.command, str(src), str(out), "--bits_per_sample=8", "--quiet"], codec)
+    cmd = [codec.command, str(src), str(out), "--bits_per_sample=8", f"--num_threads={DJXL_THREADS}", "--quiet"]
+    _run(cmd, deadline)
     return _open_png(out)
 
 
-def _svg(src: Path, codec: Codec, tmp: Path):
-    """Rendered at the output size: once to fit (its aspect ratio), then to cover the page, centred."""
+def _svg(src: Path, data: bytes, codec: Codec, tmp: Path, deadline: float):
+    """Rendered from its bytes on stdin: without a location of its own, librsvg resolves no reference but data: URLs,
+    so no file beside it and nothing from the network gets in, and all of the picture is in the hash. Both runs
+    render at most the output size, whatever size the drawing declares: once to fit (its aspect ratio), then to cover
+    the page, centred."""
     fit = tmp / "fit.png"
-    _run_decoder([codec.command, "-w", str(WIDTH), "-h", str(HEIGHT), "-a", "-o", str(fit), str(src)], codec)
+    _run([codec.command, "-w", str(WIDTH), "-h", str(HEIGHT), "-a", "-o", str(fit), "-"], deadline, data)
     w, h = _open_png(fit).size
     scale = max(WIDTH / w, HEIGHT / h)
     cw, ch = w * scale, h * scale
     out = tmp / "out.png"
     cmd = [codec.command, f"--page-width={WIDTH}", f"--page-height={HEIGHT}", f"--width={cw:.3f}"]
     cmd += [f"--height={ch:.3f}", f"--left={(WIDTH - cw) / 2:.3f}", f"--top={(HEIGHT - ch) / 2:.3f}", "-a"]
-    _run_decoder(cmd + ["-o", str(out), str(src)], codec)
+    _run(cmd + ["-o", str(out), "-"], deadline, data)
     return _open_png(out)
 
 
@@ -471,16 +539,19 @@ def decode(src: Path, data: bytes, key: str) -> Decoded:
     if not available(codec):
         what = codec.command or f"Pillow with {codec.package}"
         raise ConvertError(f"{codec.name} needs {what}: install it with `sudo pacman -S {codec.package}`")
+    Image.MAX_IMAGE_PIXELS = MAX_PIXELS  # Pillow checks it as it opens a file, from the header,
+    warnings.filterwarnings("error", category=Image.DecompressionBombWarning)  # but only warns up to twice that
     try:
         if codec.command:
+            deadline = time.monotonic() + DECODER_TIMEOUT
             with tempfile.TemporaryDirectory(prefix="cvbg.") as tmp:
-                im = EXTERNAL[key](src, codec, Path(tmp))
+                im = EXTERNAL[key](src, data, codec, Path(tmp), deadline)
         else:
             im = _pillow(data, codec)
     except ConvertError:
         raise
-    except Image.DecompressionBombError as e:
-        raise ConvertError(f"the image is too large ({e})") from None
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise _too_large() from None
     except Exception as e:  # anything a decoder raises on a damaged file
         detail = str(e) or type(e).__name__
         raise ConvertError(f"cannot read this {codec.name} file, it may be damaged ({detail})") from None
@@ -500,21 +571,36 @@ def decode(src: Path, data: bytes, key: str) -> Decoded:
 # ── Conversion ────────────────────────────────────────────────────────────────
 
 
+def _grey8(im):
+    """A grey picture of more than 8 bits as mode L, rounded: 16-bit 0..65535 (modes I;16*, and I, which Pillow also
+    uses for 16-bit samples) or float 0..1 (F). A 16-bit colour key turns white, compared before the scaling."""
+    from PIL import ImageMath
+
+    deep = im if im.mode in ("I", "F") else im.convert("I")  # point() maps these two only
+    scale = 255 if im.mode == "F" else 1 / 257
+    out = deep.point(lambda v: v * scale + 0.5).convert("L")
+    if "transparency" in im.info:
+        key = im.info["transparency"]
+        out.paste(255, mask=ImageMath.lambda_eval(lambda a: a["equal"](a["im"], key) * 255, im=deep).convert("L"))
+    return out
+
+
 def flatten(im):
-    """Mode L, RGB or CMYK, transparency composited over white. Done in the file's own colour space, before the
-    profile is applied: white is white in every RGB and grey profile."""
+    """Mode L, RGB or CMYK of 8 bits, transparency (an alpha channel, or a colour key: PNG tRNS) composited over
+    white. Done in the file's own colour space, before the profile is applied: white is white in every RGB and grey
+    profile."""
     from PIL import Image
 
-    if im.mode in ("L", "RGB", "CMYK"):
-        return im
-    if im.mode in ("1", "I", "F") or im.mode.startswith("I;16"):
-        return im.convert("L")
+    if im.mode in ("I", "F") or im.mode.startswith("I;16"):
+        return _grey8(im)
     if not im.has_transparency_data:
+        if im.mode in ("L", "RGB", "CMYK"):
+            return im
         try:
-            return im.convert("RGB")
+            return im.convert("L" if im.mode == "1" else "RGB")
         except ValueError:  # LAB, HSV
             raise ConvertError(f"its pixel format ({im.mode}) is not supported") from None
-    grey = im.mode in ("LA", "La")
+    grey = im.mode in ("1", "L", "LA", "La")
     im = im.convert("LA" if grey else "RGBA")
     out = Image.new("L" if grey else "RGB", im.size, "white")
     out.paste(im.convert(out.mode), mask=im.getchannel("A"))

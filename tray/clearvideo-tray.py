@@ -7,9 +7,10 @@ A change is written atomically and the engine's main process gets SIGHUP (`syste
 applies without a restart. The status comes from the unit's state (systemd's D-Bus signals) plus the engine's files in
 $XDG_RUNTIME_DIR/clearvideo/ (`state`, and `background` where the engine says whether it can blur or replace the
 background), through an inotify directory monitor. Nothing polls: everything is read once at start and then updated
-only by events.
+only by events. Without a `background` file, no running engine can blur or replace the background: the tray then
+offers only Off, so it never writes background keys an older engine would reject.
 
-Background pictures are converted to the engine's .cvbg by cvbg.py (beside this script), in its own process.
+Background pictures are converted to the engine's .cvbg by cvbg.py (beside this script), in its own process group.
 
 Try it against another unit: python3 tray/clearvideo-tray.py --unit clearvideo-try
 """
@@ -22,6 +23,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -62,7 +64,7 @@ DEFAULT_UNIT = "clearvideo.service"
 STEP_MIN, STEP_MAX = -2, 2
 ACTION_TIMEOUT = 15  # enable/disable --now start or stop the engine
 QUERY_TIMEOUT = 1.5  # `systemctl is-active` before a SIGHUP; anything slower is a hang
-CONVERT_TIMEOUT = 180  # converting one picture (a large HEIC or TIFF takes a few seconds)
+CONVERT_TIMEOUT = cvbg.DECODER_TIMEOUT + 60  # the decoders' deadline, then reading, scaling and writing the picture
 DBUS_TIMEOUT_MS = 5000
 
 SYSTEMD = "org.freedesktop.systemd1"  # the user manager, on the session bus
@@ -218,6 +220,14 @@ def choose_mode(look: Look, mode: str) -> Look | None:
     return look._replace(background=mode)
 
 
+def keep_background(current: Look, look: Look) -> Look:
+    """`look` with the background of `current`, except that Off may always be chosen: what the tray writes while the
+    engine cannot blur or replace the background, or while no engine says it can. An older engine rejects the whole
+    look.toml for one background key it does not know, and one without segmentation has no use for a new one."""
+    kept = look._replace(**{key: getattr(current, key) for key in BACKGROUND_KEYS})
+    return kept._replace(background="off") if look.background == "off" else kept
+
+
 # ── systemd: actions (systemctl, on the action thread) ────────────────────────
 
 
@@ -303,15 +313,34 @@ def convert_command(src: Path) -> list[str]:
     return [sys.executable, str(Path(cvbg.__file__).resolve()), str(src)]
 
 
-def convert_image(src: Path, run=subprocess.run) -> tuple[Path | None, str | None]:
+def run_converter(cmd: list[str], timeout: float, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """subprocess.run for the converter, in a session of its own. On a timeout its whole process group is killed (the
+    converter and the decoder it waits for), the temp files it was writing among the backgrounds are removed, and
+    TimeoutExpired is raised."""
+    with subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True
+    ) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)  # not reaped yet, so the group ID is still the converter's
+            proc.communicate()
+            cvbg.remove_temps(cvbg.backgrounds_dir(), proc.pid)
+            raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def convert_image(src: Path, run=run_converter) -> tuple[Path | None, str | None]:
     """(the .cvbg of the picture at `src`, None), or (None, an error message for the user). A decoder's memory,
-    crash or hang stays in the converter's process."""
-    try:
-        r = run(convert_command(src), capture_output=True, text=True, timeout=CONVERT_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return None, f"{src.name}: converting took longer than {CONVERT_TIMEOUT} s"
-    except OSError as e:
-        return None, f"cannot run the picture converter: {e.strerror or e}"
+    crash or hang stays in the converter's process group, and its temp files in a directory of this call (the
+    converter's TMPDIR), removed whatever happened."""
+    with tempfile.TemporaryDirectory(prefix="clearvideo-convert.") as tmp:
+        try:
+            r = run(convert_command(src), timeout=CONVERT_TIMEOUT, env={**os.environ, "TMPDIR": tmp})
+        except subprocess.TimeoutExpired:
+            return None, f"{src.name}: converting took longer than {CONVERT_TIMEOUT} s"
+        except OSError as e:
+            return None, f"cannot run the picture converter: {e.strerror or e}"
     if r.returncode == 0:
         return Path(r.stdout.strip()), None
     if r.returncode < 0:
@@ -431,12 +460,17 @@ class BackgroundStatus(NamedTuple):
     message: str = ""  # why not, or the engine's latest background error; "" when there is nothing to say
 
 
-def parse_background_status(line: str | None) -> BackgroundStatus:
+def parse_background_status(line: str | None, active: str | None) -> BackgroundStatus:
     """The engine's `background` file: `available`; `unavailable <why>` for the life of the engine (no segmentation
-    in its NPU build or shim); `error <why>` while the NPU fails (the engine retries, and meanwhile treats the whole
-    frame as background). No file (the engine is stopped, or predates the file) says nothing: everything stays on,
-    and the engine falls back by itself."""
-    word, _, rest = (line or "").partition(" ")
+    in its NPU build or shim, or no enhancement); `error <why>` while segmentation fails (the engine retries, and
+    meanwhile treats the whole frame as background). An engine that can blur writes the file before it reports
+    ready and removes it on a clean exit, so no file means no engine running, or one from before background support
+    that would reject background keys in look.toml. The unit's ActiveState `active` tells these apart."""
+    if line is None:
+        if active in ("active", "reloading"):
+            return BackgroundStatus(False, "needs a newer ClearVideo engine")
+        return BackgroundStatus(False, "engine starting" if active == "activating" else "engine not running")
+    word, _, rest = line.partition(" ")
     if word == "unavailable":
         return BackgroundStatus(False, _one_line(rest) or "not supported by this engine")
     if word == "error":
@@ -453,8 +487,8 @@ class BackgroundMenu(NamedTuple):
 
 
 def background_menu(status: BackgroundStatus, converting: str | None) -> BackgroundMenu:
-    """Off always stays selectable; an engine without background support greys out everything else, and a picture
-    being converted greys out the picture items."""
+    """Off always stays selectable; an engine that cannot blur, or none at all, greys out everything else, and a
+    picture being converted greys out the picture items."""
     on = status.available
     note = f"{'Error' if on else 'Unavailable'}: {status.message}" if status.message else ""
     choose = f"Converting {_one_line(converting, RECENT_LABEL_MAX)}…" if converting else "Choose image…"
@@ -743,7 +777,7 @@ class ClearVideoTray:
         self._reload_when_active = False
         self._systemd = SystemdWatcher(self.unit_name, self._render, self._on_systemd_lost)
         self._state_monitor: Gio.FileMonitor | None = None
-        self._background = BackgroundStatus(True)  # the engine's `background` file
+        self._background_line: str | None = None  # the engine's `background` file, None when it is missing
 
         # Pictures are converted on their own thread (one at a time), so look changes never wait for one.
         self._converter = ThreadPoolExecutor(max_workers=1, thread_name_prefix="convert")
@@ -886,8 +920,11 @@ class ClearVideoTray:
         item.connect("activate", self._on_recent, path)
         return item
 
+    def _background_status(self) -> BackgroundStatus:
+        return parse_background_status(self._background_line, self._systemd.active)
+
     def _render_background(self):
-        state = background_menu(self._background, self._converting)
+        state = background_menu(self._background_status(), self._converting)
         self._mi_bg_note.set_label(state.note)
         self._mi_bg_note.set_visible(bool(state.note))
         for mode, item, _ in self._radios["background"]:
@@ -930,6 +967,8 @@ class ClearVideoTray:
         self._set_look(DEFAULT_LOOK._replace(**{key: getattr(self.look, key) for key in BACKGROUND_KEYS}))
 
     def _set_look(self, look: Look):
+        if not self._background_status().available:  # e.g. a picture whose conversion ended after the engine stopped
+            look = keep_background(self.look, look)
         self.look = look
         self._sync_radios()
         if self._systemd.active != "active":
@@ -1058,7 +1097,7 @@ class ClearVideoTray:
         self._state_monitor.connect("changed", self._on_state_dir_event)
         # Read after the watch is in place, so a write in between is not lost. One line from tmpfs does not block.
         self._engine = read_engine_state(self.state_file)
-        self._background = parse_background_status(read_engine_state(self.background_file))
+        self._background_line = read_engine_state(self.background_file)
         self._render_background()
 
     def _on_state_dir_event(self, _monitor, file, other_file, event):
@@ -1069,13 +1108,14 @@ class ClearVideoTray:
             self._engine = read_engine_state(self.state_file)
             self._render()
         if state_event_affects(event.value_nick, name, other, self.background_file.name):
-            self._background = parse_background_status(read_engine_state(self.background_file))
+            self._background_line = read_engine_state(self.background_file)
             self._render_background()
 
     # ── Showing ──
 
     def _render(self):
         sd = self._systemd
+        self._render_background()  # without a background file, its message follows the unit's state
         if not sd.up:
             return  # the status says systemd is gone (or nothing was read yet) until it is back
         if sd.active is not None:
@@ -1088,6 +1128,7 @@ class ClearVideoTray:
 
     def _on_systemd_lost(self):
         self._show_status(Status("error", "Error: user systemd not reachable"))
+        self._render_background()
 
     def _show_status(self, status: Status):
         if status == self._status:

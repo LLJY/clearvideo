@@ -6,18 +6,20 @@ import importlib.util
 import itertools
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from PIL import ExifTags, Image, ImageDraw, PngImagePlugin, features
+from PIL import ExifTags, Image, ImageDraw, ImageFile, PngImagePlugin, features
 
 _spec = importlib.util.spec_from_file_location("clearvideo_tray", Path(__file__).with_name("clearvideo-tray.py"))
 tray = importlib.util.module_from_spec(_spec)
@@ -699,6 +701,36 @@ class BackgroundLookTest(TempDirCase):
         tray.ClearVideoTray._on_reset(fake, None)
         self.assertEqual(looks, [Look(**background)])
 
+    def test_no_new_background_keys_while_no_engine_can_blur(self):
+        """With no engine that can blur (none running, an older one, one without segmentation), only Off applies: a
+        picture whose conversion ends then is not switched on, and a look without background keys gains none."""
+        current = Look(room=1, background="blur", blur=2, edge=-1)
+        wanted = current._replace(room=2, background="image", background_image=IMAGE, segmentation="light")
+        self.assertEqual(tray.keep_background(current, wanted), current._replace(room=2))
+        self.assertEqual(
+            tray.keep_background(current, wanted._replace(background="off")),
+            current._replace(room=2, background="off"),
+        )
+        never = tray.keep_background(Look(), Look(face=1, background="blur", blur=1, edge=2))
+        self.assertEqual(tray.format_look(never), tray.format_look(Look(face=1)))
+        picture = Look(room=1, background="image", background_image=IMAGE)
+        for line, active, written in [
+            (None, "inactive", Look(room=1)),
+            (None, "active", Look(room=1)),
+            ("unavailable no segmentation in this NPU build", "active", Look(room=1)),
+            ("available", "active", picture),
+        ]:
+            with self.subTest(line=line, active=active):
+                submitted = []
+                fake = types.SimpleNamespace(
+                    look=Look(room=1), _background_line=line, _systemd=types.SimpleNamespace(active=active),
+                    _sync_radios=lambda: None, _submit=lambda *args: submitted.append(args), look_file=self.file,
+                    unit=UNIT,
+                )
+                fake._background_status = lambda fake=fake: tray.ClearVideoTray._background_status(fake)
+                tray.ClearVideoTray._set_look(fake, picture)
+                self.assertEqual(submitted, [(False, tray.apply_look, self.file, written, UNIT)])
+
     def test_image_mode_needs_a_usable_picture(self):
         picture = self.dir / "a.cvbg"
         with_picture = Look(blur=1, background_image=str(picture))
@@ -725,10 +757,11 @@ class BackgroundLookTest(TempDirCase):
 class BackgroundMenuWidgetsTest(TempDirCase):
     """The real Gtk menu, built without an indicator, systemd or engine."""
 
-    def build(self, look, line):
+    def build(self, look, line, active="active"):
         t = tray.ClearVideoTray.__new__(tray.ClearVideoTray)
         t.look, t.backgrounds, t.indicator = look, self.dir / "backgrounds", None
-        t._background, t._converting = tray.parse_background_status(line), None
+        t._background_line, t._converting = line, None
+        t._systemd = types.SimpleNamespace(active=active)
         t._build_menu()
         return t
 
@@ -750,11 +783,14 @@ class BackgroundMenuWidgetsTest(TempDirCase):
         )
 
     def test_options_are_greyed_out_together(self):
-        for line, on in [("available", True), ("error NPU reset", True), ("unavailable no seg", False)]:
+        for line, on in [("available", True), ("error NPU reset", True), ("unavailable no seg", False), (None, False)]:
             with self.subTest(line):
                 t = self.build(Look(background="image"), line)
                 options = (t._mi_strength, t._mi_edge, t._mi_quality, t._mi_timing)
                 self.assertEqual([item.get_sensitive() for item in options], [on] * 4)
+                self.assertEqual([item.get_sensitive() for _, item, _ in t._radios["background"]], [True, on, on])
+        self.assertEqual(t._mi_bg_note.get_label(), "Unavailable: needs a newer ClearVideo engine")
+        self.assertTrue(t._mi_bg_note.get_visible())
 
     def test_picking_an_edge_step_or_a_timing_applies_it(self):
         t = self.build(Look(background="blur", blur=-1), "available")
@@ -774,17 +810,23 @@ class BackgroundMenuWidgetsTest(TempDirCase):
 class BackgroundStatusTest(TempDirCase):
     def test_engine_background_lines(self):
         cases = [
-            (None, (True, "")),  # no file: stopped, or an engine from before the file
-            ("available", (True, "")),
-            ("unavailable no segmentation in this NPU build", (False, "no segmentation in this NPU build")),
-            ("unavailable", (False, "not supported by this engine")),
-            ("error NPU reset, retrying", (True, "NPU reset, retrying")),
-            ("error", (True, "engine error")),
-            ("a word from a newer engine", (True, "")),
+            (None, "active", (False, "needs a newer ClearVideo engine")),  # up, but from before the file
+            (None, "reloading", (False, "needs a newer ClearVideo engine")),
+            (None, "activating", (False, "engine starting")),
+            (None, "inactive", (False, "engine not running")),
+            (None, "failed", (False, "engine not running")),
+            (None, None, (False, "engine not running")),  # systemd not read yet, or gone
+            ("available", "active", (True, "")),
+            ("available", "failed", (True, "")),  # left by a fatal exit: what the last engine could do
+            ("unavailable no segmentation in this NPU build", "active", (False, "no segmentation in this NPU build")),
+            ("unavailable", "active", (False, "not supported by this engine")),
+            ("error NPU reset, retrying", "active", (True, "NPU reset, retrying")),
+            ("error", "active", (True, "engine error")),
+            ("a word from a newer engine", "active", (True, "")),
         ]
-        for line, expected in cases:
-            with self.subTest(line):
-                self.assertEqual(tray.parse_background_status(line), expected)
+        for line, active, expected in cases:
+            with self.subTest(line=line, active=active):
+                self.assertEqual(tray.parse_background_status(line, active), expected)
 
     def test_menu_state(self):
         every = {"off": True, "blur": True, "image": True}
@@ -803,10 +845,13 @@ class BackgroundStatusTest(TempDirCase):
             ),
             ("error NPU reset", None, ("Error: NPU reset", every, True, True, "Choose image…")),
             ("available", "IMG_0042.HEIC", ("", every, True, False, "Converting IMG_0042.HEIC…")),
+            (None, None, ("Unavailable: engine not running", {"off": True, "blur": False, "image": False}, False,
+                          False, "Choose image…")),
         ]
         for line, converting, expected in cases:
             with self.subTest(line=line, converting=converting):
-                self.assertEqual(tray.background_menu(tray.parse_background_status(line), converting), expected)
+                status = tray.parse_background_status(line, "inactive")
+                self.assertEqual(tray.background_menu(status, converting), expected)
         long = tray.background_menu(tray.BackgroundStatus(True), "x" * 200).choose
         self.assertLessEqual(len(long), len("Converting …") + tray.RECENT_LABEL_MAX)
 
@@ -814,9 +859,9 @@ class BackgroundStatusTest(TempDirCase):
         """The engine publishes `background` like `state`: a temp file renamed over it, removed on a clean exit."""
         path = self.dir / "background"
 
-        def replay(events):
+        def replay(events, active="active"):
             return [
-                tray.parse_background_status(tray.read_engine_state(path))
+                tray.parse_background_status(tray.read_engine_state(path), active)
                 for event, name, other in events
                 if tray.state_event_affects(event, name, other, path.name)
             ]
@@ -831,7 +876,7 @@ class BackgroundStatusTest(TempDirCase):
         path.write_text("error NPU reset\n")
         self.assertEqual(replay([("changed", "background", None)]), [(True, "NPU reset")])
         path.unlink()
-        self.assertEqual(replay([("deleted", "background", None)]), [(True, "")])
+        self.assertEqual(replay([("deleted", "background", None)], "inactive"), [(False, "engine not running")])
 
 
 class ConvertImageTest(TempDirCase):
@@ -882,6 +927,46 @@ class ConvertImageTest(TempDirCase):
         self.assertTrue(cvbg.is_background(path))
         self.assertEqual(cvbg.recent(path.parent), [path])
         self.assertEqual(tray.convert_image(self.dir / "gone.png")[1], "gone.png: No such file or directory")
+
+    def test_a_timeout_kills_the_decoder_too_and_leaves_no_temp_files(self):
+        """A converter hangs in its decoder while it writes a background: the timeout kills both, and neither the
+        decoder's output (in the converter's TMPDIR) nor the background's temp file stays."""
+        info = self.dir / "info"
+        converter = (
+            "import subprocess, sys, tempfile, time\n"
+            f"sys.path.insert(0, {str(Path(cvbg.__file__).parent)!r})\n"
+            "import cvbg\n"
+            "decoder = subprocess.Popen(['sleep', '60'])\n"
+            "_, output = tempfile.mkstemp()\n"
+            "def chunks():\n"
+            "    open(sys.argv[1], 'w').write(f'{decoder.pid} {output}')\n"
+            "    time.sleep(60)\n"
+            "    yield b''\n"
+            "cvbg.write_atomic(cvbg.backgrounds_dir() / '0123456789abcdef.cvbg', chunks())\n"
+        )
+        with (
+            mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.dir / "data")}),
+            mock.patch.object(tray, "convert_command", lambda src: [sys.executable, "-c", converter, str(info)]),
+            mock.patch.object(tray, "CONVERT_TIMEOUT", 2),
+        ):
+            result = tray.convert_image(self.dir / "photo.heic")
+        pid, output = info.read_text().split()
+
+        def alive():
+            try:
+                return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+            except FileNotFoundError:
+                return False
+
+        self.addCleanup(lambda: alive() and os.kill(int(pid), 9))
+        self.addCleanup(Path(output).unlink, missing_ok=True)
+        self.assertEqual(result, (None, "photo.heic: converting took longer than 2 s"))
+        self.assertFalse(Path(output).exists())
+        self.assertEqual(list((self.dir / "data/clearvideo/backgrounds").iterdir()), [])
+        deadline = time.monotonic() + 5  # SIGKILL lands at once; this only waits for the scheduler
+        while alive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive())
 
     def test_touching_a_vanished_background_is_an_error(self):
         self.assertEqual(tray.touch_background(self.dir / "a.cvbg"), "cannot use a.cvbg: No such file or directory")
@@ -1014,6 +1099,89 @@ class ConverterTest(ConvertCase):
                 if name != "palette.gif":  # GIF transparency is all or nothing
                     self.assert_colour(out, "bg", (127, 127, 127), 1)
                 self.assertEqual(out.getchannel("A").getextrema(), (255, 255))
+
+    def test_colour_key_transparency_is_flattened_over_white(self):
+        """PNG tRNS: one colour of an RGB or grey picture is transparent, and turns white like alpha does."""
+        rgb = card().convert("RGB")
+        for name, im in [("keyed-rgb.png", rgb), ("keyed-grey.png", rgb.convert("L"))]:
+            with self.subTest(name):
+                out = self.convert(self.save(im, name, transparency=im.getpixel((159, 89))))
+                self.assert_colour(out, "corner", (255, 255, 255), 0)
+                self.assert_colour(out, "bg", im.convert("RGB").getpixel((80, 45)), 0)
+
+    def test_more_than_8_bits_of_grey_are_scaled_not_clipped(self):
+        """16-bit grey (PNG; TIFF in big-endian), 32-bit integer grey (read as 16-bit) and float grey (0..1) become 8
+        bits by scaling, rounded. A 16-bit colour key is compared before the scaling: 1000 turns white, 1001 (which
+        rounds to the same 4) does not."""
+        values = {"bg": 32896, "red": 25700, "green": 65535, "blue": 1001, "corner": 1000}
+        expected = {"bg": 128, "red": 100, "green": 255, "blue": 4, "corner": 4}
+        w, h, bw, bh = 160, 90, 40, 30  # card()'s layout
+
+        def region(x, y):
+            if y < bh:
+                return "red" if x < bw else "green" if x >= w - bw else "bg"
+            if y >= h - bh:
+                return "blue" if x < bw else "corner" if x >= w - bw else "bg"
+            return "bg"
+
+        samples = [values[region(x, y)] for y in range(h) for x in range(w)]
+        grey16 = Image.frombytes("I;16", (w, h), b"".join(v.to_bytes(2, "little") for v in samples))
+        grey16be = Image.frombytes("I;16B", (w, h), b"".join(v.to_bytes(2, "big") for v in samples))
+        integer, real = Image.new("I", (w, h)), Image.new("F", (w, h))
+        integer.putdata(samples)
+        real.putdata([v / 65535 for v in samples])
+        cases = [
+            ("grey16.png", grey16, {}),
+            ("grey16be.tif", grey16be, {}),
+            ("grey32.tif", integer, {}),
+            ("float.tif", real, {}),
+            ("keyed16.png", grey16, {"transparency": 1000}),
+        ]
+        for name, im, params in cases:
+            with self.subTest(name):
+                src = self.save(im, name, **params)
+                with Image.open(src) as stored:
+                    self.assertEqual(stored.mode, im.mode)
+                out = self.convert(src)
+                for point, grey in expected.items():
+                    grey = 255 if params and point == "corner" else grey
+                    self.assert_colour(out, point, (grey, grey, grey), 0)
+
+    def test_too_many_pixels_are_refused_from_the_header(self):
+        """Above MAX_PIXELS a picture is refused before anything decodes it: Pillow loads no pixels, and of the
+        external decoders only the program that reads sizes runs. A HEIF file counts all its top-level images (heif-dec
+        writes them all), a JPEG XL animation all its frames (djxl decodes them all)."""
+        im = card().convert("RGB")  # 160 x 90 = 14,400 pixels
+        sources = [(self.save(im, f"a.{ext}"), 14_399, []) for ext in ("jpg", "png", "gif", "bmp", "tif")]
+        sources += [(self.save(im, f"a.{ext}"), 14_399, []) for ext in ("webp", "avif") if features.check(ext)]
+        png = sources[1][0]
+        if shutil.which("heif-enc") and cvbg.available(cvbg.CODECS["HEIF"]):
+            heic = self.dir / "two.heic"
+            subprocess.run(["heif-enc", "-o", str(heic), str(png), str(png)], check=True, capture_output=True)
+            sources.append((heic, 20_000, ["heif-info"]))  # one image fits, both do not
+        if shutil.which("cjxl") and cvbg.available(cvbg.CODECS["JXL"]):
+            frames = [card(corner=c).convert("RGB") for c in ((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255))]
+            frames[0].save(apng := self.dir / "anim.png", save_all=True, append_images=frames[1:], duration=100)
+            subprocess.run(["cjxl", str(apng), str(jxl := self.dir / "anim.jxl")], check=True, capture_output=True)
+            sources.append((jxl, 20_000, ["jxlinfo"]))  # one frame fits, three do not
+        real_run = cvbg._run
+        for src, limit, programs in sources:
+            ran = []
+
+            def run(cmd, *args, ran=ran):
+                ran.append(cmd[0])
+                return real_run(cmd, *args)
+
+            with (
+                self.subTest(src.name),
+                mock.patch.object(cvbg, "MAX_PIXELS", limit),
+                mock.patch.object(cvbg, "_run", run),
+                mock.patch.object(ImageFile.ImageFile, "load", side_effect=AssertionError("decoded")),
+                mock.patch.object(Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS),
+            ):
+                with self.assertRaisesRegex(cvbg.ConvertError, "larger than"):
+                    cvbg.convert(src, self.out)
+                self.assertEqual(ran, programs)
 
     def test_cover_fit_crops_the_long_side_evenly(self):
         """Bands that the crop must remove (red), keep at the very edge (green), and the short side kept whole."""
@@ -1172,6 +1340,57 @@ class ExternalDecoderTest(ConvertCase):
         self.assertEqual(im.getpixel((960, 1077))[:3], (0, 255, 0))
         self.assertEqual(im.getpixel((5, 540))[:3], (255, 255, 0))
         self.assertEqual(im.getpixel((960, 540))[:3], (0, 0, 255))
+
+    @unittest.skipUnless(shutil.which("rsvg-convert"), "needs librsvg")
+    def test_svg_cannot_pull_in_files_beside_it_or_from_the_network(self):
+        """A drawing that shows a picture beside it (by a relative and an absolute reference) and one from a server
+        renders without them: blue where they would be, and the server gets no connection."""
+        Image.new("RGB", (8, 8), (255, 0, 0)).save(private := self.dir / "private.png")
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            server.setblocking(False)
+            url = f"http://127.0.0.1:{server.getsockname()[1]}/private.png"
+            (svg := self.dir / "drawing.svg").write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="160" '
+                'height="90"><rect width="160" height="90" fill="#00f"/>'
+                '<image href="private.png" width="40" height="90" preserveAspectRatio="none"/>'
+                f'<image x="60" href="{private.as_uri()}" width="40" height="90" preserveAspectRatio="none"/>'
+                f'<image x="120" xlink:href="{url}" width="40" height="90" preserveAspectRatio="none"/>'
+                "</svg>"
+            )
+            im = self.convert(svg)
+            with self.assertRaises(BlockingIOError):
+                server.accept()
+        for x in (240, 960, 1680):
+            self.assertEqual(im.getpixel((x, 540))[:3], (0, 0, 255))
+
+    @unittest.skipUnless(shutil.which("rsvg-convert"), "needs librsvg")
+    def test_the_decoder_runs_of_one_picture_share_one_deadline(self):
+        """An SVG takes two rsvg-convert runs, 0.6 s each here: one fits a 1 s deadline, both do not."""
+        slow = self.dir / "slow-rsvg-convert"
+        slow.write_text(
+            f"#!{sys.executable}\nimport os, sys, time\ntime.sleep(0.6)\n"
+            f"os.execv({shutil.which('rsvg-convert')!r}, ['rsvg-convert', *sys.argv[1:]])\n"
+        )
+        slow.chmod(0o755)
+        (svg := self.dir / "drawing.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="9"/>')
+        with (
+            mock.patch.dict(cvbg.CODECS, SVG=cvbg.CODECS["SVG"]._replace(command=str(slow))),
+            mock.patch.object(cvbg, "DECODER_TIMEOUT", 1),
+        ):
+            with self.assertRaisesRegex(cvbg.ConvertError, "took longer than 1 s"):
+                cvbg.convert(svg, self.out)
+
+    @unittest.skipUnless(shutil.which("cjxl") and shutil.which("djxl") and shutil.which("jxlinfo"), "needs libjxl")
+    def test_decoders_run_within_memory_and_file_size_limits(self):
+        """A lossless noise picture: djxl writes a 196 KB PNG of it and needs over 100 MB of address space."""
+        noise = Image.merge("RGB", [Image.effect_noise((256, 256), 64)] * 3)
+        jxl = self.dir / "noise.jxl"
+        subprocess.run(["cjxl", "-d", "0", str(self.save(noise, "noise.png")), str(jxl)], check=True, capture_output=True)
+        self.convert(jxl)  # within the real limits
+        for limit, value in (("DECODER_FILE_SIZE", 64 << 10), ("DECODER_MEMORY", 64 << 20)):
+            with self.subTest(limit), mock.patch.object(cvbg, limit, value):
+                with self.assertRaisesRegex(cvbg.ConvertError, "djxl cannot read it"):
+                    cvbg.convert(jxl, self.dir / limit)
 
 
 if __name__ == "__main__":
