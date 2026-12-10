@@ -1,6 +1,11 @@
 [Unit]
 Description=ClearVideo webcam enhancer (virtual camera "ClearVideo")
 Documentation=https://github.com/LLJY/clearvideo
+# PipeWire reads whether a V4L2 device is a camera once, when WirePlumber first finds it, and with exclusive_caps=1
+# the loopback is one only while the engine is attached. READY=1 comes after the attach, so WirePlumber, started in
+# the same login transaction, waits for it. Without this a lost race leaves "ClearVideo" out of PipeWire's (and the
+# portal's) cameras until WirePlumber restarts.
+Before=wireplumber.service
 
 [Service]
 Type=notify
@@ -13,6 +18,8 @@ Restart=on-failure
 # A process killed by SIGHUP counts as a clean exit, which on-failure would not restart.
 RestartForceExitStatus=SIGHUP
 RestartSec=5
+# WirePlumber (audio too) waits for this start at login: never longer than this. The engine is up in under a second.
+TimeoutStartSec=15
 # Deliberately no NoNewPrivileges= and no sandboxing directive that implies it (SystemCallFilter=,
 # SystemCallArchitectures=, RestrictNamespaces=, RestrictAddressFamilies=, RestrictRealtime=, RestrictSUIDSGID=,
 # LockPersonality=, MemoryDenyWriteExecute=, PrivateDevices=, ProtectKernel*=, ProtectClock=, ProtectHostname=, ...).

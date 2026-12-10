@@ -100,7 +100,7 @@ git clone https://github.com/LLJY/clearvoice && clearvoice/build-npu.sh
 git clone https://github.com/LLJY/clearvideo && cd clearvideo
 bench/setup.sh                        # Python venv and model weights (SVDLUT, YuNet), sha256-pinned
 ./build-npu.sh                        # NPU design, int8 weights and host shim -> ~/.local/lib/clearvideo/npu
-sudo engine/setup/loopback/install.sh # once: /dev/video42 "ClearVideo", loaded at boot
+sudo engine/setup/loopback/install.sh # once (and after pulling changes to it): /dev/video42 "ClearVideo", loaded at boot
 engine/setup/install.sh               # pacman package, user service, tray (asks for sudo once)
 ```
 
@@ -219,6 +219,11 @@ camera stream, which `offline` replays through the same pipeline. Logs: `journal
 - **"the NPU is not usable":** run `./build-npu.sh` again; check that `/dev/accel/accel0` exists.
 - **No "ClearVideo" camera in apps:** run `sudo engine/setup/loopback/install.sh` and check
   `cat /sys/class/video4linux/video42/name`. The device only appears to apps while the service runs.
+- **"ClearVideo" missing only in PipeWire apps** (OBS's PipeWire source, browsers using the camera portal) while
+  `v4l2-ctl --list-devices` shows it: WirePlumber looked before the engine was attached. Run
+  `sudo engine/setup/loopback/install.sh` once more (it gives your account access to the device from boot through a
+  `clearvideo` group, from your next login, so the engine always attaches first), and
+  `systemctl --user restart wireplumber` for the current session.
 - **The camera LED stays on:** some app still has the ClearVideo camera open.
 - **Background greyed out, "Unavailable: …":** "engine not running": turn on *ClearVideo Enabled*. "needs a newer
   ClearVideo engine": the installed engine predates the background; run `engine/setup/install.sh`. A message about the

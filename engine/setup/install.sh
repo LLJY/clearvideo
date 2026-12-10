@@ -46,6 +46,10 @@ if [[ -z $loopback ]]; then
 fi
 ((missing == 0)) || die "fix the missing prerequisites above, then run $0 again"
 echo "  NPU install: OK; loopback: $loopback \"ClearVideo\""
+if [[ ! -f /etc/udev/rules.d/70-clearvideo.rules ]]; then
+    echo "  note: the loopback setup predates its clearvideo group rule, so at login the engine can lose the race" \
+        "with WirePlumber and \"ClearVideo\" is missing from PipeWire's cameras. Fix: sudo $ROOT/engine/setup/loopback/install.sh"
+fi
 
 step "Building the package (makepkg, in $CACHE)"
 mkdir -p "$CACHE"

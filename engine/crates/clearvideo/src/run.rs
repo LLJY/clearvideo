@@ -32,6 +32,11 @@ const OPEN_RETRY: Duration = Duration::from_secs(1);
 const MAX_CONSECUTIVE_BAD_FRAMES: u32 = 30;
 /// The state file's message while the NPU is in an outage (the log has the cause).
 const NPU_DOWN: &str = "NPU unavailable, frames use the last good tables";
+/// At login the user manager can start the engine before the seat's ACL reaches the loopback device (a loopback setup
+/// without the `clearvideo` group rule of engine/setup/loopback/install.sh): "Permission denied" is waited out this
+/// long instead of failing the start, so the engine still attaches before WirePlumber, which the unit orders after it.
+const LOOPBACK_ACCESS_WAIT: Duration = Duration::from_secs(10);
+const LOOPBACK_ACCESS_POLL: Duration = Duration::from_millis(250);
 
 struct Engine {
     gpu: Gpu,
@@ -103,8 +108,13 @@ fn serve(
     let mut pipe = Pipeline::new(&gpu, cfg.enhance)?;
     pipe.set_look(&ctl.looks.reload());
     let yuyv = YuyvOut::new(&gpu, WIDTH, HEIGHT)?;
-    let sink = Loopback::open(&cfg.loopback_label, WIDTH, HEIGHT, FPS)
-        .with_context(|| format!("opening the loopback device \"{}\"", cfg.loopback_label))?;
+    let sink = retry_denied(
+        LOOPBACK_ACCESS_WAIT,
+        LOOPBACK_ACCESS_POLL,
+        || Loopback::open(&cfg.loopback_label, WIDTH, HEIGHT, FPS),
+        shutdown_requested,
+    )
+    .with_context(|| format!("opening the loopback device \"{}\"", cfg.loopback_label))?;
     let rec = stats.map(Recorder::create).transpose()?;
     let clip = record.map(clip::create).transpose()?;
     eprintln!(
@@ -287,9 +297,93 @@ fn frames(
     Ok(())
 }
 
+/// `open()` again every `poll` while it fails with "Permission denied", for at most `wait` and while `stop()` is false;
+/// any other result (or the last denial) is returned as is. One log line when it starts waiting.
+fn retry_denied<T>(
+    wait: Duration,
+    poll: Duration,
+    mut open: impl FnMut() -> std::io::Result<T>,
+    mut stop: impl FnMut() -> bool,
+) -> std::io::Result<T> {
+    let deadline = Instant::now() + wait;
+    let mut logged = false;
+    loop {
+        match open() {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && Instant::now() < deadline && !stop() => {
+                if !logged {
+                    eprintln!(
+                        "clearvideo: {e}; waiting up to {} s for access (the login seat grants it)",
+                        wait.as_secs()
+                    );
+                    logged = true;
+                }
+                std::thread::sleep(poll);
+            }
+            result => return result,
+        }
+    }
+}
+
 fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid out pointer; both clocks used here always exist.
     unsafe { libc::clock_gettime(clock, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    fn denied() -> io::Error {
+        io::Error::from(ErrorKind::PermissionDenied)
+    }
+
+    #[test]
+    fn a_denial_that_clears_is_waited_out() {
+        let mut calls = 0;
+        let r = retry_denied(
+            Duration::from_secs(5),
+            Duration::ZERO,
+            || {
+                calls += 1;
+                if calls < 3 { Err(denied()) } else { Ok(calls) }
+            },
+            || false,
+        );
+        assert_eq!(r.unwrap(), 3);
+    }
+
+    #[test]
+    fn other_errors_and_a_lasting_denial_fail_as_before() {
+        let mut calls = 0;
+        let r: io::Result<()> = retry_denied(
+            Duration::from_secs(5),
+            Duration::ZERO,
+            || {
+                calls += 1;
+                Err(io::Error::from(ErrorKind::NotFound))
+            },
+            || false,
+        );
+        assert_eq!((r.unwrap_err().kind(), calls), (ErrorKind::NotFound, 1));
+        let r: io::Result<()> = retry_denied(Duration::ZERO, Duration::ZERO, || Err(denied()), || false);
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn shutdown_ends_the_wait() {
+        let mut calls = 0;
+        let r: io::Result<()> = retry_denied(
+            Duration::from_secs(60),
+            Duration::ZERO,
+            || {
+                calls += 1;
+                Err(denied())
+            },
+            || true,
+        );
+        assert_eq!((r.unwrap_err().kind(), calls), (ErrorKind::PermissionDenied, 1));
+    }
 }
