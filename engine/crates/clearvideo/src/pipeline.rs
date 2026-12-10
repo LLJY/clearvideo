@@ -46,7 +46,8 @@ pub const WIDTH: u32 = cv_camera::WIDTH;
 pub const HEIGHT: u32 = cv_camera::HEIGHT;
 /// EMA of the six SVDLUT parameter tensors (`Enhancer._smooth`).
 pub const SVDLUT_EMA: f32 = 0.8;
-/// After an NPU error a fresh NPU context is opened after this long, doubling up to `NPU_RETRY_MAX`.
+/// After an NPU error a fresh NPU context is opened after this long, doubling up to `NPU_RETRY_MAX` until a call on
+/// one works again (an open alone does not end the outage).
 const NPU_RETRY_FIRST: Duration = Duration::from_secs(1);
 const NPU_RETRY_MAX: Duration = Duration::from_secs(30);
 const NPU_FIX: &str = "build and install the NPU design with ./build-npu.sh (in the ClearVideo checkout), or set \
@@ -940,7 +941,7 @@ impl SegState {
         self.error_gen += 1;
     }
 
-    /// No outage any more (a handle opened, or none is wanted).
+    /// No outage any more (a call worked, or none is wanted).
     fn recovered(&mut self) {
         if self.error.take().is_some() {
             self.error_gen += 1;
@@ -1110,7 +1111,9 @@ impl NpuShared {
     }
 
     /// The segmentation thread: owns the handle (opened while wanted, after a failure once its backoff passed;
-    /// closed when no longer wanted or poisoned) and runs one call per job holding the link, until `exit`.
+    /// closed when no longer wanted or poisoned) and runs one call per job holding the link, until `exit`. Only a call
+    /// that works ends an outage and its backoff: a handle that opens but fails every call is reopened 1, 2, 4 .. 30 s
+    /// apart, so its failing calls (each holding the link) stay rare.
     fn serve_seg(&self) {
         let seg = self.seg.as_ref().expect("cv-seg runs only with segmentation");
         let mut handle: Option<Seg> = None;
@@ -1131,10 +1134,19 @@ impl NpuShared {
                     handle = None;
                 }
                 state = seg.state();
-                if let Err(e) = &result {
-                    state.failed(e);
-                    retry_at = Instant::now() + backoff;
-                    backoff = (backoff * 2).min(NPU_RETRY_MAX);
+                match &result {
+                    Ok(_) => {
+                        if state.error.is_some() {
+                            eprintln!("clearvideo: NPU segmentation is back");
+                        }
+                        state.recovered();
+                        backoff = NPU_RETRY_FIRST;
+                    }
+                    Err(e) => {
+                        state.failed(e);
+                        retry_at = Instant::now() + backoff;
+                        backoff = (backoff * 2).min(NPU_RETRY_MAX);
+                    }
                 }
                 state.ready = handle.is_some();
                 state.job = SegJob::Done { frame, result };
@@ -1151,13 +1163,8 @@ impl NpuShared {
                 state.attempts += 1;
                 match opened {
                     Ok(h) => {
-                        if state.error.is_some() {
-                            eprintln!("clearvideo: NPU segmentation is back");
-                        }
-                        state.recovered();
                         handle = Some(h);
                         state.ready = true;
-                        backoff = NPU_RETRY_FIRST;
                     }
                     Err(e) => {
                         state.failed(&e);
