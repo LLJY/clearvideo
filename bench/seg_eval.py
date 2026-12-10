@@ -1565,6 +1565,80 @@ def stage_upsample(args):
     print(text)
 
 
+# The `edge` candidates (background.matte's eps and r, background.remap's lo and hi). The look's steps
+# (chains.LOOK["edge"]) are among them.
+EDGE_CANDIDATES = {  # name -> (eps, r, lo, hi)
+    "remap .5-1": (1e-3, 2, 0.5, 1.0), "remap .4-.9": (1e-3, 2, 0.4, 0.9), "remap .3-.9": (1e-3, 2, 0.3, 0.9),
+    "remap .25-.85": (1e-3, 2, 0.25, 0.85), "remap .15-.85": (1e-3, 2, 0.15, 0.85), "today (1e-3, r 2)": (1e-3, 2, 0.0, 1.0),
+    "eps 4e-3": (4e-3, 2, 0.0, 1.0), "eps 1.6e-2": (1.6e-2, 2, 0.0, 1.0),
+    "r 3": (1e-3, 3, 0.0, 1.0), "r 3, eps 4e-3": (4e-3, 3, 0.0, 1.0), "r 3, eps 1.6e-2": (1.6e-2, 3, 0.0, 1.0),
+    "r 4": (1e-3, 4, 0.0, 1.0), "r 4, eps 4e-3": (4e-3, 4, 0.0, 1.0), "r 4, eps 1.6e-2": (1.6e-2, 4, 0.0, 1.0),
+}
+EDGE_RING = 8  # px on either side of the teacher's contour where a fringe or a choked strand shows
+
+
+def _edge_job(job):
+    """The edge metrics of one teacher frame (worker) for every EDGE_CANDIDATES entry."""
+    take, i, m, face = job
+    cv2.setNumThreads(1)
+    G = teacher_mask(teacher_name(), take, i)
+    guide = guide_of(load_png(pre_path(take, i)))
+    z = m.astype(np.float32) / 255
+    d_out = cv2.distanceTransform((~G).astype(np.uint8), cv2.DIST_L2, 3)  # background pixels: distance to the person
+    d_in = cv2.distanceTransform(G.astype(np.uint8), cv2.DIST_L2, 3)
+    ring_out, ring_in = (~G) & (d_out <= EDGE_RING), G & (d_in <= EDGE_RING)
+    boxes = dict(zip(("shoulder", "hair"), regions(face)))
+    base, leaks, out = {}, {}, {}
+    for name, (eps, rad, lo, hi) in EDGE_CANDIDATES.items():
+        gf = (eps, rad)
+        if gf not in base:  # the blur's weights and its bleed depend on the filter only: the remap is the composite's
+            base[gf] = B.matte(z, guide, eps, rad)
+            halo = (base[gf] < 0.05) & (dist_to(contour(base[gf] > 0.5)) <= BLEED_RING)
+            leaks[gf] = _mean_in(B.leak(base[gf], chains.LOOK["blur"][2], 2), halo) * 100
+        a = B.remap(base[gf], lo, hi)
+        r = frame_metrics(a, G, face)
+        for part, (y0, y1, x0, x1) in boxes.items():
+            sel = np.zeros_like(G)
+            sel[y0:y1, x0:x1] = True
+            r[f"fringe_{part}"] = _mean_in(a, ring_out & sel) * 100  # the original background shown outside the person
+            r[f"loss_{part}"] = _mean_in(1 - a, ring_in & sel) * 100  # the person replaced inside its edge
+        r["width"] = float(((a > 0.05) & (a < 0.95)).sum() / max(int(contour(a > 0.5).sum()), 1))
+        r["bleed"] = leaks[gf]
+        out[name] = r
+    return take, out
+
+
+@stage
+def stage_edge(args):
+    """The look's `edge` candidates (EDGE_CANDIDATES: the guided filter's eps, the choke remap) on the teacher samples
+    (lit takes, dark take; the pre frame as the guide): IoU and F@3 vs the teacher, hair F@3, shoulder recall, the
+    fringe (mean alpha of the background within EDGE_RING px outside the teacher's contour, %) and the loss (mean
+    1 - alpha of the person within EDGE_RING px inside it, %) in the hair and shoulder boxes, the transition width
+    (pixels with 0.05 < alpha < 0.95 per contour pixel) and the bleed at the default blur (stage_bleed's, %).
+    -> seg/edge.txt"""
+    import multiprocessing as mp
+    faces = load_faces()
+    jobs = [(take, i, m, faces[SHORT[take]].get(i)) for take, i, m in teacher_set() if faces[SHORT[take]].get(i)]
+    res = {k: {"lit": [], "dark": []} for k in EDGE_CANDIDATES}
+    with mp.get_context("spawn").Pool(THREADS) as pool:
+        for take, out in pool.imap_unordered(_edge_job, jobs):
+            for k, r in out.items():
+                res[k]["dark" if take == DARK else "lit"].append(r)
+    cols = ("iou", "bf3", "hair_f3", "shoulder_recall", "fringe_hair", "loss_hair", "fringe_shoulder", "loss_shoulder",
+            "width", "bleed")
+    lines = [f"The edge candidates on the teacher samples (lit {len(res[next(iter(res))]['lit'])}, dark "
+             f"{len(res[next(iter(res))]['dark'])} frames). fringe / loss: mean alpha outside / 1 - alpha inside the "
+             f"teacher's contour within {EDGE_RING} px (%); width: px of 0.05 < alpha < 0.95 per contour px; bleed: the "
+             f"person's share of the blurred background (%, default blur).",
+             f"{'candidate':24s} {'group':5s} " + " ".join(f"{c[:9]:>9s}" for c in cols)]
+    for k, groups in res.items():
+        for gname, rows in groups.items():
+            lines.append(f"{k:24s} {gname:5s} " + " ".join(f"{mean_of(rows, c):9.4f}" for c in cols))
+    text = "\n".join(lines) + "\n"
+    (OUT / "edge.txt").write_text(text)
+    print(text)
+
+
 BLEED_RING = 40  # px outside the person where a halo would show
 
 
