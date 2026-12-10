@@ -17,9 +17,9 @@
 //! ```
 //!
 //! A missing file or key means its default (0, "off", "", "full", "previous"). An unknown key, a non-integer step, a
-//! step outside -2..2, an unknown `background`, `segmentation` or `segmentation_timing` value or a `background_image`
-//! that is neither empty nor an absolute path makes the file invalid: [`LookFile::reload`] then logs one line and
-//! keeps the look it had. The mapping table is the contract's; `bench/chains.py` `LOOK` mirrors it.
+//! step outside -2..2, a `background`, `segmentation` or `segmentation_timing` that is not one of its strings, or a
+//! `background_image` that is neither empty nor an absolute path makes the file invalid: [`LookFile::reload`] then
+//! logs one line and keeps the look it had. The mapping table is the contract's; `bench/chains.py` `LOOK` mirrors it.
 
 use crate::config::xdg_dir;
 use anyhow::{Context, Result, ensure};
@@ -27,8 +27,11 @@ use cv_gpu::{Fmt, Gpu, Image, Mem};
 use cv_post::{Edge, LookParams, srgb_to_linear};
 use cv_pre::DenoiseParams;
 use half::f16;
+use serde::de::{DeserializeOwned, IntoDeserializer, value};
 use serde::{Deserialize, Deserializer, de::Error};
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Anchor target (linear-luma p95, darken only; 1.0 never darkens) by `room` step.
@@ -157,6 +160,7 @@ pub struct Look {
     /// Noise reduction: more = cleaner and softer, less = crisper and grainier.
     #[serde(deserialize_with = "step")]
     pub denoise: i8,
+    #[serde(deserialize_with = "one_of")]
     pub background: BackgroundMode,
     /// Blur strength: Light (-2) .. Strong (2).
     #[serde(deserialize_with = "step")]
@@ -167,7 +171,9 @@ pub struct Look {
     /// The `.cvbg` picture of `background = "image"`: an absolute path, or empty (none).
     #[serde(deserialize_with = "picture")]
     pub background_image: PathBuf,
+    #[serde(deserialize_with = "one_of")]
     pub segmentation: Segmentation,
+    #[serde(deserialize_with = "one_of")]
     pub segmentation_timing: SegmentationTiming,
 }
 
@@ -177,6 +183,13 @@ fn step<'de, D: Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
         Ok(s) if (-2..=2).contains(&s) => Ok(s),
         _ => Err(D::Error::custom(format!("step {v} is outside -2..2"))),
     }
+}
+
+/// `background`, `segmentation` and `segmentation_timing`: exactly one of the enum's names, as a string (the tray's
+/// rule). The derived enum form alone also takes a table naming the variant, such as `background = { blur = {} }`.
+fn one_of<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<T, D::Error> {
+    let name = String::deserialize(d)?;
+    T::deserialize(name.into_deserializer()).map_err(|e: value::Error| D::Error::custom(e))
 }
 
 /// `background_image` as the tray writes it: "" or an absolute path.
@@ -299,11 +312,22 @@ pub fn cvbg_pixels(data: &[u8]) -> Result<&[u8]> {
     Ok(&data[CVBG_HEADER..])
 }
 
-/// Reads the `.cvbg` at `path`, checks it ([`cvbg_pixels`]) and uploads it as a 1920x1080 Rgba16f image of the
-/// sRGB-encoded values k / 255 (exact through the engine's u8 conversion), alpha 1. Allocates (the file, a staging
-/// buffer, the image) and waits for the GPU: for a helper thread at a look change, never the frame thread.
+/// The bytes of the `.cvbg` file at `path`, which must have exactly the size of a 1920x1080 one: anything else is
+/// rejected from its metadata, before it is opened, and at most one byte more than that size is ever read, so a huge,
+/// sparse or growing file costs neither memory nor time.
+fn read_cvbg(path: &Path) -> Result<Vec<u8>> {
+    let len = std::fs::metadata(path)?.len();
+    ensure!(len == CVBG_BYTES as u64, "{len} bytes, a 1920x1080 .cvbg has {CVBG_BYTES}");
+    let mut data = Vec::with_capacity(CVBG_BYTES + 1);
+    File::open(path)?.take(CVBG_BYTES as u64 + 1).read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// Reads the `.cvbg` at `path` ([`read_cvbg`]), checks it ([`cvbg_pixels`]) and uploads it as a 1920x1080 Rgba16f
+/// image of the sRGB-encoded values k / 255 (exact through the engine's u8 conversion), alpha 1. Allocates (the file,
+/// a staging buffer, the image) and waits for the GPU: for a helper thread at a look change, never the frame thread.
 pub fn load_cvbg(gpu: &Gpu, path: &Path) -> Result<Image> {
-    let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let data = read_cvbg(path).with_context(|| format!("reading {}", path.display()))?;
     let pixels = cvbg_pixels(&data).with_context(|| path.display().to_string())?;
     let lut: [[u8; 2]; 256] = std::array::from_fn(|k| f16::from_f32(k as f32 / 255.0).to_bits().to_le_bytes());
     let one = f16::ONE.to_bits().to_le_bytes();
@@ -451,6 +475,32 @@ mod tests {
         ] {
             assert!(parse(text).is_err(), "{text} parsed");
         }
+    }
+
+    #[test]
+    fn background_enum_keys_take_only_their_strings_as_the_tray_does() {
+        // The toml crate hands an enum a one-key table naming the variant (empty table or array as its unit), so the
+        // derived deserialisation alone takes these; the tray rejects them, and so must the engine.
+        for text in [
+            "background = { blur = {} }\n",
+            "background = { off = [] }\n",
+            "segmentation = { light = {} }\n",
+            "segmentation = { full = [] }\n",
+            "segmentation_timing = { current = {} }\n",
+            "segmentation_timing = { previous = [] }\n",
+            "background = [\"blur\"]\n",
+        ] {
+            assert!(err(text).contains("expected a string"), "{text}: {}", err(text));
+        }
+        // The strings themselves still parse, and an unknown one names the accepted values.
+        let all = "background = \"image\"\nsegmentation = \"light\"\nsegmentation_timing = \"current\"\n";
+        let l = parse(all).unwrap();
+        assert_eq!(
+            (l.background, l.segmentation, l.segmentation_timing),
+            (BackgroundMode::Image, Segmentation::Light, SegmentationTiming::Current)
+        );
+        let e = err("background = \"none\"\n");
+        assert!(e.contains("unknown variant `none`, expected one of `off`, `blur`, `image`"), "{e}");
     }
 
     #[test]
@@ -622,6 +672,24 @@ mod tests {
             let e = format!("{:#}", cvbg_pixels(&data).unwrap_err());
             assert!(e.contains(want), "{} bytes: {e}", data.len());
         }
+    }
+
+    #[test]
+    fn a_cvbg_file_of_another_size_is_rejected_unread() {
+        let dir = temp_dir("cvbg-size");
+        let path = dir.join("a.cvbg");
+        std::fs::write(&path, cvbg(b"CVBG", 1, 0, 1920, 1080, 0)).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        // A sparse 1 TiB file with a valid header: reading it would exhaust memory long before the size check.
+        for len in [1u64 << 40, CVBG_BYTES as u64 + 1, CVBG_BYTES as u64 - 1, 16] {
+            file.set_len(len).unwrap();
+            let e = format!("{:#}", read_cvbg(&path).unwrap_err());
+            assert_eq!(e, format!("{len} bytes, a 1920x1080 .cvbg has 8294416"));
+        }
+        file.set_len(CVBG_BYTES as u64).unwrap();
+        let data = read_cvbg(&path).unwrap();
+        assert_eq!(cvbg_pixels(&data).unwrap().len(), 1920 * 1080 * 4);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

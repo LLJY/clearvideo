@@ -18,13 +18,14 @@
 //! into the older of two mask images: the mask is one frame late and the frame never waits on it. With "current" the
 //! frame waits for its own call and copies the alpha before its post-chain: the mask is its own (age 0), for the
 //! call's time on every frame that segments. Every NPU call holds the one `NpuLink`, so segmentation never overlaps
-//! YuNet or the backbone. The first resident dispatch after a segmentation call reloads the resident design: about
-//! 1.9 ms more for the backbone, about 3 ms for YuNet (a single dispatch then nearly 5 ms long). So the backbone is
-//! always the one that pays: at the light rate only the detection frames segment; at the full rate a detection frame
-//! runs YuNet after its backbone (instead of beside pre submission B), except with "current", which segments between
-//! YuNet and the backbone. A change of rate or timing applies on the next frame. The post-chain's hand-off
-//! (`cv_post::Background`) carries the latest valid mask, or none (the start, an outage, a build without
-//! segmentation: the whole frame is background).
+//! YuNet or the backbone; the handle's open and close do not hold it and run beside resident dispatches in the other
+//! hardware context, which stay bit-exact through that (`cv-npu`'s `seg_stress` test). The first resident dispatch
+//! after a segmentation call reloads the resident design: about 1.9 ms more for the backbone, about 3 ms for YuNet (a
+//! single dispatch then nearly 5 ms long). So the backbone is always the one that pays: at the light rate only the
+//! detection frames segment; at the full rate a detection frame runs YuNet after its backbone (instead of beside pre
+//! submission B), except with "current", which segments between YuNet and the backbone. A change of rate or timing
+//! applies on the next frame. The post-chain's hand-off (`cv_post::Background`) carries the latest valid mask, or none
+//! (the start, an outage, a build without segmentation: the whole frame is background).
 
 use crate::face::{FaceTracker, SlotState};
 use crate::look::{BackgroundMode, Look, Segmentation, SegmentationTiming, load_cvbg};
@@ -46,7 +47,8 @@ pub const WIDTH: u32 = cv_camera::WIDTH;
 pub const HEIGHT: u32 = cv_camera::HEIGHT;
 /// EMA of the six SVDLUT parameter tensors (`Enhancer._smooth`).
 pub const SVDLUT_EMA: f32 = 0.8;
-/// After an NPU error a fresh NPU context is opened after this long, doubling up to `NPU_RETRY_MAX`.
+/// After an NPU error a fresh NPU context is opened after this long, doubling up to `NPU_RETRY_MAX` until a call on
+/// one works again (an open alone does not end the outage).
 const NPU_RETRY_FIRST: Duration = Duration::from_secs(1);
 const NPU_RETRY_MAX: Duration = Duration::from_secs(30);
 const NPU_FIX: &str = "build and install the NPU design with ./build-npu.sh (in the ClearVideo checkout), or set \
@@ -231,11 +233,17 @@ impl Pipeline {
     }
 
     /// The `background` status file's line: whether this NPU build segments, and whether segmentation is in an
-    /// outage. No allocation unless the outage's message changed.
+    /// outage. An outage lasts while a background mode is on in a session: once no handle is wanted (the background
+    /// off, the session over) segmentation is available again at once, before the segmentation thread has dropped
+    /// the outage, so the line the engine publishes as it goes idle is never a stale error. No allocation unless the
+    /// outage's message changed.
     pub fn background_state(&mut self) -> BackgroundState<'_> {
         let Some(e) = &mut self.enhance else { return BackgroundState::Unavailable(BYPASS) };
         if let Some(reason) = &e.seg_unavailable {
             return BackgroundState::Unavailable(reason);
+        }
+        if !e.seg_wanted {
+            return BackgroundState::Available;
         }
         e.npu.sync_seg_error(&mut e.seg_error);
         match &e.seg_error.1 {
@@ -934,7 +942,7 @@ impl SegState {
         self.error_gen += 1;
     }
 
-    /// No outage any more (a handle opened, or none is wanted).
+    /// No outage any more (a call worked, or none is wanted).
     fn recovered(&mut self) {
         if self.error.take().is_some() {
             self.error_gen += 1;
@@ -1104,7 +1112,9 @@ impl NpuShared {
     }
 
     /// The segmentation thread: owns the handle (opened while wanted, after a failure once its backoff passed;
-    /// closed when no longer wanted or poisoned) and runs one call per job holding the link, until `exit`.
+    /// closed when no longer wanted or poisoned) and runs one call per job holding the link, until `exit`. Only a call
+    /// that works ends an outage and its backoff: a handle that opens but fails every call is reopened 1, 2, 4 .. 30 s
+    /// apart, so its failing calls (each holding the link) stay rare.
     fn serve_seg(&self) {
         let seg = self.seg.as_ref().expect("cv-seg runs only with segmentation");
         let mut handle: Option<Seg> = None;
@@ -1125,10 +1135,19 @@ impl NpuShared {
                     handle = None;
                 }
                 state = seg.state();
-                if let Err(e) = &result {
-                    state.failed(e);
-                    retry_at = Instant::now() + backoff;
-                    backoff = (backoff * 2).min(NPU_RETRY_MAX);
+                match &result {
+                    Ok(_) => {
+                        if state.error.is_some() {
+                            eprintln!("clearvideo: NPU segmentation is back");
+                        }
+                        state.recovered();
+                        backoff = NPU_RETRY_FIRST;
+                    }
+                    Err(e) => {
+                        state.failed(e);
+                        retry_at = Instant::now() + backoff;
+                        backoff = (backoff * 2).min(NPU_RETRY_MAX);
+                    }
                 }
                 state.ready = handle.is_some();
                 state.job = SegJob::Done { frame, result };
@@ -1145,13 +1164,8 @@ impl NpuShared {
                 state.attempts += 1;
                 match opened {
                     Ok(h) => {
-                        if state.error.is_some() {
-                            eprintln!("clearvideo: NPU segmentation is back");
-                        }
-                        state.recovered();
                         handle = Some(h);
                         state.ready = true;
-                        backoff = NPU_RETRY_FIRST;
                     }
                     Err(e) => {
                         state.failed(&e);

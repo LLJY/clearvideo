@@ -5,13 +5,17 @@
 //! - `streaming`: a consumer is attached;
 //! - `error <short message>`: a failure (NPU down, camera unopenable, a fatal error on the way out).
 //!
-//! `background` ([`BackgroundState`]), whether background blur and replacement can work:
+//! `background` ([`BackgroundState`]), whether background blur and replacement can work. An engine with background
+//! support writes it at every start, once the NPU is open and before it reports READY=1 to systemd (before any
+//! stream), so the tray reads an active unit without the file as an engine that predates background support:
 //! - `available`: the NPU build has person segmentation (the shim exports `cvv_seg_*` and the design files are
-//!   there), and no segmentation error is being retried;
-//! - `unavailable <reason>`: it has not (decided once at NPU open, for the whole run): the tray greys out Blur and
-//!   Image;
+//!   there: decided when the engine loads the shim at start, without opening a segmentation handle), and no
+//!   segmentation error is being retried;
+//! - `unavailable <reason>`: it has not, or the engine runs without enhancement (decided at start, for the whole run):
+//!   the tray greys out Blur and Image;
 //! - `error <reason>`: opening or running segmentation failed and is retried with backoff; meanwhile a background
-//!   mode treats the whole frame as background. `available` again after a successful reopen.
+//!   mode treats the whole frame as background. `available` again once a segmentation call works (a handle that
+//!   opens is not enough), or as soon as no segmentation is wanted (the background off, or no stream).
 //!
 //! Each is written atomically (a temp file, then rename) and only when its line changes, so asking for the current
 //! state every frame costs a comparison and no allocation. Removed on a clean exit; a fatal exit leaves its last

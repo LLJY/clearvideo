@@ -134,6 +134,8 @@ fn serve(
     }
     let mut e = Engine { gpu, pipe, yuyv, sink, rec, clip };
     ctl.state.set(State::Idle);
+    // Before READY=1: the tray reads an active unit without the `background` file as an engine without background
+    // support (whether this build has it was decided when the pipeline loaded the NPU shim, above).
     ctl.background.set(e.pipe.background_state());
     // Everything the unit's `active` promises is up: GPU, pipeline (NPU open), loopback, and (long since) the SIGHUP
     // hold. Init failures never get here: the process exits non-zero without READY=1 and systemd fails the start.

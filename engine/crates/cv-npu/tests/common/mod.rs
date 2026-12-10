@@ -1,5 +1,6 @@
 //! Helpers shared by the integration tests: the golden fixtures (raw format of `bench/golden.py`), the SVDLUT
-//! heads file and the oracle references (`tests/oracle_feat.py`, `tests/oracle_face.py`).
+//! heads file, the oracle references (`tests/oracle_feat.py`, `tests/oracle_face.py`) and the segmentation references
+//! (`npu/tests/test_longpipe.py ref`).
 #![allow(dead_code)] // each test binary uses a subset
 
 use std::path::PathBuf;
@@ -114,6 +115,38 @@ pub fn oracle_face() -> Option<FaceRef> {
         heads: heads.as_chunks::<2>().0.iter().map(|&b| i16::from_le_bytes(b)).collect(),
         decode: decode.as_chunks::<8>().0.iter().map(|&b| f64::from_le_bytes(b)).collect(),
     })
+}
+
+/// The data of a u8 `.npy` file of the segmentation references (`~/.cache/clearvideo/seg-npu/ref`, format 1 or 2, C
+/// order) with `per_frame` bytes per leading index; None (with a message) when missing.
+pub fn seg_ref(name: &str, per_frame: usize) -> Option<Vec<u8>> {
+    let path = cache().join("seg-npu/ref").join(name);
+    let Ok(data) = std::fs::read(&path) else {
+        eprintln!("SKIP: {} is missing (run npu/tests/test_longpipe.py ref)", path.display());
+        return None;
+    };
+    assert!(data.starts_with(b"\x93NUMPY"), "{}: not an .npy file", path.display());
+    let start = match data[6] {
+        1 => 10 + u16::from_le_bytes([data[8], data[9]]) as usize,
+        _ => 12 + u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize,
+    };
+    let header = std::str::from_utf8(&data[10..start]).unwrap_or_default();
+    assert!(header.contains("'|u1'") && header.contains("'fortran_order': False"), "{}: {header}", path.display());
+    let body = data[start..].to_vec();
+    assert!(body.len().is_multiple_of(per_frame), "{}: {} bytes", path.display(), body.len());
+    Some(body)
+}
+
+/// The shim's RGBX rows at `pitch` from the network input [3][320][512] (X = 0xA5, ignored; padding 0x5A).
+pub fn seg_rgbx(planes: &[u8], pitch: usize) -> Vec<u8> {
+    use cv_npu::{SEG_H, SEG_IN_ROW, SEG_W};
+    let n = SEG_W * SEG_H;
+    let mut out = vec![0x5a; (SEG_H - 1) * pitch + SEG_IN_ROW];
+    for i in 0..n {
+        let at = (i / SEG_W) * pitch + (i % SEG_W) * 4;
+        out[at..at + 4].copy_from_slice(&[planes[i], planes[n + i], planes[2 * n + i], 0xa5]);
+    }
+    out
 }
 
 fn le_f32(bytes: &[u8]) -> Vec<f32> {
