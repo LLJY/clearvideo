@@ -1,0 +1,36 @@
+#version 450
+// BlurH (bench/background.py SPEC 5): the separable Gaussian along rows at 480x270, sum over t = -r .. r in order of
+// k[|t|] src(x + t), taps outside the image zero (skipped: the weight channel w carries the normalisation).
+// A workgroup blurs 64x4 texels from shared memory.
+
+const int TW = 64;
+const int TH = 4;
+const int RMAX = 21;   // the radius of the strongest blur (sigma 28 / 4: ceil(3 * 7))
+
+layout(local_size_x = TW, local_size_y = TH) in;
+
+layout(binding = 0, rgba32f) uniform readonly image2D src;
+layout(binding = 1, rgba32f) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P {
+    int r;
+    float k[RMAX + 1];   // the taps by distance from the centre
+} pc;
+
+shared vec4 seg[TH][TW + 2 * RMAX];
+
+void main() {
+    ivec2 n = imageSize(src);
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int x0 = int(gl_WorkGroupID.x) * TW - pc.r;
+    for (int i = l.x; i < TW + 2 * pc.r; i += TW) {
+        int x = x0 + i;
+        seg[l.y][i] = x >= 0 && x < n.x && p.y < n.y ? imageLoad(src, ivec2(x, p.y)) : vec4(0.0);
+    }
+    barrier();
+    if (p.x >= n.x || p.y >= n.y) return;
+    precise vec4 s = vec4(0.0);
+    for (int t = -pc.r; t <= pc.r; t++) s += pc.k[abs(t)] * seg[l.y][l.x + pc.r + t];
+    imageStore(dst, p, s);
+}

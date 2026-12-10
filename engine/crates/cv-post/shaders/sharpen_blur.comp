@@ -1,0 +1,8 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// ShadowToe + Sharpen composited over the blurred frame (sharpen.glsl, BG_BLUR) writing the Rgba16f image
+// (`PostChain::run`, the golden tests).
+
+#define OUT_IMAGE
+#define BG_BLUR
+#include "sharpen.glsl"

@@ -4,14 +4,15 @@
 //!
 //! Where the parts come from (`clearvideo::pipeline`):
 //! - **Mask.** The NPU segments the 512x320 network input of a frame's pre-chain output (the pre-chain's
-//!   `SegInput`, after the frame's backbone dispatch, on the NPU worker), and the next frame copies the alpha into
-//!   one of two R8 images (double-buffered) at the start of its pre submission B. So a frame's mask is normally one
-//!   frame old (`age` 1); at the light rate (`segmentation = "light"`, 15 Hz: the frames without face detection) it
-//!   is 1 or 2 frames old; after NPU errors the last valid mask stays, ageing. The images are written only between
-//!   frames, never while a post submission can read them.
+//!   `SegInput`, after the frame's backbone dispatch, on the NPU worker), and the alpha is copied into one of two R8
+//!   images (double-buffered): with `segmentation_timing = "previous"` by the next frame, at the start of its pre
+//!   submission B, so the mask is normally one frame old (`age` 1; at the light rate, `segmentation = "light"`, 1 or
+//!   2); with "current" by the frame itself, in a submission of its own before its post-chain (`age` 0; at the light
+//!   rate 0 or 1). After NPU errors the last valid mask stays, ageing without bound. The images are written only
+//!   while no post submission can read them.
 //! - **Fill.** Blur at the look's `blur` step, or the user's picture (`.cvbg`, uploaded off the frame thread). Image
 //!   mode falls back to `Fill::Blur` while its picture is missing, invalid or still loading.
-//! - **Flow.** The pre-chain's gated optical flow of this frame, for warping an older mask onto it.
+//! - **Flow.** The pre-chain's gated optical flow of this frame, for warping the mask state onto it.
 //!
 //! **Fail closed:** while this is `Some`, the background is never shown unprocessed: with `mask` None (no mask yet:
 //! the start of a session, an NPU outage, a build without segmentation) the whole frame is background.
@@ -44,7 +45,7 @@ pub struct Mask<'a> {
     pub image: &'a Image,
     /// The frame (numbered as [`Background::frame`]) whose pre-chain output the mask was computed from.
     pub frame: u64,
-    /// `Background::frame - frame`, >= 1.
+    /// `Background::frame - frame`, >= 0 (0: this frame's own mask).
     pub age: u64,
 }
 
@@ -54,10 +55,11 @@ pub struct Background<'a> {
     pub fill: Fill<'a>,
     /// The blur strength step, in [`BLUR_STEPS`]: used by `Fill::Blur` (also the picture's fallback).
     pub blur: i8,
-    /// The latest valid mask; None: no mask yet, the whole frame is background.
+    /// The latest valid mask; None: no mask yet, the whole frame is background. The post-chain keeps its own
+    /// temporal state of the masks (`Compositor`): a mask of another frame than the last one it took in is new.
     pub mask: Option<Mask<'a>>,
-    /// The mask before `mask` (the other buffer), for temporal smoothing; None when there is none since the
-    /// background was switched on or the stream (re)started.
+    /// The mask before `mask` (the other buffer); None when there is none since the background was switched on or the
+    /// stream (re)started. The post-chain does not use it: it keeps its own state.
     pub previous: Option<Mask<'a>>,
     /// The pre-chain's gated optical flow of this frame: `Fmt::Rg32f` 960x540, from this frame to the previous one, in
     /// 960x540 pixels (the previous frame's sample position of the pixel centred at p is p + flow, both in 960x540
@@ -66,4 +68,7 @@ pub struct Background<'a> {
     pub flow: Option<&'a Image>,
     /// This frame's number: frames since the engine started, the first 0.
     pub frame: u64,
+    /// This frame's source time, ns (`Pipeline::process`'s `ts_ns`): a mask is used for at most
+    /// [`HOLD_NS`](crate::HOLD_NS) after its frame's.
+    pub ts_ns: u64,
 }

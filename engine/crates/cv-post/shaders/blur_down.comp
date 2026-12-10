@@ -1,0 +1,64 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// BlurDown (bench/background.py SPEC 4): the mask-aware blur's input at 480x270, per texel the mean of its 4x4 block's
+// (I w, w), I the final pass's image (the toe of its input) and w = (1 - alpha)^2, alpha = clamp(A' y(I) + B', 0, 1)
+// with (A', B') bilinear at the pixel; w = 1 without a mask. Rows top to bottom, each left to right, then / 16.
+// A workgroup covers 32x8 pixels, 8x2 texels: each invocation the (I w, w) of one pixel (with the (A, B) around the
+// group's texels in shared memory), then one per texel sums its block.
+
+#include "common.glsl"
+#include "toe.glsl"
+#include "background.glsl"
+
+const int GW = 32;   // the workgroup's pixels
+const int GH = 8;
+const int TW = GW / LO + 2;   // (A, B) texels around the group's: one more on each side
+const int TH = GH / LO + 2;
+
+layout(local_size_x = GW, local_size_y = GH) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;   // the final pass's input
+layout(binding = 1, rg32f) uniform readonly image2D coef;    // (A, B), 480x270
+layout(binding = 2, rgba32f) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P {
+    float b;         // the toe's black point and b_eff (toe.glsl)
+    float b_eff;
+    uint has_mask;   // 0: no mask, w = 1 (coef is not read)
+} pc;
+
+shared vec2 ab[TH][TW];
+shared vec4 vw[GH][GW];
+
+void main() {
+    ivec2 n = imageSize(dst);
+    ivec2 first = ivec2(gl_WorkGroupID.xy) * ivec2(GW / LO, GH / LO) - 1;   // the texel at ab[0][0], unclamped
+    int t = int(gl_LocalInvocationIndex);
+    if (pc.has_mask != 0u && t < TW * TH) {
+        ab[t / TW][t % TW] = imageLoad(coef, clamp(first + ivec2(t % TW, t / TW), ivec2(0), n - 1)).rg;
+    }
+    barrier();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec3 v = shadow_toe(imageLoad(src, p).rgb, pc.b, pc.b_eff);
+    float w = 1.0;
+    if (pc.has_mask != 0u) {
+        int x0, x1, y0, y1;
+        float fx, fy;
+        bilin_axis((float(p.x) + 0.5) * 0.25 - 0.5, n.x, x0, x1, fx);
+        bilin_axis((float(p.y) + 0.5) * 0.25 - 0.5, n.y, y0, y1, fy);
+        ivec2 a = ivec2(x0, y0) - first, c = ivec2(x1, y1) - first;
+        vec2 coef_p = lerp2(lerp2(ab[a.y][a.x], ab[a.y][c.x], fx), lerp2(ab[c.y][a.x], ab[c.y][c.x], fx), fy);
+        precise float u = 1.0 - matte(coef_p, luma601(v));
+        w = u * u;
+    }
+    precise vec4 own = vec4(v * w, w);
+    vw[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = own;
+    barrier();
+    if (t >= (GW / LO) * (GH / LO)) return;
+    ivec2 q = ivec2(t % (GW / LO), t / (GW / LO));
+    precise vec4 s = vec4(0.0);
+    for (int j = 0; j < LO; j++) {
+        for (int i = 0; i < LO; i++) s += vw[q.y * LO + j][q.x * LO + i];
+    }
+    imageStore(dst, ivec2(gl_WorkGroupID.xy) * ivec2(GW / LO, GH / LO) + q, s * (1.0 / 16.0));
+}

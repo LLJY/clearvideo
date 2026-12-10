@@ -293,9 +293,20 @@ impl Recorder {
             write!(
                 w,
                 ",\"post\":{{\"face_mask\":{:.3},\"face_stat\":{:.3},\"anchor_pct\":{:.3},\"facetone\":{:.3},\
-                 \"sharpen\":{:.3}}}",
+                 \"sharpen\":{:.3}",
                 p.face_mask, p.face_stat, p.anchor_pct, p.facetone, p.sharpen
             )?;
+            // The background passes, when any ran (the final pass's composite is in `sharpen`).
+            let b = p.background;
+            if b.total() > 0.0 {
+                write!(
+                    w,
+                    ",\"background\":{{\"mask_state\":{:.3},\"guide_lo\":{:.3},\"guide_ab\":{:.3},\
+                     \"blur_down\":{:.3},\"blur_h\":{:.3},\"blur_v\":{:.3}}}",
+                    b.mask_state, b.guide_lo, b.guide_ab, b.blur_down, b.blur_h, b.blur_v
+                )?;
+            }
+            w.write_all(b"}")?;
         }
         write!(w, ",\"yuyv\":{:.3}}}", f.yuyv_ms)?;
         scalars(w, pipe)?;
@@ -402,21 +413,24 @@ pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
     Ok(())
 }
 
-/// `,"background":{"fill":"blur","blur":0,"segmentation":"full","mask":{"frame":N,"age":1}}`: what replaced the
-/// background (`image` once its picture is in, else `blur`), the blur step, the segmentation rate and the mask the
-/// frame was given (null: none, the whole frame was background).
+/// `,"background":{"fill":"blur","blur":0,"edge":0,"segmentation":"full","mask":{"frame":N,"age":1},"matte":true}`:
+/// what replaced the background (`image` once its picture is in, else `blur`), the blur and edge steps, the
+/// segmentation rate, the mask the frame was given (null: none) and whether the frame was composited with a mask
+/// state (false: the whole frame was background).
 fn background(w: &mut impl Write, b: &BackgroundScalars) -> io::Result<()> {
     write!(
         w,
-        ",\"background\":{{\"fill\":\"{}\",\"blur\":{},\"segmentation\":\"{}\",\"mask\":",
+        ",\"background\":{{\"fill\":\"{}\",\"blur\":{},\"edge\":{},\"segmentation\":\"{}\",\"mask\":",
         b.fill.name(),
         b.blur,
+        b.edge,
         b.segmentation.name()
     )?;
     match b.mask {
-        Some((frame, age)) => write!(w, "{{\"frame\":{frame},\"age\":{age}}}}}"),
-        None => w.write_all(b"null}"),
+        Some((frame, age)) => write!(w, "{{\"frame\":{frame},\"age\":{age}}}")?,
+        None => w.write_all(b"null")?,
     }
+    write!(w, ",\"matte\":{}}}", b.matte)
 }
 
 /// `,"faces":[{...}, ...],"primary":id,"primary_switch":bool`: the tracked faces (at most 4, by slot) with their id,

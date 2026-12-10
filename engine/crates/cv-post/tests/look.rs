@@ -7,8 +7,8 @@ mod common;
 use common::{Golden, one_face, one_gain, opt, psnr};
 use cv_gpu::{Gpu, download_rgb, upload_rgb};
 use cv_post::{
-    FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain, PostParams, PostState, ShadowToe,
-    Sharpen, SvdlutApply, WIDTH, face_fade,
+    Edge, FaceTone, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, LumaPercentile, PostChain, PostParams, PostState,
+    ShadowToe, Sharpen, SvdlutApply, WIDTH, face_fade,
 };
 
 const TAKE: &str = "20261206-145214";
@@ -29,6 +29,7 @@ fn fixture_look(g: &Golden) -> LookParams {
         saturation: f("saturation") as f32,
         sharpen_amount: f("sharpen_amount") as f32,
         warmth: [0, 1, 2].map(|i| w[i].as_f64().unwrap() as f32),
+        edge: Edge::default(),
     };
     // Guards the fixture itself: every tunable is away from the default.
     let d = LookParams::default();
@@ -122,6 +123,7 @@ fn look_chain_matches_golden() {
             faces: one_face(faces[f]),
             sigma: sigma[f] as f32,
             scene_p95: scene[f] as f32,
+            background: None,
         };
         let out = chain.run(&gpu, &input, &p).unwrap();
         let db = psnr(&download_rgb(&gpu, out).unwrap(), &g.spatial(f, "final"));
@@ -185,6 +187,7 @@ fn set_look_keeps_the_ema_state_and_the_ramp() {
         faces: one_face(g.faces()[f]),
         sigma: g.f64s("sigma")[f] as f32,
         scene_p95: g.f64s("scene_p95")[f] as f32,
+        background: None,
     };
     let mut chain = PostChain::new(&gpu).unwrap();
     let state = PostState { log_gain: one_gain(Some(0.5)), bp: Some(0.1), exposure: Some(0.8) };

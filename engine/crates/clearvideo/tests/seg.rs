@@ -7,7 +7,8 @@
 //!   picture's 8-bit values exactly.
 //!
 //! `paced_timing` (ignored: run it alone with `--ignored --nocapture`, behind the timing gate) prints per-frame
-//! processing and latency and the NPU call times at the camera's 30 fps, background off and on at both rates.
+//! processing and latency, the post-chain's GPU time and the NPU call times at the camera's 30 fps, background off,
+//! blurred and replaced, at both rates.
 
 use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Segmentation, load_cvbg};
 use clearvideo::offline::Offline;
@@ -173,13 +174,27 @@ fn paced_timing() {
         "{TAKE}, {frames} frames at 30 fps after {warmup}; p50 / p99 / max ms (backbone and YuNet split by whether \
          segmentation ran just before them on the NPU)"
     );
-    for (name, look) in
-        [("off", Look::default()), ("seg 30 Hz", blur(Segmentation::Full)), ("seg 15 Hz", blur(Segmentation::Light))]
-    {
+    let dir = std::env::temp_dir().join(format!("cv-seg-timing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let picture = dir.join("0123456789abcdef.cvbg");
+    cvbg(&picture, |x, y| [(x / 8 % 256) as u8, (y / 5 % 256) as u8, 128]);
+    let image = |segmentation| Look {
+        background: BackgroundMode::Image,
+        segmentation,
+        background_image: picture.clone(),
+        ..Look::default()
+    };
+    for (name, look) in [
+        ("off", Look::default()),
+        ("blur 30 Hz", blur(Segmentation::Full)),
+        ("blur 15 Hz", blur(Segmentation::Light)),
+        ("image 30 Hz", image(Segmentation::Full)),
+        ("image 15 Hz", image(Segmentation::Light)),
+    ] {
         off.pipeline_mut().reset();
         off.pipeline_mut().set_look(&look);
         off.pipeline_mut().settle();
-        let (mut processing, mut latency, mut seg) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut processing, mut latency, mut seg, mut post) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut backbone, mut face) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
         let mut seg_before = false;
         let start = Instant::now();
@@ -194,6 +209,7 @@ fn paced_timing() {
             if i >= warmup {
                 processing.push((done - t0).as_secs_f64() * 1e3);
                 latency.push((done - tick).as_secs_f64() * 1e3);
+                post.push(t.post.unwrap().total() as f64);
                 // The first resident dispatch after a segmentation call pays the reload: YuNet on a detection frame,
                 // else the backbone.
                 match t.face_ms {
@@ -216,8 +232,10 @@ fn paced_timing() {
         println!("  {name}:");
         println!("    processing        {}", stats(processing));
         println!("    latency           {}", stats(latency));
+        println!("    post-chain GPU    {}", stats(post));
         println!("    backbone          {}   after seg {}", stats(backbone[0].clone()), stats(backbone[1].clone()));
         println!("    YuNet             {}   after seg {}", stats(face[0].clone()), stats(face[1].clone()));
         println!("    seg call          {}", stats(seg));
     }
+    std::fs::remove_dir_all(dir).unwrap();
 }

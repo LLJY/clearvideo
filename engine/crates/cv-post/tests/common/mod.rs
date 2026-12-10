@@ -3,7 +3,8 @@
 //! required: a missing or incomplete one fails the test.
 #![allow(dead_code)] // each test binary uses a subset
 
-use cv_post::{Birth, FACE_SLOTS, FaceSlot};
+use cv_gpu::{Fmt, Gpu, Image, Mem};
+use cv_post::{Birth, FACE_SLOTS, FaceSlot, MASK_H, MASK_W};
 use half::f16;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -189,4 +190,33 @@ pub fn psnr(a: &[f32], b: &[f32]) -> f64 {
 /// A golden scalar with NaN meaning "not initialized" as the state's Option.
 pub fn opt(v: f64) -> Option<f32> {
     (!v.is_nan()).then_some(v as f32)
+}
+
+/// A new image holding `bytes` (its texels, tightly packed).
+pub fn upload(gpu: &Gpu, bytes: &[u8], w: u32, h: u32, f: Fmt) -> Image {
+    let img = gpu.image(w, h, f).unwrap();
+    let mut buf = gpu.buffer(bytes.len(), Mem::Upload).unwrap();
+    buf.mapped_mut().copy_from_slice(bytes);
+    let mut cmd = gpu.begin().unwrap();
+    cmd.copy_buffer_to_image(&buf, &img);
+    cmd.submit_wait().unwrap();
+    img
+}
+
+/// A synthetic person mask (R8u `MASK_W` x `MASK_H`, 255 inside): an upright ellipse, shifted by `dx` mask pixels.
+pub fn ellipse_mask(gpu: &Gpu, dx: f32) -> Image {
+    let (cx, cy) = (MASK_W as f32 / 2.0 + dx, MASK_H as f32 * 0.6);
+    let m: Vec<u8> = (0..MASK_W * MASK_H)
+        .map(|i| {
+            let (x, y) = ((i % MASK_W) as f32 - cx, (i / MASK_W) as f32 - cy);
+            if (x / 120.0).powi(2) + (y / 150.0).powi(2) < 1.0 { 255 } else { 0 }
+        })
+        .collect();
+    upload(gpu, &m, MASK_W, MASK_H, Fmt::R8u)
+}
+
+/// A uniform flow (Rg32f 960x540) of (dx, dy).
+pub fn uniform_flow(gpu: &Gpu, dx: f32, dy: f32) -> Image {
+    let f: Vec<u8> = (0..960 * 540).flat_map(|_| [dx.to_le_bytes(), dy.to_le_bytes()]).flatten().collect();
+    upload(gpu, &f, 960, 540, Fmt::Rg32f)
 }

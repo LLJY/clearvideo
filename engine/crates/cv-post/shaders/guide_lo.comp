@@ -1,0 +1,39 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// GuideLo (bench/background.py SPEC 2): the guided filter's guide at 480x270, g = the mean of the 16 lumas y(I) of the
+// texel's 4x4 block of the final pass's image I = the toe of its input, loaded as sharpen.glsl loads it (rows top to
+// bottom, each left to right, then / 16). A workgroup covers 32x8 pixels, 8x2 texels: each invocation the luma of
+// one pixel, then one per texel sums its block.
+
+#include "common.glsl"
+#include "toe.glsl"
+#include "background.glsl"
+
+const int GW = 32;   // the workgroup's pixels
+const int GH = 8;
+
+layout(local_size_x = GW, local_size_y = GH) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;   // the final pass's input (MafTone's output)
+layout(binding = 1, r32f) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P {
+    float b;       // the toe's black point and b_eff (toe.glsl)
+    float b_eff;
+} pc;
+
+shared float ys[GH][GW];
+
+void main() {
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    ys[l.y][l.x] = luma601(shadow_toe(imageLoad(src, ivec2(gl_GlobalInvocationID.xy)).rgb, pc.b, pc.b_eff));
+    barrier();
+    int t = int(gl_LocalInvocationIndex);
+    if (t >= (GW / LO) * (GH / LO)) return;
+    ivec2 q = ivec2(t % (GW / LO), t / (GW / LO));
+    precise float s = 0.0;
+    for (int j = 0; j < LO; j++) {
+        for (int i = 0; i < LO; i++) s += ys[q.y * LO + j][q.x * LO + i];
+    }
+    imageStore(dst, ivec2(gl_WorkGroupID.xy) * ivec2(GW / LO, GH / LO) + q, vec4(s * (1.0 / 16.0)));
+}

@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The final pass's alpha at 1080p as an image of its own (`BackgroundStage::alpha`, for the golden tests): the matte of
+// each pixel's toed luma with (A, B) bilinear, remapped by the edge, computed as sharpen.glsl's background variants
+// compute it, a run of LO pixels per invocation.
+
+#include "common.glsl"
+#include "toe.glsl"
+#include "background.glsl"
+
+layout(local_size_x = 8, local_size_y = 32) in;
+
+layout(binding = 0, rgba16f) uniform readonly image2D src;   // the final pass's input
+layout(binding = 1, rg32f) uniform readonly image2D coef;    // (A, B)
+layout(binding = 2, r32f) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P {
+    float b;
+    float b_eff;
+    float edge_lo;
+    float edge_k;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy) * ivec2(LO, 1);
+    ivec2 n = imageSize(dst);
+    if (p.x >= n.x || p.y >= n.y) return;
+    ivec2 lo = imageSize(coef);
+    RunTaps taps = run_taps(p, lo);
+    vec2 ab[2][3];
+    for (int k = 0; k < 3; k++) {
+        int x = lo_texel(p.x / LO, k, lo.x);
+        ab[0][k] = imageLoad(coef, ivec2(x, taps.y0)).rg;
+        ab[1][k] = imageLoad(coef, ivec2(x, taps.y1)).rg;
+    }
+    for (int j = 0; j < LO; j++) {
+        float y = luma601(shadow_toe(imageLoad(src, p + ivec2(j, 0)).rgb, pc.b, pc.b_eff));
+        imageStore(dst, p + ivec2(j, 0), vec4(edge_remap(matte(run_lerp2(ab, taps, j), y), pc.edge_lo, pc.edge_k)));
+    }
+}

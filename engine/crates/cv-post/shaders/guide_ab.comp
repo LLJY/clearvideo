@@ -1,0 +1,99 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// GuideAB (bench/background.py SPEC 3): the guided filter's coefficients at 480x270, with the guide g (GuideLo) and
+// p = resample(z' -> 480x270). box(.) is the mean over the (2r + 1)^2 window, edge texels replicated: the 2r + 1
+// horizontal taps summed left to right, then the vertical ones top to bottom, times float32(1 / (2r + 1)^2).
+// (mg, mp, mgp, mgg) = box(g, p, g p, g g); a = (mgp - mg mp) / (mgg - mg mg + eps), b = mp - a mg; then
+// (A, B) = box(a, b).
+//
+// Both boxes in one pass: a workgroup writes a 16x16 tile. It loads (g, p, g p, g g) over the tile and a halo of 2r at
+// the clamped positions, sums them along rows, then along columns into (a, b) over the tile and a halo of r, and boxes
+// those. A position outside the image takes the (a, b) of its clamped position (the second box's edge replication),
+// so the halo's (a, b) are read at clamped indices only.
+
+#include "common.glsl"
+#include "background.glsl"
+
+const int T = 16;                // the tile
+const int RMAX = 4;              // the largest box radius (the edge's softest step)
+const int NL = T + 4 * RMAX;     // loaded texels per axis
+const int NM = T + 2 * RMAX;     // (a, b) per axis
+
+layout(local_size_x = T, local_size_y = T) in;
+
+layout(binding = 0, r32f) uniform readonly image2D guide;   // g, 480x270
+layout(binding = 1, r32f) uniform readonly image2D z;       // z', 512x320
+layout(binding = 2, rg32f) uniform writeonly image2D dst;   // (A, B)
+
+layout(push_constant) uniform P {
+    int r;          // the box radius, <= RMAX
+    float norm;     // float32(1 / (2r + 1)^2)
+    float eps;
+    float to_z_x;   // float32(512 / 480), float32(320 / 270): `resample`'s scale
+    float to_z_y;
+} pc;
+
+shared vec4 tex[NL][NL];   // (g, p, g p, g g)
+shared vec4 rows[NL][NM];  // their horizontal sums
+shared vec2 ab[NM][NM];    // (a, b)
+shared vec2 rows2[NM][T];  // the horizontal sums of (a, b)
+
+// p at the guide's texel q: z' bilinear at (q + 0.5) * scale - 0.5.
+float mask_lo(ivec2 q, ivec2 nz) {
+    precise float x = (float(q.x) + 0.5) * pc.to_z_x - 0.5;
+    precise float y = (float(q.y) + 0.5) * pc.to_z_y - 0.5;
+    int x0, x1, y0, y1;
+    float fx, fy;
+    bilin_axis(x, nz.x, x0, x1, fx);
+    bilin_axis(y, nz.y, y0, y1, fy);
+    return lerp1(lerp1(imageLoad(z, ivec2(x0, y0)).r, imageLoad(z, ivec2(x1, y0)).r, fx),
+                 lerp1(imageLoad(z, ivec2(x0, y1)).r, imageLoad(z, ivec2(x1, y1)).r, fx), fy);
+}
+
+void main() {
+    ivec2 n = imageSize(guide), nz = imageSize(z);
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * T;
+    int lid = int(gl_LocalInvocationIndex), r = pc.r, nl = T + 4 * r, nm = T + 2 * r, taps = 2 * r + 1;
+    // tex[j] holds position clamp(base - 2r + j)
+    for (int i = lid; i < nl * nl; i += T * T) {
+        ivec2 q = clamp(base - 2 * r + ivec2(i % nl, i / nl), ivec2(0), n - 1);
+        float g = imageLoad(guide, q).r, p = mask_lo(q, nz);
+        precise vec4 v = vec4(g, p, g * p, g * g);
+        tex[i / nl][i % nl] = v;
+    }
+    barrier();
+    // rows[j][i]: the horizontal sum at position base - r + i of row j
+    for (int i = lid; i < nl * nm; i += T * T) {
+        int y = i / nm, x = i % nm;
+        precise vec4 s = tex[y][x];
+        for (int t = 1; t < taps; t++) s += tex[y][x + t];
+        rows[y][x] = s;
+    }
+    barrier();
+    // ab[j][i]: (a, b) at position base - r + (i, j)
+    for (int i = lid; i < nm * nm; i += T * T) {
+        int y = i / nm, x = i % nm;
+        precise vec4 s = rows[y][x];
+        for (int t = 1; t < taps; t++) s += rows[y + t][x];
+        precise vec4 m = s * pc.norm;
+        precise float a = (m.z - m.x * m.y) / (m.w - m.x * m.x + pc.eps);
+        precise float b = m.y - a * m.x;
+        ab[y][x] = vec2(a, b);
+    }
+    barrier();
+    // rows2[j][i]: the horizontal sum of (a, b) at output column base.x + i, row base.y - r + j; positions outside the
+    // image read the clamped position's (a, b)
+    for (int i = lid; i < nm * T; i += T * T) {
+        int y = i / T, x = i % T;
+        precise vec2 s = vec2(0.0);
+        for (int t = -r; t <= r; t++) s += ab[y][clamp(base.x + x + t, 0, n.x - 1) - (base.x - r)];
+        rows2[y][x] = s;
+    }
+    barrier();
+    ivec2 l = ivec2(gl_LocalInvocationID.xy), p = base + l;
+    if (p.x >= n.x || p.y >= n.y) return;
+    precise vec2 s = vec2(0.0);
+    for (int t = -r; t <= r; t++) s += rows2[clamp(p.y + t, 0, n.y - 1) - (base.y - r)][l.x];
+    precise vec2 o = s * pc.norm;
+    imageStore(dst, p, vec4(o, 0.0, 0.0));
+}

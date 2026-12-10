@@ -1,13 +1,14 @@
 //! The whole enhancement pipeline (decode, pre-chain, NPU face detection on its cadence and backbone, SVDLUT,
 //! post-chain with the face box, rgb24 conversion, the scalar record `run --stats` shares, and the `--record` packet
 //! and `--stats` line hand-offs) makes no Rust heap allocation per frame after warm-up, driven by the offline path;
-//! nor does it with the background on (the segmentation input pass, the mask upload, the segmentation calls, the
-//! hand-off, its scalars and the `background` status). A separate test binary, so the counting allocator sees only
-//! this test's thread and the pipeline's NPU threads; the tests run one at a time, so each sees its own pipeline's.
+//! nor does it with the background on, blurred or replaced (the segmentation input pass, the mask upload, the
+//! segmentation calls, the hand-off, the compositor's passes, its scalars and the `background` status). A separate
+//! test binary, so the counting allocator sees only this test's thread and the pipeline's NPU threads; the tests run
+//! one at a time, so each sees its own pipeline's.
 
 use clearvideo::clip;
 use clearvideo::face::FACE_EVERY;
-use clearvideo::look::{BackgroundMode, Look, Segmentation};
+use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Segmentation};
 use clearvideo::offline::Offline;
 use clearvideo::state::BackgroundState;
 use clearvideo::stats::{FrameRecord, Recorder};
@@ -141,9 +142,11 @@ fn steady_state_frames_do_not_allocate() {
     assert!(lines.iter().skip(3).all(|l| l.contains("\"face_detect\":") && l.ends_with('}')), "with the scalars");
 }
 
-/// The same with background blur on, at the full rate and then at the light one: every measured frame gets the
-/// previous segmenting frame's mask (age 1 at the full rate, 1 or 2 at the light one), and neither the frame thread
-/// nor the NPU threads allocate. Skips (with a message) when the NPU build cannot segment.
+/// The same with the background on, Blur and then Image, each at the full rate and then at the light one: every
+/// measured frame gets the previous segmenting frame's mask (age 1 at the full rate, 1 or 2 at the light one) and is
+/// composited with a mask state, while the look's edge and blur steps change every few frames (a look change within a
+/// mode); neither the frame thread nor the NPU threads allocate. Skips (with a message) when the NPU build cannot
+/// segment.
 #[test]
 fn segmentation_frames_do_not_allocate() {
     let _serial = one_at_a_time();
@@ -158,14 +161,40 @@ fn segmentation_frames_do_not_allocate() {
         eprintln!("SKIP: the NPU build cannot segment: {reason}");
         return;
     }
+    // A synthetic picture for Image mode: a gradient.
+    let picture = std::env::temp_dir().join(format!("cv-alloc-seg-{}.cvbg", std::process::id()));
+    let mut cvbg = b"CVBG\x01\x00\x00\x00".to_vec();
+    cvbg.extend(CVBG_W.to_le_bytes());
+    cvbg.extend(CVBG_H.to_le_bytes());
+    cvbg.extend((0..CVBG_W * CVBG_H).flat_map(|i| [(i % CVBG_W / 8) as u8, (i / CVBG_W / 5) as u8, 128, 255]));
+    std::fs::write(&picture, cvbg).unwrap();
     let (mut rgb, mut json) = (BufWriter::with_capacity(1 << 20, sink()), Vec::with_capacity(1 << 20));
     let stats_path = std::env::temp_dir().join(format!("cv-alloc-seg-{}.jsonl", std::process::id()));
     let rec = Recorder::create(&stats_path).unwrap();
     let mut index = 0usize;
-    for (rate, ages) in [(Segmentation::Full, "\"age\":1}"), (Segmentation::Light, "\"age\":")] {
-        off.pipeline_mut().set_look(&Look { background: BackgroundMode::Blur, segmentation: rate, ..Look::default() });
+    for (mode, rate, ages) in [
+        (BackgroundMode::Blur, Segmentation::Full, "\"age\":1}"),
+        (BackgroundMode::Blur, Segmentation::Light, "\"age\":"),
+        (BackgroundMode::Image, Segmentation::Full, "\"age\":1}"),
+        (BackgroundMode::Image, Segmentation::Light, "\"age\":"),
+    ] {
+        // The looks of this mode and rate: every edge step, with the blur step against it.
+        let looks: Vec<Look> = (-2..=2)
+            .map(|edge| Look {
+                background: mode,
+                segmentation: rate,
+                edge,
+                blur: -edge,
+                background_image: picture.clone(),
+                ..Look::default()
+            })
+            .collect();
+        off.pipeline_mut().set_look(&looks[2]);
         off.pipeline_mut().settle();
         let mut frame = |p: &[u8], json: &mut Vec<u8>| {
+            if index.is_multiple_of(4) {
+                off.pipeline_mut().set_look(&looks[index / 4 % looks.len()]);
+            }
             off.frame(&gpu, index, p, &mut rgb, json).unwrap();
             let t = index as u64 * 33_333_333;
             let f = FrameRecord {
@@ -182,7 +211,7 @@ fn segmentation_frames_do_not_allocate() {
             assert_eq!(off.pipeline_mut().background_state(), BackgroundState::Available);
             index += 1;
         };
-        // Warm-up: the first frames of a rate (a new schedule, its first mask).
+        // Warm-up: the first frames of a mode and rate (a new schedule, its first mask; the compositor's images).
         packets[..3].iter().for_each(|p| frame(p, &mut json));
         let (counted, face_counted, seg_counted) = (
             ALLOCATIONS.with(Cell::get),
@@ -197,15 +226,24 @@ fn segmentation_frames_do_not_allocate() {
         let records: Vec<&str> = std::str::from_utf8(&json[measured_from..]).unwrap().lines().collect();
         let masked = records.iter().filter(|r| r.contains(ages)).count();
         let late = records.iter().filter(|r| r.contains("\"age\":2}")).count();
+        let fill = format!("\"fill\":\"{}\"", mode.name());
+        let composited = records.iter().filter(|r| r.contains(&fill) && r.contains("\"matte\":true")).count();
         println!(
-            "{rate:?}: {allocations} heap allocations ({face_allocations} on the face thread, {seg_allocations} on the \
-             segmentation thread) in {} measured frames with a mask ({late} of them 2 frames old)",
+            "{mode:?} {rate:?}: {allocations} heap allocations ({face_allocations} on the face thread, \
+             {seg_allocations} on the segmentation thread) in {} measured frames with a mask ({late} of them 2 frames \
+             old)",
             records.len()
         );
-        assert_eq!(masked, records.len(), "{rate:?}: every measured frame must have a mask of the expected age");
+        assert_eq!(
+            masked,
+            records.len(),
+            "{mode:?} {rate:?}: every measured frame must have a mask of the expected age"
+        );
+        assert_eq!(composited, records.len(), "{mode:?} {rate:?}: every measured frame composited with a mask state");
         assert_eq!(late > 0, rate == Segmentation::Light, "{rate:?}: masks 2 frames old only at the light rate");
-        assert_eq!((allocations, face_allocations, seg_allocations), (0, 0, 0), "{rate:?}");
+        assert_eq!((allocations, face_allocations, seg_allocations), (0, 0, 0), "{mode:?} {rate:?}");
     }
+    std::fs::remove_file(&picture).unwrap();
     assert_eq!(rec.dropped(), 0);
     drop(rec);
     let stats = std::fs::read_to_string(&stats_path).unwrap();

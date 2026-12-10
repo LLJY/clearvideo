@@ -1,11 +1,16 @@
 //! `PostChain::run`, `PostChain::run_packed` and `PostChain::set_look` make no Rust heap allocation per frame after
 //! warm-up, on every path: face present (with the mask rebuilt when the box moves) and absent, toe active, the look
-//! switching between two settings, each output (the image, YUYV and rgb24 packed by the last pass). A separate test
-//! binary, so the counting allocator sees only this test's thread.
+//! switching between two settings, each output (the image, YUYV and rgb24 packed by the last pass); and with a
+//! background on, both fills at every mask timing. A separate test binary, so the counting allocator sees only this
+//! test's thread.
 
+mod common;
+
+use common::{ellipse_mask, uniform_flow};
 use cv_gpu::{Gpu, PackOut, Rgb8Out, YuyvOut, upload_rgb};
 use cv_post::{
-    Birth, FACE_SLOTS, FaceSlot, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, PostChain, PostParams, ShadowToe, WIDTH,
+    Background, Birth, Edge, FACE_SLOTS, FaceSlot, Fill, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, Mask, PostChain,
+    PostParams, ShadowToe, WIDTH,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -99,6 +104,7 @@ fn steady_state_frames_do_not_allocate() {
             faces: patterns[(i / 3) % patterns.len()],
             sigma: 0.004,
             scene_p95: 0.8,
+            background: None,
         };
         let first = match i % 3 {
             0 => chain.run(&gpu, &input, &p).unwrap().width() as u8,
@@ -130,5 +136,89 @@ fn steady_state_frames_do_not_allocate() {
     let allocations = ALLOCATIONS.with(Cell::get) - before;
     println!("{allocations} heap allocations in {n} steady-state frames");
     assert_eq!(ran, [true; 2], "paths taken (toe, mask rebuild)");
+    assert_eq!(allocations, 0);
+}
+
+/// With a background on: Blur and Image (each output, every blur step, the edge's steps switching), with the masks
+/// of every timing the engine has (an earlier frame's every frame and every second frame, the frame's own, an outage
+/// past the hold, when the whole frame is background) and the stream's first frame without flow.
+#[test]
+fn background_frames_do_not_allocate() {
+    let gpu = Gpu::new().unwrap();
+    let mut chain = PostChain::new(&gpu).unwrap();
+    let (w, h) = (WIDTH as usize, HEIGHT as usize);
+    let rgb: Vec<f32> = (0..w * h * 3).map(|i| 0.1 + 0.5 * ((i / 3) % w) as f32 / w as f32).collect();
+    let input = upload_rgb(&gpu, &rgb, WIDTH, HEIGHT).unwrap();
+    let picture = upload_rgb(&gpu, &rgb.iter().map(|v| 1.0 - v).collect::<Vec<_>>(), WIDTH, HEIGHT).unwrap();
+    let gtab = vec![0.0f32; GTAB_LEN];
+    let ltab: Vec<f32> = (0..LTAB_LEN).map(|i| (i % 33) as f32 / 64.0).collect();
+    // Two masks (an ellipse, shifted) and a flow of a few pixels.
+    let masks = [0.0, 6.0].map(|dx| ellipse_mask(&gpu, dx));
+    let flow = uniform_flow(&gpu, 2.5, -1.0);
+    let edges = [
+        Edge::default(),
+        Edge { eps: 1.6e-2, radius: 4, lo: 0.0, k: 1.0 },
+        Edge { lo: 0.4, k: 2.0, ..Edge::default() },
+    ];
+    let mut yuyv = YuyvOut::new(&gpu, WIDTH, HEIGHT).unwrap();
+    let mut rgb8 = Rgb8Out::new(&gpu, WIDTH, HEIGHT).unwrap();
+    let mut ran = [false; 2]; // a frame with a mask state, one without
+    // Mask timings, 24 frames each: an earlier frame's every frame, every second frame, the frame's own, an outage.
+    let mut latest: Option<u64> = None;
+    let mut frame = |i: u64| {
+        let phase = (i / 24) % 4;
+        latest = match phase {
+            0 => i.checked_sub(1),
+            1 if i.is_multiple_of(2) => Some(i - 1),
+            2 => Some(i),
+            _ => latest,
+        };
+        chain.set_look(&LookParams { edge: edges[(i / 5) as usize % 3], ..LookParams::default() });
+        let background = Background {
+            fill: if (i / 3).is_multiple_of(2) { Fill::Blur } else { Fill::Image(&picture) },
+            blur: (i % 5) as i8 - 2,
+            mask: latest.map(|f| Mask { image: &masks[f as usize % 2], frame: f, age: i - f }),
+            previous: None,
+            flow: (!i.is_multiple_of(96)).then_some(&flow),
+            frame: i,
+            ts_ns: i * 1_000_000_000 / 30,
+        };
+        let p = PostParams {
+            gtab: &gtab,
+            ltab: &ltab,
+            bias: [0.05; 3],
+            faces: [None; FACE_SLOTS],
+            sigma: 0.004,
+            scene_p95: 0.8,
+            background: Some(background),
+        };
+        let first = match i % 3 {
+            0 => chain.run(&gpu, &input, &p).unwrap().width() as u8,
+            1 => {
+                let out = PackOut::Yuyv(&mut yuyv);
+                chain.run_packed(&gpu, &input, &p, &out).unwrap();
+                out.packed()[0]
+            }
+            _ => {
+                let out = PackOut::Rgb8(&mut rgb8);
+                chain.run_packed(&gpu, &input, &p, &out).unwrap();
+                out.packed()[0]
+            }
+        };
+        std::hint::black_box(first);
+        ran[chain.compositor().has_matte() as usize] = true;
+    };
+    // Warm-up: the images (the mode change), the command slots, every path.
+    for i in 0..96 {
+        frame(i);
+    }
+    let before = ALLOCATIONS.with(Cell::get);
+    let n = 192;
+    for i in 96..96 + n {
+        frame(i);
+    }
+    let allocations = ALLOCATIONS.with(Cell::get) - before;
+    println!("{allocations} heap allocations in {n} frames with a background");
+    assert_eq!(ran, [true; 2], "paths taken (no mask state, a mask state)");
     assert_eq!(allocations, 0);
 }

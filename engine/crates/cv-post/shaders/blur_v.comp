@@ -1,0 +1,35 @@
+#version 450
+// BlurV (bench/background.py SPEC 5): BlurH's Gaussian along columns, after it. A workgroup blurs 16x32 texels from
+// shared memory.
+
+const int TW = 16;
+const int TH = 32;
+const int RMAX = 21;
+
+layout(local_size_x = TW, local_size_y = TH) in;
+
+layout(binding = 0, rgba32f) uniform readonly image2D src;
+layout(binding = 1, rgba32f) uniform writeonly image2D dst;
+
+layout(push_constant) uniform P {
+    int r;
+    float k[RMAX + 1];
+} pc;
+
+shared vec4 seg[TH + 2 * RMAX][TW];
+
+void main() {
+    ivec2 n = imageSize(src);
+    ivec2 l = ivec2(gl_LocalInvocationID.xy);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int y0 = int(gl_WorkGroupID.y) * TH - pc.r;
+    for (int i = l.y; i < TH + 2 * pc.r; i += TH) {
+        int y = y0 + i;
+        seg[i][l.x] = y >= 0 && y < n.y && p.x < n.x ? imageLoad(src, ivec2(p.x, y)) : vec4(0.0);
+    }
+    barrier();
+    if (p.x >= n.x || p.y >= n.y) return;
+    precise vec4 s = vec4(0.0);
+    for (int t = -pc.r; t <= pc.r; t++) s += pc.k[abs(t)] * seg[l.y + pc.r + t][l.x];
+    imageStore(dst, p, s);
+}

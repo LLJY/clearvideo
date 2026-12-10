@@ -1,6 +1,8 @@
 //! `Sharpen`: chains.AdaptiveSharpen with the pre-chain noise level, with ShadowToe fused in front of it
-//! (shaders/sharpen.glsl): the chain's last pass, which also packs the frame for output.
+//! (shaders/sharpen.glsl): the chain's last pass, which also packs the frame for output. While a background mode is
+//! on, its background variants composite the frame over the `Compositor`'s blur or picture.
 
+use crate::compositor::{Backdrop, COMPOSITE_WORDS, Composite};
 use crate::opencv::{gaussian_kernel, gaussian_ksize};
 use crate::toe::toe_push;
 use crate::{LookParams, check_size, shaders};
@@ -16,13 +18,21 @@ const RUN: u32 = 4;
 /// Push constants: w, h, thr, amount, the taps, the toe's b and b_eff.
 const PUSH_WORDS: usize = 4 + RADIUS + 1 + 2;
 
+/// One kind of final pass by output: the Rgba16f image, YUYV, rgb24.
+struct Outputs {
+    image: Pipeline,
+    yuyv: Pipeline,
+    rgb8: Pipeline,
+}
+
 /// ShadowToe for the black point `b` (`ShadowToe::active`), then an unsharp mask on the YCrCb luma whose noise floor
 /// is `max(1.5 sigma, 1e-3)`, sigma the pre-chain's sigma_med; written as the Rgba16f `output` or packed into an
 /// output converter's buffer (`PackOut`).
 pub struct Sharpen {
-    image: Pipeline,
-    yuyv: Pipeline,
-    rgb8: Pipeline,
+    plain: Outputs,
+    /// The background variants: composited over the blur, over the picture.
+    blur: Outputs,
+    picture: Outputs,
     taps: [f32; RADIUS + 1],
     out: Image,
     /// Unsharp amount (push constant; `set_amount`).
@@ -42,13 +52,29 @@ impl Sharpen {
                 taps[i - RADIUS] = v;
             }
         });
-        let pipe = |spirv: &[u8], out: Bind| {
-            gpu.pipeline(&spirv_words(spirv), &[Bind::StorageImage, out], 4 * PUSH_WORDS as u32)
+        let pipe = |spirv: &[u8], out: Bind, composite: bool| {
+            let (binds, words) = match composite {
+                false => (&[Bind::StorageImage, out][..], PUSH_WORDS),
+                true => (
+                    &[Bind::StorageImage, out, Bind::StorageImage, Bind::StorageImage][..],
+                    PUSH_WORDS + COMPOSITE_WORDS,
+                ),
+            };
+            gpu.pipeline(&spirv_words(spirv), binds, 4 * words as u32)
         };
+        let outputs = |[image, yuyv, rgb8]: [&[u8]; 3], composite: bool| -> Result<Outputs> {
+            Ok(Outputs {
+                image: pipe(image, Bind::StorageImage, composite)?,
+                yuyv: pipe(yuyv, Bind::StorageBuffer, composite)?,
+                rgb8: pipe(rgb8, Bind::StorageBuffer, composite)?,
+            })
+        };
+        use shaders::{SHARPEN, SHARPEN_BLUR, SHARPEN_BLUR_RGB8, SHARPEN_BLUR_YUYV, SHARPEN_RGB8, SHARPEN_YUYV};
+        use shaders::{SHARPEN_IMAGE, SHARPEN_IMAGE_RGB8, SHARPEN_IMAGE_YUYV};
         Ok(Sharpen {
-            image: pipe(shaders::SHARPEN, Bind::StorageImage)?,
-            yuyv: pipe(shaders::SHARPEN_YUYV, Bind::StorageBuffer)?,
-            rgb8: pipe(shaders::SHARPEN_RGB8, Bind::StorageBuffer)?,
+            plain: outputs([SHARPEN, SHARPEN_YUYV, SHARPEN_RGB8], false)?,
+            blur: outputs([SHARPEN_BLUR, SHARPEN_BLUR_YUYV, SHARPEN_BLUR_RGB8], true)?,
+            picture: outputs([SHARPEN_IMAGE, SHARPEN_IMAGE_YUYV, SHARPEN_IMAGE_RGB8], true)?,
             taps,
             out: gpu.image(w, h, Fmt::Rgba16f)?,
             amount: LookParams::default().sharpen_amount,
@@ -62,8 +88,8 @@ impl Sharpen {
         self.amount = amount;
     }
 
-    /// The toe for `b` and the sharpen of `input` into `out`'s buffer, or the image `output` with None. `out` must be
-    /// of this size (`check_out`).
+    /// The toe for `b` and the sharpen of `input` into `out`'s buffer, or the image `output` with None; with
+    /// `composite`, composited over the background. `out` must be of this size (`check_out`).
     pub(crate) fn record<'a>(
         &'a self,
         cmd: &mut Cmd<'a>,
@@ -71,25 +97,35 @@ impl Sharpen {
         b: f32,
         sigma: f32,
         out: Option<&'a PackOut<'_>>,
+        composite: Option<&Composite<'a>>,
     ) {
         let thr = (1.5 * sigma as f64).max(1e-3) as f32;
-        let mut push = [0u32; PUSH_WORDS];
+        let mut push = [0u32; PUSH_WORDS + COMPOSITE_WORDS];
         push[..4].copy_from_slice(&[self.w, self.h, thr.to_bits(), self.amount.to_bits()]);
         for (p, k) in push[4..].iter_mut().zip(self.taps) {
             *p = k.to_bits();
         }
-        push[4 + RADIUS + 1..].copy_from_slice(&toe_push(b));
-        let (pipe, dst) = match out {
-            None => (&self.image, Res::Image(&self.out)),
-            Some(o @ PackOut::Yuyv(_)) => (&self.yuyv, Res::Buffer(o.buffer())),
-            Some(o @ PackOut::Rgb8(_)) => (&self.rgb8, Res::Buffer(o.buffer())),
+        push[4 + RADIUS + 1..PUSH_WORDS].copy_from_slice(&toe_push(b));
+        let kind = match composite.map(|c| &c.backdrop) {
+            None => &self.plain,
+            Some(Backdrop::Blurred(_)) => &self.blur,
+            Some(Backdrop::Picture(_)) => &self.picture,
         };
-        cmd.dispatch(
-            pipe,
-            &[Res::Image(input), dst],
-            push_u32(&push),
-            [self.w.div_ceil(TILE), self.h.div_ceil(TILE), 1],
-        );
+        let (pipe, dst) = match out {
+            None => (&kind.image, Res::Image(&self.out)),
+            Some(o @ PackOut::Yuyv(_)) => (&kind.yuyv, Res::Buffer(o.buffer())),
+            Some(o @ PackOut::Rgb8(_)) => (&kind.rgb8, Res::Buffer(o.buffer())),
+        };
+        let groups = [self.w.div_ceil(TILE), self.h.div_ceil(TILE), 1];
+        match composite {
+            None => cmd.dispatch(pipe, &[Res::Image(input), dst], push_u32(&push[..PUSH_WORDS]), groups),
+            Some(c) => {
+                push[PUSH_WORDS..].copy_from_slice(&c.push);
+                let (Backdrop::Blurred(backdrop) | Backdrop::Picture(backdrop)) = c.backdrop;
+                let res = [Res::Image(input), dst, Res::Image(c.coef), Res::Image(backdrop)];
+                cmd.dispatch(pipe, &res, push_u32(&push), groups);
+            }
+        }
     }
 
     /// `out` packs frames of this size.
@@ -108,7 +144,7 @@ impl Sharpen {
             self.check_out(o)?;
         }
         let mut cmd = gpu.begin()?;
-        self.record(&mut cmd, input, b, sigma, out);
+        self.record(&mut cmd, input, b, sigma, out, None);
         cmd.submit_wait()?;
         Ok(())
     }

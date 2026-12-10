@@ -1,0 +1,84 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// MaskState (bench/background.py SPEC 1): the person mask's state at the network's 512x320, one pass. `blend`: 0 no
+// new mask, 1 a new mask m and no state before (m alone), 2 a new mask blended into the state z with weight a. d is
+// this frame's flow at the texel centre in mask pixels (`warp`; without it d = 0, z' = the blend at the texel).
+// - A mask of an earlier frame (`late`): z'(x) = bilinear(T, x + d), T = the blend of z and m texel by texel, each of
+//   the four texels blended before the bilinear mix (T = z, m or z + a (m - z)).
+// - This frame's own mask: the state is warped first and the new mask blended in unwarped, z'(x) = m(x) (no state)
+//   or z_w(x) + a (m(x) - z_w(x)), z_w(x) = bilinear(z, x + d).
+
+#include "common.glsl"
+#include "background.glsl"
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0, r32f) uniform readonly image2D z;         // the state before this frame
+layout(binding = 1, r8) uniform readonly image2D mask;        // the new mask, alpha / 255
+layout(binding = 2, rg32f) uniform readonly image2D flow;     // 960x540, current -> previous, in its own pixels
+layout(binding = 3, r32f) uniform writeonly image2D dst;      // z'
+
+layout(push_constant) uniform P {
+    uint blend;
+    uint warp;
+    uint late;
+    float a;          // EMA_A
+    float to_flow_x;  // float32(960 / 512), float32(540 / 320): a mask texel centre in the flow's pixels
+    float to_flow_y;
+    float to_mask_x;  // float32(512 / 960), float32(320 / 540): a flow vector in mask pixels
+    float to_mask_y;
+} pc;
+
+float ema(float zq, float m) {
+    precise float t = zq + pc.a * (m - zq);
+    return t;
+}
+
+// T at texel q for `blend` (0: z alone).
+float blended(ivec2 q, uint blend) {
+    float zq = imageLoad(z, q).r;
+    if (blend == 0u) return zq;
+    float m = imageLoad(mask, q).r;
+    return blend == 1u ? m : ema(zq, m);
+}
+
+// bilinear(T, s) for `blend`, at the continuous texel position s.
+float sampled(vec2 s, ivec2 n, uint blend) {
+    int x0, x1, y0, y1;
+    float wx, wy;
+    bilin_axis(s.x, n.x, x0, x1, wx);
+    bilin_axis(s.y, n.y, y0, y1, wy);
+    float t00 = blended(ivec2(x0, y0), blend), t10 = blended(ivec2(x1, y0), blend);
+    float t01 = blended(ivec2(x0, y1), blend), t11 = blended(ivec2(x1, y1), blend);
+    return lerp1(lerp1(t00, t10, wx), lerp1(t01, t11, wx), wy);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 n = imageSize(dst);
+    if (p.x >= n.x || p.y >= n.y) return;
+    // x + d: the flow at the texel centre (bilinear in the flow's pixels), scaled to mask pixels
+    vec2 s = vec2(p);
+    if (pc.warp != 0u) {
+        ivec2 nf = imageSize(flow);
+        precise float fx = (float(p.x) + 0.5) * pc.to_flow_x - 0.5;
+        precise float fy = (float(p.y) + 0.5) * pc.to_flow_y - 0.5;
+        int x0, x1, y0, y1;
+        float wx, wy;
+        bilin_axis(fx, nf.x, x0, x1, wx);
+        bilin_axis(fy, nf.y, y0, y1, wy);
+        vec2 f = lerp2(lerp2(imageLoad(flow, ivec2(x0, y0)).rg, imageLoad(flow, ivec2(x1, y0)).rg, wx),
+                       lerp2(imageLoad(flow, ivec2(x0, y1)).rg, imageLoad(flow, ivec2(x1, y1)).rg, wx), wy);
+        precise float sx = float(p.x) + f.x * pc.to_mask_x;
+        precise float sy = float(p.y) + f.y * pc.to_mask_y;
+        s = vec2(sx, sy);
+    }
+    float v;
+    if (pc.late != 0u || pc.blend == 0u) {
+        v = pc.warp != 0u ? sampled(s, n, pc.blend) : blended(p, pc.blend);
+    } else {
+        float m = imageLoad(mask, p).r;
+        v = pc.blend == 1u ? m : ema(pc.warp != 0u ? sampled(s, n, 0u) : imageLoad(z, p).r, m);
+    }
+    imageStore(dst, p, vec4(v));
+}

@@ -1,5 +1,6 @@
 //! Vulkan post-chain for bench/chains.py `14_maf`: SVDLUT, highlight anchor, face-only lift of up to four faces,
-//! saturation, ShadowToe and AdaptiveSharpen.
+//! saturation, ShadowToe and AdaptiveSharpen; and the background stage (blur or replacement behind the person,
+//! bench/background.py).
 //!
 //! `PostChain` owns the CPU EMAs (the anchor exposure, the toe's black point and one face log gain per face slot) and
 //! processes a frame in three submissions:
@@ -8,7 +9,9 @@
 //! 2. SVDLUT, anchor, face lift (`exp(max over the faces of gain * mask)`) and saturation in one pass, which also
 //!    counts the toe's stride-8 luma histogram of its output.
 //! 3. ShadowToe (when active) and Sharpen in one pass, which also packs the frame for output (`run_packed`: YUYV or
-//!    rgb24 straight into the output converter's buffer, so no other pass or submission follows).
+//!    rgb24 straight into the output converter's buffer, so no other pass or submission follows). While a background
+//!    mode is on (`PostParams::background`), the `Compositor`'s passes run first in this submission and the last pass
+//!    composites the frame over the background; Off records none of it and the last pass is the plain one.
 //!
 //! The SVDLUT and the toe are pointwise, so they have no image of their own: the passes that read their output apply
 //! them to their input themselves, rounded to fp16 as those images held them, and the output is bit-identical to the
@@ -18,6 +21,7 @@
 //! Images are sRGB-encoded Rgba16f; the SVDLUT, fused tone and active toe clip, but the chain output does not.
 
 mod background;
+mod compositor;
 mod opencv;
 mod sharpen;
 mod svdlut;
@@ -30,6 +34,7 @@ mod shaders {
 }
 
 pub use background::{BLUR_STEPS, Background, Fill, MASK_H, MASK_W, Mask};
+pub use compositor::{BLUR_SIGMA, Compositor, CompositorTimings, EDGE_MAX_RADIUS, HOLD_NS, LO_H, LO_W};
 pub use sharpen::Sharpen;
 pub use svdlut::SvdlutApply;
 pub use toe::{LumaPercentile, ShadowToe, TOE_BLACK, TOE_PIVOT};
@@ -84,6 +89,25 @@ pub struct LookParams {
     /// Linear-light white-balance gains (r, g, b) applied after the face lift, before sRGB and saturation, with or
     /// without a face; (1, 1, 1) is bit-identical to no stage.
     pub warmth: [f32; 3],
+    /// The background matte's edge.
+    pub edge: Edge,
+}
+
+/// The background matte's edge (`look.toml` `edge`, Tighter -2 .. Softer 2): GuideAB's eps and box radius at 480x270
+/// (at most [`EDGE_MAX_RADIUS`]), and the final composite's alpha remap clamp((alpha - lo) k, 0, 1) (BlurDown keeps the
+/// alpha before it). The default is the SPEC's: eps 1e-3, radius 2, no remap (lo 0, k 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Edge {
+    pub eps: f32,
+    pub radius: u32,
+    pub lo: f32,
+    pub k: f32,
+}
+
+impl Default for Edge {
+    fn default() -> Edge {
+        Edge { eps: 1e-3, radius: 2, lo: 0.0, k: 1.0 }
+    }
 }
 
 impl Default for LookParams {
@@ -96,6 +120,7 @@ impl Default for LookParams {
             saturation: 1.2,
             sharpen_amount: 0.6,
             warmth: [1.0; 3],
+            edge: Edge::default(),
         }
     }
 }
@@ -143,7 +168,7 @@ impl FaceSlot {
 /// rg, rb, gb; exactly the tensors of `_transform` before its transpose, axes `[second][first]`. `faces` are the
 /// face slots in use (None: the slot is free and drops its gain; no face at all: the face gain is skipped but anchor
 /// and saturation still run); `sigma` is pre sigma_med and `scene_p95` the pre-chain's scene p95
-/// (`PreOut::scene_p95`), which fades the face lift in a very dark scene.
+/// (`PreOut::scene_p95`), which fades the face lift in a very dark scene. `background`: None is Off.
 pub struct PostParams<'a> {
     pub gtab: &'a [f32],
     pub ltab: &'a [f32],
@@ -151,6 +176,7 @@ pub struct PostParams<'a> {
     pub faces: [Option<FaceSlot>; FACE_SLOTS],
     pub sigma: f32,
     pub scene_p95: f32,
+    pub background: Option<Background<'a>>,
 }
 
 /// The chain's EMA'd face log gains (per face slot), exposure and black point. None = not initialized yet.
@@ -218,13 +244,16 @@ pub struct PostTimings {
     pub anchor_pct: f32,
     /// SVDLUT, anchor, face lift and saturation, and the toe's histogram: one pass.
     pub facetone: f32,
-    /// ShadowToe (when active) and Sharpen, one pass; with `run_packed`, the output packing too.
+    /// ShadowToe (when active) and Sharpen, one pass; with `run_packed`, the output packing too; with a background,
+    /// the composite too.
     pub sharpen: f32,
+    /// The background passes before it (all 0 while it is off).
+    pub background: CompositorTimings,
 }
 
 impl PostTimings {
     pub fn total(&self) -> f32 {
-        self.face_mask + self.face_stat + self.anchor_pct + self.facetone + self.sharpen
+        self.face_mask + self.face_stat + self.anchor_pct + self.facetone + self.sharpen + self.background.total()
     }
 }
 
@@ -234,6 +263,7 @@ pub struct PostChain {
     stats: SvdlutStats,
     facetone: FaceTone,
     sharpen: Sharpen,
+    compositor: Compositor,
     state: PostState,
     timings: PostTimings,
     face_median: [Option<f32>; FACE_SLOTS],
@@ -249,6 +279,7 @@ impl PostChain {
             stats: SvdlutStats::new(gpu, w, h)?,
             facetone: FaceTone::new(gpu, w, h)?,
             sharpen: Sharpen::new(gpu, w, h)?,
+            compositor: Compositor::new(gpu)?,
             state: PostState::default(),
             timings: PostTimings::default(),
             face_median: [None; FACE_SLOTS],
@@ -257,14 +288,16 @@ impl PostChain {
         })
     }
 
-    /// Back to the initial state: the next frame initializes the EMAs.
+    /// Back to the initial state: the next frame initializes the EMAs and has no mask state.
     pub fn reset(&mut self) {
         self.state = PostState::default();
+        self.compositor.reset();
     }
 
     /// Switch to `look` from the next `run`. Allocation-free; the EMAs keep their values and ramp to the new
-    /// targets (anchor and face over ~0.3 s), while saturation, warmth and sharpen amount apply at once.
+    /// targets (anchor and face over ~0.3 s), while saturation, warmth, sharpen amount and the edge apply at once.
     pub fn set_look(&mut self, look: &LookParams) {
+        assert!(look.edge.radius <= EDGE_MAX_RADIUS, "edge radius {} above {EDGE_MAX_RADIUS}", look.edge.radius);
         self.look = *look;
         self.facetone.set_saturation(look.saturation);
         self.facetone.set_warmth(look.warmth);
@@ -293,6 +326,14 @@ impl PostChain {
         check_size(input, WIDTH, HEIGHT)?;
         self.tables.set(p.gtab, p.ltab, p.bias)?;
         self.timings = PostTimings::default();
+        // The background's CPU half (fallible: the hand-off's checks, the images at its mode change).
+        let plan = match &p.background {
+            Some(bg) => Some(self.compositor.plan(gpu, bg)?),
+            None => {
+                self.compositor.release();
+                None
+            }
+        };
         // The slots: a mask per face whose box changed it (the one fallible CPU step, before any state moves)...
         let mut masks = [None; FACE_SLOTS];
         for (i, face) in p.faces.iter().enumerate() {
@@ -361,10 +402,15 @@ impl PostChain {
 
         let mut cmd = gpu.begin()?;
         cmd.timestamp("start");
-        self.sharpen.record(&mut cmd, toned, b, p.sigma, out);
+        let composite = match (&p.background, plan) {
+            (Some(bg), Some(plan)) => Some(self.compositor.record(&mut cmd, toned, b, &self.look.edge, bg, plan)),
+            _ => None,
+        };
+        self.sharpen.record(&mut cmd, toned, b, p.sigma, out, composite.as_ref());
         cmd.timestamp("sharpen");
         let t = cmd.submit_wait()?;
-        self.timings.sharpen = t[1].1 - t[0].1;
+        self.timings.background = CompositorTimings::read(&t);
+        self.timings.sharpen = t[t.len() - 1].1 - t[t.len() - 2].1;
         Ok(())
     }
 
@@ -374,6 +420,11 @@ impl PostChain {
 
     pub fn set_state(&mut self, s: PostState) {
         self.state = s;
+    }
+
+    /// The background stage: whether the last frame had a mask state, its intermediates.
+    pub fn compositor(&self) -> &Compositor {
+        &self.compositor
     }
 
     /// GPU time per stage of the last `run`.

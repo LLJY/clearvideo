@@ -10,6 +10,7 @@
 //! denoise = 0
 //! background = "off"         # "off" | "blur" | "image"
 //! blur = 0                   # blur strength step -2..2 (Light .. Strong), for "blur" and the image fallback
+//! edge = 0                   # the person's edge step -2..2 (Tighter .. Softer), for "blur" and "image"
 //! background_image = ""      # absolute path of a .cvbg file, for "image"
 //! segmentation = "full"      # "full" = 30 Hz, "light" = 15 Hz
 //! ```
@@ -22,7 +23,7 @@
 use crate::config::xdg_dir;
 use anyhow::{Context, Result, ensure};
 use cv_gpu::{Fmt, Gpu, Image, Mem};
-use cv_post::{LookParams, srgb_to_linear};
+use cv_post::{Edge, LookParams, srgb_to_linear};
 use cv_pre::DenoiseParams;
 use half::f16;
 use serde::{Deserialize, Deserializer, de::Error};
@@ -50,6 +51,11 @@ const DENOISE_A_MAX: [f32; 5] = [0.70, 0.78, 0.85, 0.90, 0.93];
 const DENOISE_EPS_K: [f32; 5] = [2.0, 2.5, 3.0, 3.5, 4.0];
 /// Luma guided-filter blend base b (beta = min(1, b + 0.4 (1 - w / a_max))) by `denoise` step.
 const DENOISE_BLEND: [f32; 5] = [0.25, 0.35, 0.45, 0.55, 0.60];
+/// The background matte's edge by `edge` step (Tighter .. Softer; bench/chains.py `LOOK["edge"]`): GuideAB's eps and
+/// box radius at 480x270, and the composite's alpha remap clamp((alpha - lo) / (hi - lo), 0, 1) as (lo, hi). Step 0 is
+/// the SPEC's guided filter without a remap.
+const EDGE: [(f32, u32, f64, f64); 5] =
+    [(1e-3, 2, 0.40, 0.90), (1e-3, 2, 0.25, 0.85), (1e-3, 2, 0.0, 1.0), (4e-3, 3, 0.0, 1.0), (1.6e-2, 4, 0.0, 1.0)];
 /// chains.LUMA (BT.709, float32 as the prototype holds it).
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
@@ -131,6 +137,9 @@ pub struct Look {
     /// Blur strength: Light (-2) .. Strong (2).
     #[serde(deserialize_with = "step")]
     pub blur: i8,
+    /// The person's edge: Tighter (-2) .. Softer (2).
+    #[serde(deserialize_with = "step")]
+    pub edge: i8,
     /// The `.cvbg` picture of `background = "image"`: an absolute path, or empty (none).
     #[serde(deserialize_with = "picture")]
     pub background_image: PathBuf,
@@ -171,6 +180,12 @@ fn warmth_gains(step: i8) -> [f32; 3] {
     [(r / norm) as f32, (1.0 / norm) as f32, (b / norm) as f32]
 }
 
+/// The matte's edge of an `edge` step: the remap's k = 1 / (hi - lo) in f64, stored f32 (1 at step 0, exactly).
+fn edge(step: i8) -> Edge {
+    let (eps, radius, lo, hi) = at(&EDGE, step);
+    Edge { eps, radius, lo: lo as f32, k: (1.0 / (hi - lo)) as f32 }
+}
+
 impl Look {
     /// `$XDG_CONFIG_HOME/clearvideo/look.toml`, else `~/.config/clearvideo/look.toml`.
     pub fn default_path() -> Option<PathBuf> {
@@ -207,6 +222,7 @@ impl Look {
             saturation: at(&COLOR, self.color),
             sharpen_amount: at(&SHARPNESS, self.sharpness),
             warmth: warmth_gains(self.warmth),
+            edge: edge(self.edge),
         }
     }
 
@@ -224,7 +240,7 @@ impl fmt::Display for Look {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "room {} face {} color {} sharpness {} warmth {} denoise {} background {} blur {} segmentation {}",
+            "room {} face {} color {} sharpness {} warmth {} denoise {} background {} blur {} edge {} segmentation {}",
             self.room,
             self.face,
             self.color,
@@ -233,6 +249,7 @@ impl fmt::Display for Look {
             self.denoise,
             self.background.name(),
             self.blur,
+            self.edge,
             self.segmentation.name()
         )?;
         if !self.background_image.as_os_str().is_empty() {
@@ -329,7 +346,7 @@ mod tests {
     #[test]
     fn a_full_file_parses() {
         let text = "# Written by clearvideo-tray.\nroom = -2\nface = 1\ncolor = 2\nsharpness = -1\nwarmth = 2\n\
-                    denoise = -1\nbackground = \"image\"\nblur = 2\n\
+                    denoise = -1\nbackground = \"image\"\nblur = 2\nedge = -1\n\
                     background_image = \"/home/u/.local/share/clearvideo/backgrounds/0123456789abcdef.cvbg\"\n\
                     segmentation = \"light\"\n";
         let l = parse(text).unwrap();
@@ -342,6 +359,7 @@ mod tests {
             denoise: -1,
             background: BackgroundMode::Image,
             blur: 2,
+            edge: -1,
             background_image: "/home/u/.local/share/clearvideo/backgrounds/0123456789abcdef.cvbg".into(),
             segmentation: Segmentation::Light,
         };
@@ -379,10 +397,16 @@ mod tests {
         for text in ["background = \"Blur\"\n", "background = 1\n", "background = \"\"\n", "segmentation = true\n"] {
             assert!(parse(text).is_err(), "{text} parsed");
         }
-        for text in ["blur = 3\n", "blur = -3\n"] {
+        for text in ["blur = 3\n", "blur = -3\n", "edge = 3\n", "edge = -3\n"] {
             assert!(err(text).contains("outside -2..2"), "{text}: {}", err(text));
         }
-        for text in ["blur = 1.0\n", "blur = \"1\"\n", "background_image = 7\n", "background_image = [\"/a\"]\n"] {
+        for text in [
+            "blur = 1.0\n",
+            "blur = \"1\"\n",
+            "edge = 0.5\n",
+            "background_image = 7\n",
+            "background_image = [\"/a\"]\n",
+        ] {
             assert!(parse(text).is_err(), "{text} parsed");
         }
     }
@@ -483,23 +507,43 @@ mod tests {
     }
 
     #[test]
+    fn edge_steps_map_to_the_contract_table() {
+        let e = |edge| Look { edge, ..Look::default() }.params().edge;
+        assert_eq!(e(0), Edge::default(), "step 0 is the SPEC's guided filter without a remap");
+        let table: Vec<(f32, u32, f32, f32)> = (-2..=2).map(|s| (e(s).eps, e(s).radius, e(s).lo, e(s).k)).collect();
+        let k_tight = (1.0 / (0.85 - 0.25)) as f32;
+        let want = [
+            (1e-3, 2, 0.40, 2.0),
+            (1e-3, 2, 0.25, k_tight),
+            (1e-3, 2, 0.0, 1.0),
+            (4e-3, 3, 0.0, 1.0),
+            (1.6e-2, 4, 0.0, 1.0),
+        ];
+        assert_eq!(table, want);
+        // The edge moves nothing else of the look.
+        let other = |edge| LookParams { edge: Edge::default(), ..Look { edge, ..Look::default() }.params() };
+        assert!((-2..=2).all(|edge| other(edge) == LookParams::default()));
+    }
+
+    #[test]
     fn the_log_line_lists_every_setting() {
         let l = Look { room: -2, face: 1, color: 2, sharpness: -1, warmth: 2, denoise: -1, ..Look::default() };
         assert_eq!(
             l.to_string(),
-            "room -2 face 1 color 2 sharpness -1 warmth 2 denoise -1 background off blur 0 segmentation full"
+            "room -2 face 1 color 2 sharpness -1 warmth 2 denoise -1 background off blur 0 edge 0 segmentation full"
         );
         let bg = Look {
             background: BackgroundMode::Image,
             blur: -1,
+            edge: 2,
             background_image: "/b/c.cvbg".into(),
             segmentation: Segmentation::Light,
             ..Look::default()
         };
         assert_eq!(
             bg.to_string(),
-            "room 0 face 0 color 0 sharpness 0 warmth 0 denoise 0 background image blur -1 segmentation light image \
-             /b/c.cvbg"
+            "room 0 face 0 color 0 sharpness 0 warmth 0 denoise 0 background image blur -1 edge 2 segmentation light \
+             image /b/c.cvbg"
         );
     }
 

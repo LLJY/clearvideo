@@ -109,9 +109,14 @@ pub struct BackgroundScalars {
     /// is invalid).
     pub fill: BackgroundMode,
     pub blur: i8,
+    /// The person's edge step of the look.
+    pub edge: i8,
     pub segmentation: Segmentation,
     /// The mask the frame was given: its source frame and age; None = no mask, the whole frame was background.
     pub mask: Option<(u64, u64)>,
+    /// The post-chain composited the frame over the background with a mask state (false: the whole frame was
+    /// background: no mask yet, or the newest one older than `cv_post::HOLD_NS`).
+    pub matte: bool,
 }
 
 /// The scalar state after the last frame (enhance only).
@@ -319,7 +324,7 @@ impl Pipeline {
             post,
             look: *e.post.look(),
             npu_ok: e.backbone_ms.is_some(),
-            background: e.background,
+            background: e.background.map(|b| BackgroundScalars { matte: e.post.compositor().has_matte(), ..b }),
         })
     }
 
@@ -423,7 +428,7 @@ impl Enhance {
     /// The background part of a look change.
     fn set_background(&mut self, look: &Look) {
         let bg = &mut self.bg;
-        (bg.mode, bg.blur, bg.rate) = (look.background, look.blur, look.segmentation);
+        (bg.mode, bg.blur, bg.edge, bg.rate) = (look.background, look.blur, look.edge, look.segmentation);
         match bg.mode {
             BackgroundMode::Off => {
                 bg.picture = None;
@@ -523,15 +528,17 @@ impl Enhance {
             self.npu.start_seg(frame);
             self.seg_pending = true;
         }
-        let background = handoff(&self.bg, &self.masks, frame, pre.flow);
+        let background = handoff(&self.bg, &self.masks, frame, ts_ns, pre.flow);
         self.background = background.as_ref().map(|b| BackgroundScalars {
             fill: match b.fill {
                 Fill::Blur => BackgroundMode::Blur,
                 Fill::Image(_) => BackgroundMode::Image,
             },
             blur: b.blur,
+            edge: self.bg.edge,
             segmentation: self.bg.rate,
             mask: b.mask.map(|m| (m.frame, m.age)),
+            matte: false,
         });
         self.sigma = pre.sigma;
         self.scene_p95 = pre.scene_p95;
@@ -539,13 +546,19 @@ impl Enhance {
         let faces = self.face.post_faces();
         self.face.advance();
         let (gtab, ltab, bias) = self.svdlut.tables();
-        let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95 };
+        let params = PostParams { gtab, ltab, bias, faces, sigma: pre.sigma, scene_p95: pre.scene_p95, background };
         self.post.run_packed(gpu, pre.image, &params, out)
     }
 }
 
-/// The post-chain's background hand-off for frame `frame` (None: off).
-fn handoff<'a>(bg: &'a BgState, masks: &'a Masks, frame: u64, flow: Option<&'a Image>) -> Option<Background<'a>> {
+/// The post-chain's background hand-off for frame `frame` at source time `ts_ns` (None: off).
+fn handoff<'a>(
+    bg: &'a BgState,
+    masks: &'a Masks,
+    frame: u64,
+    ts_ns: u64,
+    flow: Option<&'a Image>,
+) -> Option<Background<'a>> {
     if bg.mode == BackgroundMode::Off {
         return None;
     }
@@ -554,7 +567,7 @@ fn handoff<'a>(bg: &'a BgState, masks: &'a Masks, frame: u64, flow: Option<&'a I
         _ => Fill::Blur,
     };
     let (mask, previous) = masks.latest(frame);
-    Some(Background { fill, blur: bg.blur, mask, previous, flow, frame })
+    Some(Background { fill, blur: bg.blur, mask, previous, flow, frame, ts_ns })
 }
 
 /// The background settings in force and image mode's picture.
@@ -562,6 +575,8 @@ fn handoff<'a>(bg: &'a BgState, masks: &'a Masks, frame: u64, flow: Option<&'a I
 struct BgState {
     mode: BackgroundMode,
     blur: i8,
+    /// The look's edge step (the post-chain has its parameters through `LookParams::edge`).
+    edge: i8,
     rate: Segmentation,
     /// Image mode's picture and its path, once loaded.
     picture: Option<(PathBuf, Image)>,

@@ -146,6 +146,7 @@ fn chain_matches_golden() {
                 faces: one_face(faces[f]),
                 sigma: sigma[f] as f32,
                 scene_p95: scene[f] as f32,
+                background: None,
             };
             let out = chain.run(&gpu, &input, &p).unwrap();
             let db = psnr(&download_rgb(&gpu, out).unwrap(), &g.spatial(f, "final"));
@@ -255,7 +256,15 @@ fn multiface_windows_match_golden() {
             let (gtab, ltab, bias) = tables.frame(f);
             let input = upload_rgb(&gpu, &g.spatial(f, "pre"), WIDTH, HEIGHT).unwrap();
             let faces = m.slots(f);
-            let p = PostParams { gtab, ltab, bias, faces, sigma: sigma[f] as f32, scene_p95: scene[f] as f32 };
+            let p = PostParams {
+                gtab,
+                ltab,
+                bias,
+                faces,
+                sigma: sigma[f] as f32,
+                scene_p95: scene[f] as f32,
+                background: None,
+            };
             let out = chain.run(&gpu, &input, &p).unwrap();
             let db = psnr(&download_rgb(&gpu, out).unwrap(), &g.spatial(f, "final"));
             assert!(db >= 40.0, "{take} f{f}: the output is {db:.2} dB from the golden final");

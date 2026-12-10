@@ -1,0 +1,8 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// ShadowToe + Sharpen composited over the blurred frame (sharpen.glsl, BG_BLUR) writing rgb24 words into Rgb8Out's
+// buffer (offline output).
+
+#define OUT_RGB8
+#define BG_BLUR
+#include "sharpen.glsl"

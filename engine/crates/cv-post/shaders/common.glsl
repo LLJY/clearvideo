@@ -2,6 +2,11 @@
 
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);   // chains.LUMA (BT.709)
 
+// BT.601 luma in OpenCV's float order (cv2 YCrCb's Y: the sharpen's luma, and background.py `luma`).
+float luma601(vec3 c) {
+    return c.r * 0.299 + c.g * 0.587 + c.b * 0.114;
+}
+
 // Log-binned histogram of FaceStat and LumaPercentile; src/hist.rs inverts it. HIST_PER_OCTAVE bins per octave
 // from 2^HIST_MIN_LOG2 up to 1: smaller values (and 0) land in bin 0, values >= 1 in the last bin.
 const uint HIST_BINS = 8192u;
