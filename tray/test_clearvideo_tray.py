@@ -717,6 +717,7 @@ class BackgroundLookTest(TempDirCase):
         for line, active, written in [
             (None, "inactive", Look(room=1)),
             (None, "active", Look(room=1)),
+            ("available", "failed", Look(room=1)),  # the last line of a fatal exit
             ("unavailable no segmentation in this NPU build", "active", Look(room=1)),
             ("available", "active", picture),
         ]:
@@ -817,7 +818,8 @@ class BackgroundStatusTest(TempDirCase):
             (None, "failed", (False, "engine not running")),
             (None, None, (False, "engine not running")),  # systemd not read yet, or gone
             ("available", "active", (True, "")),
-            ("available", "failed", (True, "")),  # left by a fatal exit: what the last engine could do
+            ("available", "failed", (False, "engine not running")),  # the last line of a fatal exit is not trusted
+            ("error NPU reset", "activating", (False, "engine starting")),
             ("unavailable no segmentation in this NPU build", "active", (False, "no segmentation in this NPU build")),
             ("unavailable", "active", (False, "not supported by this engine")),
             ("error NPU reset, retrying", "active", (True, "NPU reset, retrying")),
@@ -850,7 +852,7 @@ class BackgroundStatusTest(TempDirCase):
         ]
         for line, converting, expected in cases:
             with self.subTest(line=line, converting=converting):
-                status = tray.parse_background_status(line, "inactive")
+                status = tray.parse_background_status(line, "inactive" if line is None else "active")
                 self.assertEqual(tray.background_menu(status, converting), expected)
         long = tray.background_menu(tray.BackgroundStatus(True), "x" * 200).choose
         self.assertLessEqual(len(long), len("Converting …") + tray.RECENT_LABEL_MAX)
@@ -1147,6 +1149,58 @@ class ConverterTest(ConvertCase):
                     grey = 255 if params and point == "corner" else grey
                     self.assert_colour(out, point, (grey, grey, grey), 0)
 
+    def test_a_deep_grey_colour_key_does_not_come_back_after_flattening(self):
+        """A 16-bit grey PNG keyed at 255: the keyed half turns white, and neither it nor the picture's own white half
+        may become transparent again in the background or in its thumbnail."""
+        w, h = 160, 90
+        samples = [255 if x < w // 2 else 65535 for _ in range(h) for x in range(w)]
+        im = Image.frombytes("I;16", (w, h), b"".join(v.to_bytes(2, "little") for v in samples))
+        path = cvbg.convert(self.save(im, "keyed.png", transparency=255), self.out)
+        self.assertEqual(Image.frombytes("RGBA", (1920, 1080), path.read_bytes()[16:]).getextrema(), ((255, 255),) * 4)
+        with Image.open(cvbg.thumbnail_path(path)) as thumb:
+            self.assertNotIn("transparency", thumb.info)
+            self.assertEqual(thumb.convert("RGBA").getextrema(), ((255, 255),) * 4)
+
+    @unittest.skipUnless(features.check("webp"), "Pillow without WebP")
+    def test_webp_canvas_is_checked_before_libwebp_allocates_it(self):
+        """libwebp allocates the whole canvas as Pillow opens a WebP file, and Pillow refuses there only above twice
+        its limit: the converter reads the canvas size from the header first, for each kind of WebP."""
+        from PIL import WebPImagePlugin
+
+        im = card().convert("RGB")  # 160 x 90 = 14,400 pixels
+        sources = [
+            (b"VP8 ", self.save(im, "lossy.webp")),
+            (b"VP8L", self.save(im, "lossless.webp", lossless=True)),
+            (b"VP8X", self.save(card(corner=(0, 0, 0, 0)), "alpha.webp")),
+            (b"VP8X", self.save(im, "animated.webp", save_all=True, append_images=[im.rotate(180)], duration=100)),
+        ]
+        for kind, src in sources:
+            with (
+                self.subTest(src.name),
+                mock.patch.object(cvbg, "MAX_PIXELS", 14_399),
+                mock.patch.object(Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS),
+                mock.patch.object(WebPImagePlugin._webp, "WebPAnimDecoder", side_effect=AssertionError("allocated")),
+            ):
+                with self.assertRaisesRegex(cvbg.ConvertError, "larger than"):
+                    cvbg.convert(src, self.out)
+                data = src.read_bytes()
+                self.assertEqual((data[12:16], cvbg.webp_size(data)), (kind, (160, 90)))
+
+    def test_the_converter_process_caps_its_own_memory(self):
+        """Pillow decodes inside the converter, so its command line caps its own address space: a picture that needs
+        more fails with a message, and converts under the real cap. Flattening this 48 MP RGBA takes about 0.9 GB."""
+        src = self.save(Image.new("RGBA", (8000, 6000), (10, 200, 30, 128)), "large.png")
+
+        def run(setup):
+            code = f"import sys; sys.path.insert(0, {str(Path(cvbg.__file__).parent)!r}); import cvbg; {setup}"
+            code += f"sys.exit(cvbg.main([{str(src)!r}]))"
+            env = {**os.environ, "XDG_DATA_HOME": str(self.dir / "data")}
+            return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
+
+        r = run("cvbg.CONVERTER_MEMORY = 512 << 20; ")
+        self.assertEqual((r.returncode, r.stderr), (1, "large.png: converting it needs more than 0.5 GiB of memory\n"))
+        self.assertEqual(run("").returncode, 0)
+
     def test_too_many_pixels_are_refused_from_the_header(self):
         """Above MAX_PIXELS a picture is refused before anything decodes it: Pillow loads no pixels, and of the
         external decoders only the program that reads sizes runs. A HEIF file counts all its top-level images (heif-dec
@@ -1385,7 +1439,8 @@ class ExternalDecoderTest(ConvertCase):
         """A lossless noise picture: djxl writes a 196 KB PNG of it and needs over 100 MB of address space."""
         noise = Image.merge("RGB", [Image.effect_noise((256, 256), 64)] * 3)
         jxl = self.dir / "noise.jxl"
-        subprocess.run(["cjxl", "-d", "0", str(self.save(noise, "noise.png")), str(jxl)], check=True, capture_output=True)
+        png = self.save(noise, "noise.png")
+        subprocess.run(["cjxl", "-d", "0", str(png), str(jxl)], check=True, capture_output=True)
         self.convert(jxl)  # within the real limits
         for limit, value in (("DECODER_FILE_SIZE", 64 << 10), ("DECODER_MEMORY", 64 << 20)):
             with self.subTest(limit), mock.patch.object(cvbg, limit, value):

@@ -16,8 +16,9 @@ holds the source's file name (the tray's list of recent backgrounds). The same s
 the directory keeps the RECENT_LIMIT most recently used.
 
 A picture of more than MAX_PIXELS is refused from its header, before anything decodes it. The external decoders run
-within one deadline per picture and with limits on their memory and on the files they write. An SVG is rendered
-from its own bytes alone, so it cannot pull in the files beside it or anything from the network.
+within one deadline per picture and with limits on their memory and on the files they write; the command line caps
+its own memory too (Pillow decodes in it). An SVG is rendered from its own bytes alone, so it cannot pull in the
+files beside it or anything from the network.
 
 The tray runs this file as a separate process, so a decoder's memory, crash or hang never reaches the tray:
 
@@ -58,6 +59,9 @@ MAX_SOURCE_BYTES = 512 << 20
 MAX_PIXELS = 120_000_000
 DECODER_TIMEOUT = 120  # seconds all the external decoder runs of one picture may take together
 DECODER_MEMORY = 3 << 30  # address space of one decoder process (RLIMIT_AS)
+# Address space of the converter process itself (its soft RLIMIT_AS), where Pillow decodes: the hungriest picture, a
+# 120 MP 16-bit grey PNG with a colour key, needs 2.2 GiB; a 120 MP 16-bit RGBA PNG 2.0 GiB.
+CONVERTER_MEMORY = 4 << 30
 DECODER_FILE_SIZE = MAX_PIXELS * 8 + (64 << 20)  # one file a decoder writes (RLIMIT_FSIZE): a 16-bit RGBA PNG
 DJXL_THREADS = 8  # djxl's address space grows with its threads: at MAX_PIXELS 2.6 GB with 24, 1.4 GB with 8, as fast
 
@@ -226,6 +230,21 @@ def sniff(data: bytes) -> str | None:
     text = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
     if text.startswith((b"<?xml", b"<svg", b"<!--", b"<!doctype svg")) and b"<svg" in text:
         return "SVG"
+    return None
+
+
+def webp_size(data: bytes) -> tuple[int, int] | None:
+    """The canvas size in a WebP file's header (its first chunk: VP8 lossy, VP8L lossless or VP8X extended), None
+    without one."""
+    kind = data[12:16]
+    if kind == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+        w, h = struct.unpack_from("<HH", data, 26)
+        return w & 0x3FFF, h & 0x3FFF  # the top 2 bits are an upscaling hint
+    if kind == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+        bits = int.from_bytes(data[21:25], "little")
+        return (bits & 0x3FFF) + 1, (bits >> 14 & 0x3FFF) + 1
+    if kind == b"VP8X" and len(data) >= 30:
+        return int.from_bytes(data[24:27], "little") + 1, int.from_bytes(data[27:30], "little") + 1
     return None
 
 
@@ -435,6 +454,8 @@ def _check_pixels(pixels: float) -> None:
 def _pillow(data: bytes, codec: Codec):
     from PIL import ExifTags, Image
 
+    if "WEBP" in codec.pillow and (size := webp_size(data)):
+        _check_pixels(size[0] * size[1])  # libwebp allocates the canvas as Pillow opens the file, before Pillow checks
     im = Image.open(io.BytesIO(data), formats=codec.pillow)  # the header only; it refuses more than MAX_PIXELS
     if im.format in ("JPEG", "MPO"):
         # Decode at 1/2, 1/4 or 1/8 scale when that still covers the output: a 48 MP photo then costs 3 MP.
@@ -447,6 +468,11 @@ def _pillow(data: bytes, codec: Codec):
     return im
 
 
+def _within(value: int, limit: int) -> int:
+    """`value`, or the resource limit `limit` if that is lower."""
+    return value if limit == resource.RLIM_INFINITY else min(value, limit)
+
+
 def _limit_decoder() -> None:
     """A decoder's preexec_fn: caps its address space (an allocation beyond it fails) and each file it writes (beyond
     it, SIGXFSZ), and turns off core dumps. A lower hard limit the converter inherited stays."""
@@ -455,8 +481,7 @@ def _limit_decoder() -> None:
         (resource.RLIMIT_FSIZE, DECODER_FILE_SIZE),
         (resource.RLIMIT_CORE, 0),
     ):
-        hard = resource.getrlimit(res)[1]
-        value = value if hard == resource.RLIM_INFINITY else min(value, hard)
+        value = _within(value, resource.getrlimit(res)[1])
         resource.setrlimit(res, (value, value))
 
 
@@ -548,7 +573,7 @@ def decode(src: Path, data: bytes, key: str) -> Decoded:
                 im = EXTERNAL[key](src, data, codec, Path(tmp), deadline)
         else:
             im = _pillow(data, codec)
-    except ConvertError:
+    except (ConvertError, MemoryError):
         raise
     except (Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise _too_large() from None
@@ -579,6 +604,7 @@ def _grey8(im):
     deep = im if im.mode in ("I", "F") else im.convert("I")  # point() maps these two only
     scale = 255 if im.mode == "F" else 1 / 257
     out = deep.point(lambda v: v * scale + 0.5).convert("L")
+    out.info.pop("transparency", None)  # composited below: kept, a key of 255 would turn the white transparent again
     if "transparency" in im.info:
         key = im.info["transparency"]
         out.paste(255, mask=ImageMath.lambda_eval(lambda a: a["equal"](a["im"], key) * 255, im=deep).convert("L"))
@@ -637,8 +663,9 @@ def render(decoded: Decoded):
     """The 1920x1080 sRGB RGB image of a decoded picture."""
     from PIL import ImageOps
 
-    im = decoded.image if decoded.upright else ImageOps.exif_transpose(decoded.image)
-    return to_srgb(cover(flatten(im)), decoded.profile)
+    if not decoded.upright:
+        ImageOps.exif_transpose(decoded.image, in_place=True)  # without a copy of an upright picture
+    return to_srgb(cover(flatten(decoded.image)), decoded.profile)
 
 
 def convert(src: Path, directory: Path | None = None) -> Path:
@@ -695,11 +722,17 @@ def main(argv=None) -> int:
     if not args.images:
         ap.error("no image given")
     failed = False
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)  # Pillow decodes here; each decoder sets its own limit
+    resource.setrlimit(resource.RLIMIT_AS, (_within(CONVERTER_MEMORY, soft), hard))
     for src in args.images:
         try:
             print(convert(src), flush=True)
         except ConvertError as e:
             print(f"{src.name}: {e}", file=sys.stderr)
+            failed = True
+        except MemoryError:
+            gib = CONVERTER_MEMORY / (1 << 30)
+            print(f"{src.name}: converting it needs more than {gib:g} GiB of memory", file=sys.stderr)
             failed = True
     return 1 if failed else 0
 

@@ -164,8 +164,8 @@ on the NPU finds you in each frame; like everything else, it stays on the machin
 - While Blur or Image is on, your room is never shown. Until ClearVideo has found you (as the camera starts, or while
   the NPU recovers from an error), the whole frame counts as background.
 - Background needs an NPU build that includes segmentation (`./build-npu.sh` of this version). If the running engine
-  cannot do it, the menu says why and greys out everything but Off. The same happens while ClearVideo is not running,
-  and with an engine older than the tray, which would reject the background settings.
+  cannot do it, the menu says why and greys out everything but Off. The same happens while ClearVideo is stopped,
+  starting or failed, and with an engine older than the tray, which would reject the background settings.
 
 **Pictures.** *Choose image…* reads JPEG, PNG, WebP, AVIF, HEIC/HEIF (iPhone photos), GIF (the first frame), BMP,
 TIFF, JPEG XL and SVG. The tray turns the picture upright (its EXIF orientation), converts its colours to sRGB (phone
