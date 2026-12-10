@@ -2,11 +2,12 @@
 """ClearVideo tray: status, on/off, the live look tunables and the background of the ClearVideo engine.
 
 The tray owns $XDG_CONFIG_HOME/clearvideo/look.toml (five steps from -2 to 2 per tunable, plus the background: off,
-blur or image, its blur strength, its picture and the segmentation rate). A change is written atomically and the
-engine's main process gets SIGHUP (`systemctl --user kill`), so the new look applies without a restart. The status
-comes from the unit's state (systemd's D-Bus signals) plus the engine's files in $XDG_RUNTIME_DIR/clearvideo/
-(`state`, and `background` where the engine says whether it can blur or replace the background), through an inotify
-directory monitor. Nothing polls: everything is read once at start and then updated only by events.
+blur or image, its blur strength, the edge around the person, its picture and the segmentation rate). A change is
+written atomically and the engine's main process gets SIGHUP (`systemctl --user kill`), so the new look applies
+without a restart. The status comes from the unit's state (systemd's D-Bus signals) plus the engine's files in
+$XDG_RUNTIME_DIR/clearvideo/ (`state`, and `background` where the engine says whether it can blur or replace the
+background), through an inotify directory monitor. Nothing polls: everything is read once at start and then updated
+only by events.
 
 Background pictures are converted to the engine's .cvbg by cvbg.py (beside this script), in its own process.
 
@@ -71,7 +72,9 @@ UNIT_IFACE = "org.freedesktop.systemd1.Unit"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
 LOOK_HEADER = "# Written by clearvideo-tray. Each value is a step from -2 to 2; 0 is the tuned default.\n"
-BACKGROUND_HEADER = "# Background: off, blur or image; blur is a step; segmentation full (30 fps) or light (15 fps).\n"
+BACKGROUND_HEADER = (
+    "# Background: off, blur or image; blur and edge are steps; segmentation full (30 fps) or light (15 fps).\n"
+)
 
 # (look.toml key, submenu title, labels for steps -2..2)
 CONTROLS = (
@@ -86,8 +89,9 @@ CONTROLS = (
 # The background (look.toml keys background, blur, background_image, segmentation).
 BACKGROUND_MODES = (("off", "Off"), ("blur", "Blur"), ("image", "Image"))
 BLUR_LABELS = ("Lightest", "Light", "Default", "Strong", "Strongest")  # blur = -2..2
+EDGE_LABELS = ("Tighter", "Tight", "Default", "Soft", "Softer")  # edge = -2..2: the person's edge in Blur and Image
 SEGMENTATION = (("full", "Full (30 fps)"), ("light", "Light (15 fps, less power)"))
-BACKGROUND_KEYS = ("background", "blur", "background_image", "segmentation")
+BACKGROUND_KEYS = ("background", "blur", "edge", "background_image", "segmentation")
 CHOICES = {"background": tuple(v for v, _ in BACKGROUND_MODES), "segmentation": tuple(v for v, _ in SEGMENTATION)}
 RECENT_LABEL_MAX = 40
 
@@ -114,6 +118,7 @@ class Look(NamedTuple):
     denoise: int = 0
     background: str = "off"
     blur: int = 0
+    edge: int = 0
     background_image: str = ""  # an absolute path to a .cvbg, or empty
     segmentation: str = "full"
 
@@ -432,7 +437,7 @@ def parse_background_status(line: str | None) -> BackgroundStatus:
 class BackgroundMenu(NamedTuple):
     note: str  # an insensitive first line; "" hides it
     modes: dict[str, bool]  # mode -> its radio item is sensitive
-    options: bool  # Blur strength and Quality are sensitive
+    options: bool  # Blur strength, Edge and Quality are sensitive
     pictures: bool  # "Choose image…" and the recent pictures are sensitive
     choose: str  # the label of "Choose image…"
 
@@ -802,8 +807,8 @@ class ClearVideoTray:
         self.menu = m
 
     def _build_background_menu(self, m: Gtk.Menu):
-        """A note when the engine cannot do it, the mode, blur strength and quality, then "Choose image…" and the
-        recent pictures."""
+        """A note when the engine cannot do it, the mode, blur strength, edge and quality, then "Choose image…" and
+        the recent pictures."""
         sub = self._submenu(m, "Background").get_submenu()
         self._mi_bg_note = Gtk.MenuItem(label="")
         self._mi_bg_note.set_sensitive(False)
@@ -813,6 +818,8 @@ class ClearVideoTray:
         sub.append(Gtk.SeparatorMenuItem())
         self._mi_strength = self._submenu(sub, "Blur strength")
         self._add_radios(self._mi_strength.get_submenu(), "blur", zip(range(STEP_MIN, STEP_MAX + 1), BLUR_LABELS))
+        self._mi_edge = self._submenu(sub, "Edge")
+        self._add_radios(self._mi_edge.get_submenu(), "edge", zip(range(STEP_MIN, STEP_MAX + 1), EDGE_LABELS))
         self._mi_quality = self._submenu(sub, "Quality")
         self._add_radios(self._mi_quality.get_submenu(), "segmentation", SEGMENTATION)
         sub.append(Gtk.SeparatorMenuItem())
@@ -874,6 +881,7 @@ class ClearVideoTray:
         for mode, item, _ in self._radios["background"]:
             item.set_sensitive(state.modes[mode])
         self._mi_strength.set_sensitive(state.options)
+        self._mi_edge.set_sensitive(state.options)
         self._mi_quality.set_sensitive(state.options)
         self._mi_choose.set_label(state.choose)
         for item in (self._mi_choose, *self._recent_items):
