@@ -30,7 +30,9 @@ Inputs (where they come from in the engine):
 Per frame (frame i at source time t_i; all passes go into cv-post's submission 3, before the final pass; ~0.5 ms
 [estimate from the bytes moved, not measured]):
  1. MaskState, 512x320, R32f ping-pong z (+ CPU bookkeeping: valid, t_z). `segmentation` "full": the network runs on
-    every frame; "light": on odd frames (i % 2 == 1, the frames YuNet skips). `segmentation_timing` (TIMING):
+    every frame; "light": on the face-detection frames (the FaceTracker's phase 0: i % 2 == 0, frames 0, 2, 4, ... from
+    the session start; offline from frame 0), so the resident design's reload after a segmentation call falls on the
+    backbone, never on YuNet. `segmentation_timing` (TIMING):
     "previous" (default): the mask of frame i reaches the state on frame i + 1 (the network runs after the pre-chain
     of frame i, off the critical path; its result is ready before frame i + 1's post-chain); "current": on frame i
     itself (the frame waits for its own mask). On frame i, with d the flow of frame i:
@@ -86,8 +88,10 @@ Timing, on the dark take's moving frames (62, median 3.5 px/frame along the cont
 same-frame mask (IoU drop, F@3, mean contour distance): one frame late, not warped: 0.059, 0.27, 11.1 px; warped:
 0.037, 0.54, 6.9 px; the same frame under the plain EMA: 0.024, 0.53, 4.3 px. On the teacher's 30 consecutive frames
 the warped ones are the closest to it (IoU 0.871 at 30 Hz, 0.878 at 15 Hz, vs 0.852 for the raw same-frame mask). At
-15 Hz, warped: 0.053, 0.49, 9.9 px (held with the EMA: 0.088, 0.19, 16.9 px; held raw: 0.056, 0.35, 10.5 px). The EMA
-halves the flicker of a still edge (dark 5.9 -> 3.4 %, lit 3.7 -> 2.4 %).
+15 Hz, warped: 0.053, 0.49, 9.9 px (held with the EMA: 0.088, 0.19, 16.9 px; held raw: 0.056, 0.35, 10.5 px; these
+15 Hz numbers and rate_30_vs_15.mp4 have the network on the odd frames, before the light rate moved to the detection
+frames: the same cadence, half a period later). The EMA halves the flicker of a still edge (dark 5.9 -> 3.4 %, lit
+3.7 -> 2.4 %).
 Edge (seg_eval `edge`, seg/edge.txt; the lit hair, within 8 px of the teacher's contour): the background's alpha
 outside (the fringe) / the person's 1 - alpha inside / the transition width per contour px, steps -2..2: 3.6 / 9.3 /
 6.6, 8.1 / 5.5 / 7.1, 18.8 / 9.9 / 19.8, 20.4 / 13.3 / 29.1, 25.2 / 20.5 / 44.0; IoU vs the teacher 0.938-0.939
@@ -322,15 +326,16 @@ class MaskTrack:
 
 class Feed:
     """The network's schedule and its masks' way to the MaskTrack, as the engine runs them. `due(i)`: the network runs
-    on processed frame i: every frame at `rate` "full" (30 Hz), the frames the face detector skips at "light" (15 Hz,
-    i % chains.FACE_EVERY == 1). `step(i, mask, d)` with the network's output for frame i if it ran (else None): a late
-    mask reaches the track on the next frame, a same-frame one at once. Returns the mask state (MaskTrack.step)."""
+    on processed frame i: every frame at `rate` "full" (30 Hz), the face-detection frames at "light" (15 Hz,
+    i % chains.FACE_EVERY == 0, the frames `run_chain` detects on). `step(i, mask, d)` with the network's output for
+    frame i if it ran (else None): a late mask reaches the track on the next frame, a same-frame one at once. Returns
+    the mask state (MaskTrack.step)."""
 
     def __init__(self, rate, late, warp_on, a=EMA_A, hold_ns=HOLD_NS):
         self.rate, self.track, self.pending = rate, MaskTrack(late, warp_on, a, hold_ns), None
 
     def due(self, i):
-        return self.rate == "full" or i % chains.FACE_EVERY == 1
+        return self.rate == "full" or i % chains.FACE_EVERY == 0
 
     def step(self, i, mask, d):
         now = chains.frame_ns(i)
