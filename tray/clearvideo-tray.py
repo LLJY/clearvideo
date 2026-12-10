@@ -70,6 +70,7 @@ DBUS_TIMEOUT_MS = 5000
 SYSTEMD = "org.freedesktop.systemd1"  # the user manager, on the session bus
 SYSTEMD_PATH = "/org/freedesktop/systemd1"
 MANAGER_IFACE = "org.freedesktop.systemd1.Manager"
+ALREADY_SUBSCRIBED = "org.freedesktop.systemd1.AlreadySubscribed"
 UNIT_IFACE = "org.freedesktop.systemd1.Unit"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 
@@ -600,8 +601,16 @@ class SystemdWatcher:
                 ("UnitFilesChanged", None),
             )
         ]
-        # The manager emits unit signals only to subscribed clients. Subscribe, then read: nothing is missed.
-        self._call(SYSTEMD_PATH, MANAGER_IFACE, "Subscribe", None, lambda _r: self._resolve_unit())
+        # The manager emits unit signals only to subscribed clients. Subscribe, then read: nothing is missed. A manager
+        # that re-executed (`systemctl --user daemon-reexec`, run by pacman hooks) leaves the bus and comes back keeping
+        # our subscription, so it answers AlreadySubscribed: subscribed all the same. Any other failure still reads the
+        # unit, so the status never stays on "not reachable" while the manager answers.
+        self._call(SYSTEMD_PATH, MANAGER_IFACE, "Subscribe", None, lambda _r: self._resolve_unit(), self._subscribe_failed)
+
+    def _subscribe_failed(self, e: GLib.Error):
+        if Gio.DBusError.get_remote_error(e) != ALREADY_SUBSCRIBED:
+            log.warning("%s.Subscribe failed: %s", MANAGER_IFACE, e.message)
+        self._resolve_unit()
 
     def on_vanished(self, _conn, _name):
         # (fires once at start too, when the manager is not on the bus)

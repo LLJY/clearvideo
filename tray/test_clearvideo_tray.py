@@ -490,12 +490,20 @@ class FakeConn:
         self.pending.append((method, callback))
 
     def call_finish(self, res):
+        if isinstance(res, tray.GLib.Error):
+            raise res
         return res
 
     def answer(self, method, *value):
         index = next(i for i, (m, _) in enumerate(self.pending) if m == method)
         _, callback = self.pending.pop(index)
         callback(None, FakeReply(value))
+
+    def fail(self, method, dbus_error, message):
+        """Answer the pending `method` call with the D-Bus error `dbus_error`, as GDBus delivers a remote error."""
+        index = next(i for i, (m, _) in enumerate(self.pending) if m == method)
+        _, callback = self.pending.pop(index)
+        callback(None, tray.Gio.DBusError.new_for_dbus_error(dbus_error, message))
 
     def waiting(self, method):
         return sum(1 for m, _ in self.pending if m == method)
@@ -572,6 +580,27 @@ class WatcherTest(unittest.TestCase):
         self.assertEqual(new.handlers("PropertiesChanged"), [])
         new.answer(self.LIST, [self.entry("active")])
         self.assertEqual(self.watcher.active, "active")
+
+    def test_a_manager_back_from_a_reexec_that_kept_our_subscription_is_read(self):
+        # pacman hooks run `systemctl --user daemon-reexec`: the manager leaves the bus, comes back, and answers our
+        # Subscribe with AlreadySubscribed. The tray once stopped there and showed "not reachable" until restarted.
+        old = self.appear()
+        old.answer(self.LIST, [self.entry("active")])
+        self.watcher.on_vanished(None, tray.SYSTEMD)
+        self.assertEqual((self.lost, self.watcher.up), (1, False))
+        new = FakeConn()
+        self.watcher.on_appeared(new, tray.SYSTEMD, ":1.1")
+        new.fail("Subscribe", tray.ALREADY_SUBSCRIBED, "Client is already subscribed.")
+        new.answer(self.LIST, [self.entry("active")])
+        self.assertEqual((self.watcher.up, self.watcher.active), (True, "active"))
+
+    def test_a_failed_subscribe_still_reads_the_unit(self):
+        conn = FakeConn()
+        self.watcher.on_appeared(conn, tray.SYSTEMD, ":1.1")
+        with self.assertLogs(tray.log, "WARNING"):
+            conn.fail("Subscribe", "org.freedesktop.DBus.Error.AccessDenied", "denied")
+        conn.answer(self.LIST, [self.entry("failed")])
+        self.assertEqual(self.watcher.active, "failed")
 
     def test_manager_back_at_the_same_path_is_watched_again(self):
         old = self.appear()
