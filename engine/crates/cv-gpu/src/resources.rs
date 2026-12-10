@@ -5,11 +5,12 @@ use anyhow::{Context, Result, ensure};
 use ash::vk;
 use std::sync::Arc;
 
-/// Image formats. In GLSL: `rgba16f`, `rg32f`, `r32f`, `r16f`, `r8` (`R8u` is 8-bit unsigned *normalized*, so it
-/// is also sampleable with linear filtering and reads as a float in 0..1).
+/// Image formats. In GLSL: `rgba16f`, `rgba32f`, `rg32f`, `r32f`, `r16f`, `r8` (`R8u` is 8-bit unsigned *normalized*, so
+/// it is also sampleable with linear filtering and reads as a float in 0..1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fmt {
     Rgba16f,
+    Rgba32f,
     Rg32f,
     R32f,
     R16f,
@@ -20,6 +21,7 @@ impl Fmt {
     pub(crate) fn vk(self) -> vk::Format {
         match self {
             Fmt::Rgba16f => vk::Format::R16G16B16A16_SFLOAT,
+            Fmt::Rgba32f => vk::Format::R32G32B32A32_SFLOAT,
             Fmt::Rg32f => vk::Format::R32G32_SFLOAT,
             Fmt::R32f => vk::Format::R32_SFLOAT,
             Fmt::R16f => vk::Format::R16_SFLOAT,
@@ -29,6 +31,7 @@ impl Fmt {
 
     pub fn bytes_per_pixel(self) -> usize {
         match self {
+            Fmt::Rgba32f => 16,
             Fmt::Rgba16f | Fmt::Rg32f => 8,
             Fmt::R32f => 4,
             Fmt::R16f => 2,

@@ -150,6 +150,7 @@ impl Golden {
 fn channels(f: Fmt) -> usize {
     match f {
         Fmt::Rgba16f => 3,
+        Fmt::Rgba32f => 4,
         Fmt::Rg32f => 2,
         _ => 1,
     }
@@ -167,7 +168,7 @@ pub fn upload(gpu: &Gpu, data: &[f32], w: u32, h: u32, f: Fmt) -> Image {
     let m = buf.mapped_mut();
     for (i, &v) in data.iter().enumerate() {
         match f {
-            Fmt::R32f | Fmt::Rg32f => m[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes()),
+            Fmt::R32f | Fmt::Rg32f | Fmt::Rgba32f => m[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes()),
             Fmt::R16f => m[2 * i..2 * i + 2].copy_from_slice(&f16::from_f32(v).to_le_bytes()),
             Fmt::R8u => m[i] = (v * 255.0).round() as u8,
             Fmt::Rgba16f => unreachable!(),
@@ -192,7 +193,7 @@ pub fn download(gpu: &Gpu, img: &Image) -> Vec<f32> {
     cmd.submit_wait().unwrap();
     let m = buf.mapped();
     match f {
-        Fmt::R32f | Fmt::Rg32f => m.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
+        Fmt::R32f | Fmt::Rg32f | Fmt::Rgba32f => m.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect(),
         Fmt::R16f => m.as_chunks::<2>().0.iter().map(|c| f16::from_le_bytes(*c).to_f32()).collect(),
         Fmt::R8u => m.iter().map(|&v| v as f32).collect(),
         Fmt::Rgba16f => unreachable!(),
