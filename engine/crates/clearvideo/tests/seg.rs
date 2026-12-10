@@ -1,21 +1,24 @@
 //! The background runtime through the offline path, on hardware with an NPU build that segments (the install, or
 //! `CLEARVIDEO_NPU_DIR` naming a staged build's symlink; skipped with a message otherwise):
-//! - the schedule: at the full rate every frame's mask is the previous frame's (one frame late); at the light rate
-//!   only the frames with face detection segment and each frame gets the latest of their masks; with the background
-//!   off there is no background record at all; the `background` status is `available`;
+//! - the schedule: a frame segments always at the full rate and on the frames with face detection at the light rate;
+//!   with `segmentation_timing = "previous"` each frame gets the latest mask from before it (the previous frame's at
+//!   the full rate), with "current" a frame that segments gets its own (age 0), and a switch between the two applies
+//!   on the next frame; with the background off there is no background record at all; the `background` status is
+//!   `available`;
 //! - image mode: a missing picture falls back to blur, a `.cvbg` is used once loaded, and its upload holds the
 //!   picture's 8-bit values exactly.
 //!
 //! `paced_timing` (ignored: run it alone with `--ignored --nocapture`, behind the timing gate) prints per-frame
-//! processing and latency and the NPU call times at the camera's 30 fps, background off and on at both rates, with
-//! the resident dispatch that follows a segmentation call (and pays the reload) apart.
+//! processing and latency and the NPU call times at the camera's 30 fps, background off and on at both rates and both
+//! timings, with the resident dispatch that follows a segmentation call (and pays the reload) apart.
 
-use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Segmentation, load_cvbg};
+use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Segmentation, SegmentationTiming, load_cvbg};
 use clearvideo::offline::Offline;
 use clearvideo::state::BackgroundState;
 use cv_gpu::{Gpu, download_rgb, split_mjpeg};
 use serde_json::Value;
 use std::io::sink;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -29,8 +32,8 @@ fn packets() -> Vec<Vec<u8>> {
     split_mjpeg(&data).unwrap().into_iter().map(<[u8]>::to_vec).collect()
 }
 
-fn blur(segmentation: Segmentation) -> Look {
-    Look { background: BackgroundMode::Blur, segmentation, ..Look::default() }
+fn blur(segmentation: Segmentation, segmentation_timing: SegmentationTiming) -> Look {
+    Look { background: BackgroundMode::Blur, segmentation, segmentation_timing, ..Look::default() }
 }
 
 /// An offline pipeline whose NPU build segments, None (with a message) otherwise.
@@ -43,11 +46,11 @@ fn offline(gpu: &Gpu) -> Option<Offline> {
     Some(off)
 }
 
-/// Runs `packets` from frame `first` on; the scalar records, parsed.
-fn run(gpu: &Gpu, off: &mut Offline, packets: &[Vec<u8>], first: usize) -> Vec<Value> {
+/// Runs frames `frames` (the take's packets, repeated); the scalar records, parsed.
+fn run(gpu: &Gpu, off: &mut Offline, packets: &[Vec<u8>], frames: Range<usize>) -> Vec<Value> {
     let mut json = Vec::new();
-    for (i, p) in packets.iter().enumerate() {
-        off.frame(gpu, first + i, p, &mut sink(), &mut json).unwrap();
+    for i in frames {
+        off.frame(gpu, i, &packets[i % packets.len()], &mut sink(), &mut json).unwrap();
     }
     std::str::from_utf8(&json).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
@@ -58,42 +61,56 @@ fn mask(record: &Value) -> Option<(u64, u64)> {
     (!m.is_null()).then(|| (m["frame"].as_u64().unwrap(), m["age"].as_u64().unwrap()))
 }
 
+/// Checks the masks of `records` (frames `first`..) against `look`'s schedule, from `latest` (the last frame that
+/// segmented before them): a frame segments at the full rate always, at the light rate when it detects faces; with
+/// "previous" it gets the latest mask before its own, with "current" its own. Returns the new latest.
+fn check(records: &[Value], first: usize, look: &Look, mut latest: Option<u64>) -> Option<u64> {
+    for (i, r) in records.iter().enumerate() {
+        let frame = (first + i) as u64;
+        let segments = look.segmentation == Segmentation::Full || r["face_detect"] == true;
+        if segments && look.segmentation_timing == SegmentationTiming::Current {
+            latest = Some(frame);
+        }
+        assert_eq!(mask(r), latest.map(|s| (s, frame - s)), "{look}: frame {frame}");
+        if segments {
+            latest = Some(frame);
+        }
+    }
+    latest
+}
+
 #[test]
-fn masks_follow_the_schedule_at_both_rates_and_off_does_nothing() {
+fn masks_follow_the_schedule_at_both_rates_and_timings_and_off_does_nothing() {
     let packets = packets();
     let gpu = Gpu::new().unwrap();
     let Some(mut off) = offline(&gpu) else { return };
     assert_eq!(off.pipeline_mut().background_state(), BackgroundState::Available);
 
-    // Full: from the second frame on, the previous frame's mask.
-    off.pipeline_mut().set_look(&blur(Segmentation::Full));
-    off.pipeline_mut().settle();
-    let full = run(&gpu, &mut off, &packets[..30], 0);
-    assert_eq!(full[0]["background"]["fill"], "blur");
-    assert_eq!(mask(&full[0]), None, "the first frame has no mask yet");
-    for (i, r) in full.iter().enumerate().skip(1) {
-        assert_eq!(mask(r), Some((i as u64 - 1, 1)), "full rate, frame {i}");
-    }
-    assert!(off.pipeline().timings().seg_ms.is_some(), "the last frame uploaded a mask");
-
-    // Light, after a stream restart (no mask, detection on the next frame): only frames with detection segment.
-    off.pipeline_mut().reset();
-    off.pipeline_mut().set_look(&blur(Segmentation::Light));
-    let light = run(&gpu, &mut off, &packets[..30], 30);
-    let mut latest = None;
-    for (i, r) in light.iter().enumerate() {
-        let frame = 30 + i as u64;
-        assert_eq!(mask(r), latest.map(|s| (s, frame - s)), "light rate, frame {frame}");
-        assert!(mask(r).is_none_or(|(_, age)| age <= 2), "frame {frame}: a mask older than 2 frames");
-        if r["face_detect"] == true {
-            latest = Some(frame);
+    // Each rate from a stream restart (no mask, detection on the next frame), switched live from "previous" to
+    // "current" and back.
+    let mut first = 0;
+    for rate in [Segmentation::Full, Segmentation::Light] {
+        off.pipeline_mut().reset();
+        let mut latest = None;
+        for timing in [SegmentationTiming::Previous, SegmentationTiming::Current, SegmentationTiming::Previous] {
+            let look = blur(rate, timing);
+            off.pipeline_mut().set_look(&look);
+            off.pipeline_mut().settle();
+            let records = run(&gpu, &mut off, &packets, first..first + 20);
+            assert!(records.iter().all(|r| r["background"]["fill"] == "blur"), "{look}");
+            latest = check(&records, first, &look, latest);
+            let detections = records.iter().filter(|r| r["face_detect"] == true).count();
+            assert!(detections >= 9, "{look}: {detections} detections in 20 frames, not every second frame");
+            if rate == Segmentation::Full {
+                assert!(off.pipeline().timings().seg_ms.is_some(), "{look}: the last frame uploaded a mask");
+            }
+            first += 20;
         }
     }
-    assert!(light.iter().filter(|r| r["face_detect"] == true).count() >= 14, "detection every second frame");
 
     // Off: no background work and no record of it.
     off.pipeline_mut().set_look(&Look::default());
-    let plain = run(&gpu, &mut off, &packets[..4], 60);
+    let plain = run(&gpu, &mut off, &packets, first..first + 4);
     assert!(plain.iter().all(|r| r.get("background").is_none()), "a background record with the background off");
     assert_eq!(off.pipeline().timings().seg_ms, None);
 }
@@ -138,11 +155,11 @@ fn image_mode_uses_its_picture_once_loaded_and_blur_without_one() {
     let image = |path: PathBuf| Look { background: BackgroundMode::Image, background_image: path, ..Look::default() };
     off.pipeline_mut().set_look(&image(dir.join("missing.cvbg")));
     off.pipeline_mut().settle();
-    let missing = run(&gpu, &mut off, &packets[..2], 0);
+    let missing = run(&gpu, &mut off, &packets, 0..2);
     assert!(missing.iter().all(|r| r["background"]["fill"] == "blur"), "a missing picture must fall back to blur");
     off.pipeline_mut().set_look(&image(picture));
     off.pipeline_mut().settle();
-    let loaded = run(&gpu, &mut off, &packets[2..4], 2);
+    let loaded = run(&gpu, &mut off, &packets, 2..4);
     assert!(loaded.iter().all(|r| r["background"]["fill"] == "image"), "the loaded picture must be used");
     assert!(loaded.iter().all(|r| mask(r).is_some()), "the masks carry over a change of fill");
     std::fs::remove_dir_all(dir).unwrap();
@@ -171,17 +188,30 @@ fn paced_timing() {
     let (warmup, frames) = (30, 300);
     let period = Duration::from_nanos(33_333_333);
     println!(
-        "{TAKE}, {frames} frames at 30 fps after {warmup}; p50 / p99 / max ms. \"after seg\": on a frame after one \
-         that segmented, whose backbone is the first resident dispatch (it pays the reload) and whose YuNet (on a \
-         detection frame) follows the backbone instead of running beside pre submission B"
+        "{TAKE}, {frames} frames at 30 fps after {warmup}; p50 / p99 / max ms. Backbone \"after seg\": the first \
+         resident dispatch after a segmentation call (it pays the reload). YuNet \"late\" (and \"detection, YuNet \
+         late\"): on a detection frame after one that segmented, YuNet follows the backbone instead of running beside \
+         pre submission B. \"current\": each segmenting frame waits for its own mask; at 30 Hz it segments between \
+         YuNet and the backbone"
     );
-    for (name, look) in
-        [("off", Look::default()), ("seg 30 Hz", blur(Segmentation::Full)), ("seg 15 Hz", blur(Segmentation::Light))]
-    {
+    let (full, light) = (Segmentation::Full, Segmentation::Light);
+    let (previous, current) = (SegmentationTiming::Previous, SegmentationTiming::Current);
+    for (name, look) in [
+        ("off", Look::default()),
+        ("seg 30 Hz previous", blur(full, previous)),
+        ("seg 15 Hz previous", blur(light, previous)),
+        ("seg 30 Hz current", blur(full, current)),
+        ("seg 15 Hz current", blur(light, current)),
+    ] {
         off.pipeline_mut().reset();
         off.pipeline_mut().set_look(&look);
         off.pipeline_mut().settle();
-        // Index 1: frames after a segmentation call.
+        // A frame segments before its backbone: its backbone pays the reload, and YuNet never follows a segmentation
+        // call.
+        let seg_first =
+            look.background != BackgroundMode::Off && look.segmentation == full && look.segmentation_timing == current;
+        // Index 1: the backbone after a segmentation call; YuNet, and the processing of a detection frame, when YuNet
+        // follows the backbone.
         let (mut processing, mut latency, mut seg) = ([Vec::new(), Vec::new()], Vec::new(), Vec::new());
         let (mut backbone, mut face) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
         let mut after_seg = false;
@@ -196,10 +226,11 @@ fn paced_timing() {
             let t = off.pipeline().timings();
             let detect = serde_json::from_slice::<Value>(&json).unwrap()["face_detect"] == true;
             if i >= warmup {
-                processing[(after_seg && detect) as usize].push((done - t0).as_secs_f64() * 1e3);
+                let late = after_seg && !seg_first;
+                processing[(late && detect) as usize].push((done - t0).as_secs_f64() * 1e3);
                 latency.push((done - tick).as_secs_f64() * 1e3);
-                backbone[after_seg as usize].push(t.backbone_ms.unwrap() as f64);
-                face[after_seg as usize].extend(t.face_ms.map(f64::from));
+                backbone[(after_seg || seg_first) as usize].push(t.backbone_ms.unwrap() as f64);
+                face[late as usize].extend(t.face_ms.map(f64::from));
                 seg.extend(t.seg_ms.map(f64::from));
             }
             // Whether this frame segmented, by the schedule: every frame at the full rate, the detection frames at
@@ -213,13 +244,13 @@ fn paced_timing() {
         println!("  {name}:");
         println!("    processing        {}", stats(all));
         println!(
-            "      detection after seg {}   others {}",
+            "      detection, YuNet late {}   others {}",
             stats(processing[1].clone()),
             stats(processing[0].clone())
         );
         println!("    latency           {}", stats(latency));
         println!("    backbone          {}   after seg {}", stats(backbone[0].clone()), stats(backbone[1].clone()));
-        println!("    YuNet             {}   after seg {}", stats(face[0].clone()), stats(face[1].clone()));
+        println!("    YuNet             {}   late {}", stats(face[0].clone()), stats(face[1].clone()));
         println!("    seg call          {}", stats(seg));
     }
 }

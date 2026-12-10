@@ -12,19 +12,22 @@
 //! Person segmentation, while `background` is blur or image, runs on a third thread (`cv-seg`). It opens its NPU
 //! handle (about 121 ms) when a session's first frame wants it, closes it (about 10 ms) when the background turns
 //! off or the session ends, and reopens it with backoff after an error. A frame that segments writes the network
-//! input at the end of pre submission B and starts the call after its resident dispatches: the call (about 9.5 ms)
-//! runs while the frame finishes its post-chain, in the time the NPU would idle until the next frame. The next frame
-//! joins it before its own pre submission B, which first copies the alpha into the older of two mask images: the
-//! mask is one frame late and the frame never waits on the camera's cadence. Every NPU call holds the one `NpuLink`,
-//! so segmentation never overlaps YuNet or the backbone. The first resident dispatch after a segmentation call
-//! reloads the resident design: about 1.9 ms more for the backbone, about 3 ms for YuNet (a single dispatch then
-//! nearly 5 ms long). So the backbone is always the one that pays: at the full rate a detection frame runs YuNet
-//! after its backbone (instead of beside pre submission B), and at the light rate only the detection frames segment.
-//! The post-chain's hand-off (`cv_post::Background`) carries the latest valid mask, or none (the start, an outage, a
-//! build without segmentation: the whole frame is background).
+//! input at the end of pre submission B. With `segmentation_timing = "previous"` it starts the call (about 9.5 ms)
+//! after its resident dispatches: the call runs while the frame finishes its post-chain, in the time the NPU would
+//! idle until the next frame; the next frame joins it before its own pre submission B, which first copies the alpha
+//! into the older of two mask images: the mask is one frame late and the frame never waits on it. With "current" the
+//! frame waits for its own call and copies the alpha before its post-chain: the mask is its own (age 0), for the
+//! call's time on every frame that segments. Every NPU call holds the one `NpuLink`, so segmentation never overlaps
+//! YuNet or the backbone. The first resident dispatch after a segmentation call reloads the resident design: about
+//! 1.9 ms more for the backbone, about 3 ms for YuNet (a single dispatch then nearly 5 ms long). So the backbone is
+//! always the one that pays: at the light rate only the detection frames segment; at the full rate a detection frame
+//! runs YuNet after its backbone (instead of beside pre submission B), except with "current", which segments between
+//! YuNet and the backbone. A change of rate or timing applies on the next frame. The post-chain's hand-off
+//! (`cv_post::Background`) carries the latest valid mask, or none (the start, an outage, a build without
+//! segmentation: the whole frame is background).
 
 use crate::face::{FaceTracker, SlotState};
-use crate::look::{BackgroundMode, Look, Segmentation, load_cvbg};
+use crate::look::{BackgroundMode, Look, Segmentation, SegmentationTiming, load_cvbg};
 use crate::signals;
 use crate::state::BackgroundState;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -428,7 +431,8 @@ impl Enhance {
     /// The background part of a look change.
     fn set_background(&mut self, look: &Look) {
         let bg = &mut self.bg;
-        (bg.mode, bg.blur, bg.rate) = (look.background, look.blur, look.segmentation);
+        (bg.mode, bg.blur, bg.rate, bg.timing) =
+            (look.background, look.blur, look.segmentation, look.segmentation_timing);
         match bg.mode {
             BackgroundMode::Off => {
                 bg.picture = None;
@@ -488,8 +492,8 @@ impl Enhance {
         if face_early {
             self.npu.start_face(self.tables);
         }
-        // The previous frame's segmentation call: its mask is this frame's (one frame late), uploaded first thing in
-        // submission B.
+        // The previous frame's segmentation call ("previous" timing): its mask is this frame's (one frame late),
+        // uploaded first thing in submission B.
         self.seg_ms = None;
         let mut fresh = None;
         if std::mem::take(&mut self.seg_pending) {
@@ -502,6 +506,10 @@ impl Enhance {
         // This frame's segmentation: every frame (full) or the frames with face detection (light: the next frame's
         // backbone pays the reload, never YuNet), once the handle is open. Its input is the last pass of submission B.
         self.seg_ran = seg_on && (self.bg.rate == Segmentation::Full || detect) && self.npu.seg_ready();
+        // "current" at the full rate segments before the backbone, which pays the reload right away: the next frame's
+        // YuNet then overlaps submission B again instead of following the backbone, on the frame's critical path.
+        let seg_first =
+            self.seg_ran && self.bg.timing == SegmentationTiming::Current && self.bg.rate == Segmentation::Full;
         let seg_input = self.seg_ran.then(|| self.npu.seg_input());
         let alpha = fresh.map(|_| self.npu.seg_alpha());
         let work = SegWork { input: seg_input.as_deref(), mask: alpha.as_deref().map(|a| (a, self.masks.next())) };
@@ -512,6 +520,9 @@ impl Enhance {
         let pre = pre?;
         if let Some(source) = fresh {
             self.masks.uploaded(source);
+        }
+        if seg_first && let Some(ms) = segment_now(gpu, &self.npu, &mut self.masks, frame)? {
+            self.seg_ms = Some(ms);
         }
         self.backbone_ms = None;
         let backbone = self.npu.link().dispatch(self.tables, |npu| npu.backbone(pre.rgb224))?;
@@ -535,11 +546,21 @@ impl Enhance {
         self.face.settle();
         // The primary's detection score, if this round matched it.
         self.detection = ran.then(|| self.face.primary().and_then(|p| self.face.slots()[p].as_ref()?.score()));
-        // Segmentation after the frame's resident dispatches, on cv-seg, while this frame finishes (the next one joins
-        // it).
-        if self.seg_ran {
-            self.npu.start_seg(frame);
-            (self.seg_pending, self.seg_before) = (true, true);
+        // Any other frame that segments does so after its resident dispatches, on cv-seg: "previous" lets the call run
+        // while this frame finishes (the next one joins it), "current" waits for it.
+        if self.seg_ran && !seg_first {
+            self.seg_before = true;
+            match self.bg.timing {
+                SegmentationTiming::Previous => {
+                    self.npu.start_seg(frame);
+                    self.seg_pending = true;
+                }
+                SegmentationTiming::Current => {
+                    if let Some(ms) = segment_now(gpu, &self.npu, &mut self.masks, frame)? {
+                        self.seg_ms = Some(ms);
+                    }
+                }
+            }
         }
         let background = handoff(&self.bg, &self.masks, frame, pre.flow);
         self.background = background.as_ref().map(|b| BackgroundScalars {
@@ -575,12 +596,28 @@ fn handoff<'a>(bg: &'a BgState, masks: &'a Masks, frame: u64, flow: Option<&'a I
     Some(Background { fill, blur: bg.blur, mask, previous, flow, frame })
 }
 
+/// `segmentation_timing = "current"`: segments frame `frame`'s input and waits for it, then copies the alpha into the
+/// older mask image in a submission of its own: the latest mask is then the frame's own. Its wall ms, or None when the
+/// call failed (the masks stay as they were; the segmentation thread logged it).
+fn segment_now(gpu: &Gpu, npu: &NpuWorker, masks: &mut Masks, frame: u64) -> Result<Option<f32>> {
+    npu.start_seg(frame);
+    let (source, result) = npu.join_seg()?;
+    let Ok(ms) = result else { return Ok(None) };
+    let alpha = npu.seg_alpha();
+    let mut cmd = gpu.begin()?;
+    cmd.copy_buffer_to_image(&alpha, masks.next());
+    cmd.submit_wait()?;
+    masks.uploaded(source);
+    Ok(Some(ms))
+}
+
 /// The background settings in force and image mode's picture.
 #[derive(Default)]
 struct BgState {
     mode: BackgroundMode,
     blur: i8,
     rate: Segmentation,
+    timing: SegmentationTiming,
     /// Image mode's picture and its path, once loaded.
     picture: Option<(PathBuf, Image)>,
     /// A picture loading on a helper thread (`cv-bg`): its path and the thread.
@@ -759,9 +796,9 @@ impl NpuLink {
     }
 }
 
-/// How long a frame waits for its face job, or for the previous frame's segmentation call. The shim bounds every
-/// call (a hung dispatch returns within about 10 s, once the driver ended the run), and a reopen before it takes well
-/// under a second: a job still running after this is a wedged NPU thread, and the frame fails.
+/// How long a frame waits for its face job, or for a segmentation call. The shim bounds every call (a hung dispatch
+/// returns within about 10 s, once the driver ended the run), and a reopen before it takes well under a second: a job
+/// still running after this is a wedged NPU thread, and the frame fails.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The NPU on three threads: the frame thread runs the backbone, the face thread YuNet, the segmentation thread (with
@@ -806,7 +843,8 @@ struct SegShared {
     /// The network input (`SEG_INPUT_BYTES`, host-readable, rows of `SEG_IN_ROW`): pre submission B writes it, a job
     /// reads it.
     input: Mutex<Buffer>,
-    /// The alpha (`SEG_ALPHA_BYTES`, host-written): a job writes it, the next frame's pre submission B uploads it.
+    /// The alpha (`SEG_ALPHA_BYTES`, host-written): a job writes it, the next frame's pre submission B uploads it
+    /// ("previous" timing) or the frame that segmented does ("current").
     alpha: Mutex<Buffer>,
     state: Mutex<SegState>,
     /// Notified on every change of `state`.
