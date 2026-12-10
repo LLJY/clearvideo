@@ -29,6 +29,10 @@ Arguments (every entry takes all four): X the RGBX input rows (512 x 320 x 4 u8,
     . ~/.cache/clearvoice/npu/iron_env.sh
     python npu/lp_design.py --export DIR       # longpipe.xclbin, seg_<x>.insts, longpipe.weights, cvv_seg_layout.h
     python npu/lp_design.py --summary          # dispatches, ops and BD groups
+
+`build(profile=True)` (measurement only, never exported or installed; npu/tests/test_longpipe.py profile): the same
+design with lp.cc's stopwatch laps around every wait and kernel call of the core program, each op's cycles per phase
+drained to S past the scratch after a dispatch's last op.
 """
 from __future__ import annotations
 
@@ -63,21 +67,22 @@ def entry_names(n: int) -> list[str]:
 
 
 @cache
-def plan(split: tuple[str, ...] = SPLIT) -> P.Plan:
-    """The calibrated network's plan with its dispatches: layer ranges cut before each name of `split`."""
+def plan(split: tuple[str, ...] = SPLIT, profile: bool = False) -> P.Plan:
+    """The calibrated network's plan with its dispatches: layer ranges cut before each name of `split`. `profile`:
+    the control objects of a profile build (measurement only, see `build`)."""
     import longpipe as LP
 
     pl = P.Plan(LP.load_qnet())
     names = [l.name for l in pl.layers]
     cuts = [0, *(names.index(n) for n in split), len(names)]
     assert cuts == sorted(set(cuts)), split
-    pl.set_entries(list(zip(cuts, cuts[1:])))
+    pl.set_entries(list(zip(cuts, cuts[1:])), profile)
     return pl
 
 
 @cache
-def weights_blob(split: tuple[str, ...] = SPLIT) -> np.ndarray:
-    return plan(split).weights_blob()
+def weights_blob(split: tuple[str, ...] = SPLIT, profile: bool = False) -> np.ndarray:
+    return plan(split, profile).weights_blob()
 
 
 def bd_dims(sizes: list[int], strides: list[int]) -> tuple[list[int], list[int]]:
@@ -130,10 +135,22 @@ def _ty(n: int, dtype=np.int8):
     return np.ndarray[(n,), np.dtype[dtype]]
 
 
-def build(cols: tuple[int, ...] = COLS, split: tuple[str, ...] = SPLIT):
-    """The segmentation network's Parts for design.compose / design.compile_parts (see npu/design.py)."""
+def prof_layout(pl: P.Plan) -> tuple[int, int, int]:
+    """(objects per core of the largest dispatch, bytes of one dispatch's records, bytes of all) of a profile build: the
+    records follow the scratch in S, per dispatch [column][object][core][G_O]."""
+    per = max(pl.prof_objs(e) for e in range(len(pl.entries)))
+    one = len(COLS) * P.NJ * per * P.G_O
+    return per, one, one * len(pl.entries)
+
+
+def build(cols: tuple[int, ...] = COLS, split: tuple[str, ...] = SPLIT, profile: bool = False,
+          flags: tuple[str, ...] = ()):
+    """The segmentation network's Parts for design.compose / design.compile_parts (see npu/design.py). `profile`
+    (measurement only, never installed): lp.cc's per-op stopwatch laps (-DLP_PROFILE), drained after each dispatch's
+    last op to S[s_bytes + e * one dispatch's records] (`prof_layout`); `flags` its extra compiler flags
+    (-DLP_PROF_NOMAC / -DLP_PROF_NOEPI: the epilogue / the matrix work left out, to time the other)."""
     import aie.iron as iron  # noqa: F401
-    from aie.dialects.arith import index_cast
+    from aie.dialects.arith import constant, index_cast
     from aie.extras.types import i32 as mlir_i32
     from aie.helpers.taplib import TensorAccessPattern
     from aie.ir import IndexType
@@ -146,15 +163,19 @@ def build(cols: tuple[int, ...] = COLS, split: tuple[str, ...] = SPLIT):
     from design import Parts
 
     assert tuple(cols) == COLS, "the plan is laid out for columns 0-4"
-    pl = plan(split)
+    pl = plan(split, profile)
     nj, nf = P.NJ, P.NFIELDS
-    sizes = {"X": pl.x_bytes, "W": pl.w_bytes, "S": pl.s_bytes, "O": pl.o_bytes}
-    arena_t, ctl_t, i32 = _ty(P.ARENA), _ty(nf + 2, np.int32), np.int32
+    prof_per, prof_one, prof_all = prof_layout(pl) if profile else (0, 0, 0)
+    sizes = {"X": pl.x_bytes, "W": pl.w_bytes, "S": pl.s_bytes + prof_all, "O": pl.o_bytes}
+    arena_t, ctl_t, i32 = _ty(P.ARENA + (P.PROF_BYTES if profile else 0)), _ty(nf + 2, np.int32), np.int32
     k_ctrl = ExternalFunction("lp_ctrl", source_file=str(KERNELS / "lp.cc"), arg_types=[_ty(P.SLOT), ctl_t],
-                              include_dirs=[str(KERNELS), aie_kernels_dir()])
+                              include_dirs=[str(KERNELS), aie_kernels_dir()],
+                              compile_flags=["-DLP_PROFILE", *flags] if profile else [])
     k_act = k_ctrl.object_file.bind("lp_act", [_ty(P.G_A), arena_t, ctl_t, i32])
     k_w = k_ctrl.object_file.bind("lp_w", [_ty(P.SLOT), arena_t, ctl_t, i32])
     k_out = k_ctrl.object_file.bind("lp_out", [_ty(P.G_O), arena_t, ctl_t, i32])
+    k_prof = [k_ctrl.object_file.bind("lp_lap", [arena_t, i32, i32, i32]),
+              k_ctrl.object_file.bind("lp_mark", [arena_t, i32, i32])] if profile else []
 
     acts = [ObjectFifo(_ty(P.G_A), name=f"lp_a{c}", depth=2) for c in cols]
     wts = [ObjectFifo(_ty(P.SLOT), name=f"lp_w{j}", depth=2) for j in range(nj)]
@@ -164,28 +185,57 @@ def build(cols: tuple[int, ...] = COLS, split: tuple[str, ...] = SPLIT):
             for i, c in enumerate(cols)]
     F = P.F
 
-    def core(a_h, w_h, o_h, ctl, arena, kc, ka, kw, ko):
+    def core(a_h, w_h, o_h, ctl, arena, kc, ka, kw, ko, k_lap=None, k_mark=None):
         def i32v(x):
             return index_cast(mlir_i32(), x)
 
         def count(fld):
             return index_cast(IndexType.get(), ctl[F[fld]])
 
+        def lap(op, field, s=None):      # profile builds: the cycles since the previous lap into a field of op's record
+            if k_lap is not None:
+                k_lap(arena, op, constant(mlir_i32(), P.PROF_FIELDS.index(field)),
+                      constant(mlir_i32(), 1) if s is None else i32v(s))
+
+        def mark(op, field):
+            if k_mark is not None:
+                k_mark(arena, op, constant(mlir_i32(), P.PROF_FIELDS.index(field)))
+
         w = w_h.acquire(1)          # the dispatch's control object: NACT = its op count
         kc(w, ctl)
         w_h.release(1)
-        for _ in range_(count("NACT")):
+        nops = count("NACT")
+        for op in range_(nops):
+            opi = i32v(op)
+            mark(opi, "T0")
             w = w_h.acquire(1)      # the op's control object
+            lap(opi, "C_WAIT")
             kc(w, ctl)
             w_h.release(1)
+            lap(opi, "C_WORK")
             for s in range_(count("NACT")):
                 a = a_h.acquire(1)
+                lap(opi, "A_WAIT", s)
                 ka(a, arena, ctl, i32v(s))
                 a_h.release(1)
+                lap(opi, "A_WORK")
             for s in range_(count("NW")):
                 w = w_h.acquire(1)
+                lap(opi, "W_WAIT", s)
                 kw(w, arena, ctl, i32v(s))
                 w_h.release(1)
+                lap(opi, "W_WORK")
+            for s in range_(count("NOUT")):
+                o = o_h.acquire(1)
+                lap(opi, "O_WAIT")
+                ko(o, arena, ctl, i32v(s))
+                o_h.release(1)
+                lap(opi, "O_WORK")
+            mark(opi, "T1")
+        if profile:                 # the closing control object, then the records as NOUT output objects
+            w = w_h.acquire(1)
+            kc(w, ctl)
+            w_h.release(1)
             for s in range_(count("NOUT")):
                 o = o_h.acquire(1)
                 ko(o, arena, ctl, i32v(s))
@@ -199,7 +249,7 @@ def build(cols: tuple[int, ...] = COLS, split: tuple[str, ...] = SPLIT):
             ctl = Buffer(ctl_t, name=f"lp_ctl{c}_{j}", initial_value=ident)
             arena = Buffer(arena_t, name=f"lp_arena{c}_{j}")
             workers.append(Worker(core, [acts[i].cons(), wts[j].cons(), subs[i][j].prod(), ctl, arena, k_ctrl, k_act,
-                                         k_w, k_out], tile=Tile(c, 2 + j), dynamic_objfifo_lowering=True,
+                                         k_w, k_out, *k_prof], tile=Tile(c, 2 + j), dynamic_objfifo_lowering=True,
                                   name=f"lp_core{c}_{j}"))
 
     def tap(buf: str, off: int, sz: list[int], st: list[int]):
@@ -211,6 +261,11 @@ def build(cols: tuple[int, ...] = COLS, split: tuple[str, ...] = SPLIT):
         a_hs, w_hs, o_hs = handles
         a, b = pl.entries[e]
         opens = True
+        if profile:  # lets the cores read their timer (lp.cc cycles: lda.tm needs Core_Processor_Bus enabled)
+            from aie.dialects.aiex import npu_maskwrite32
+            for c in cols:
+                for j in range(nj):
+                    npu_maskwrite32(column=c, row=2 + j, address=0x32038, value=1, mask=1)
         for l in pl.layers[a:b]:
             for p0, p1 in pass_groups(pl, l, opens):
                 tg = TaskGroup()
@@ -227,13 +282,22 @@ def build(cols: tuple[int, ...] = COLS, split: tuple[str, ...] = SPLIT):
                             a_hs[i].fill(named[t[0]], tap(*t), group=tg, wait=True)
                 tg.finish()
                 opens = False
+        if profile:  # the closing control object and the cores' records: [column][object][core][G_O] in S past the scratch
+            tg = TaskGroup()
+            for j in range(nj):
+                w_hs[j].fill(named["W"], tap("W", pl.ctrl_off(e, j, 1), [P.SLOT], [1]), group=tg, wait=True)
+            for i in range(len(cols)):
+                at = pl.s_bytes + e * prof_one + i * nj * prof_per * P.G_O
+                o_hs[i].drain(named["S"], tap("S", at, [pl.prof_objs(e) * nj * P.G_O], [1]), group=tg, wait=True)
+            tg.finish()
 
     names = entry_names(len(pl.entries))
     entries = {n: (lambda b, h, e=e: run_entry(b, h, e)) for e, n in enumerate(names)}
     handles = [[f.prod(tile=Tile(c, 0)) for f, c in zip(acts, cols)],
                [f.prod(tile=Tile(j, 0)) for j, f in enumerate(wts)],
                [f.cons(tile=Tile(c, 0)) for f, c in zip(outs, cols)]]
-    key = hashlib.sha256(weights_blob(split).tobytes() + repr(sequence_digest(pl)).encode()).hexdigest()
+    key = hashlib.sha256(weights_blob(split, profile).tobytes()
+                         + repr((sequence_digest(pl), profile, flags)).encode()).hexdigest()
     return Parts("longpipe", workers, [_ty(sizes[k]) for k in "XWSO"], handles, None, key,
                  [KERNELS / "lp.cc", KERNELS / "lp_fields.h", HERE / "lp_design.py", HERE / "lp_plan.py"],
                  layout(pl), entries)

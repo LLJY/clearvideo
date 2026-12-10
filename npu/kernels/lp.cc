@@ -169,7 +169,11 @@ static inline void tile_pair(const int32_t *t, uint8_t *ar, const int16_t *p0, c
   MM ah0, al0, ah1, al1;
   AIE_PREPARE_FOR_PIPELINING
   AIE_LOOP_MIN_ITERATION_COUNT(1)
+#ifdef LP_PROF_NOMAC // measurement only: no matrix work (the epilogue alone), see the profile section
+  for (int i = 0; i < 0 * n; i++) {
+#else
   for (int i = 0; i < n; i++) {
+#endif
     const int16_t *p = p0 + aoff[i];
     const v32i16 a0 = aie::load_unaligned_v<32>(p, 8);
     const v32i16 a1 = aie::load_unaligned_v<32>(p + 32, 8);
@@ -180,6 +184,25 @@ static inline void tile_pair(const int32_t *t, uint8_t *ar, const int16_t *p0, c
     ah1.mac(a1, bh);
     al1.mac(a1, bl);
   }
+#ifdef LP_PROF_NOEPI // measurement only: the sums narrowed and stored to the stage, no requantization
+  {
+    const int nb0 = t[F_NB], npx0 = t[F_NPX];
+    const v32i16 v0 = aie::add(ah0.template to_vector<int16>(0), al0.template to_vector<int16>(0));
+    const v32i16 v1 = aie::add(ah1.template to_vector<int16>(0), al1.template to_vector<int16>(0));
+    if constexpr (ALPHA) {
+      uint8_t *st8 = ar + t[F_STAGE_OFF] + rr * npx0 + tp * 4;
+      for (int m = 0; m < 4; m++) {
+        st8[m] = v0.get(m * 8);
+        st8[m + 4] = v1.get(m * 8);
+      }
+    } else {
+      int16_t *dst = (int16_t *)(ar + t[F_STAGE_OFF]) + ((rr * nb0 + blk) * npx0 + tp * 4) * 8;
+      aie::store_unaligned_v(dst, v0, 8);
+      aie::store_unaligned_v(dst + 32, v1, 8);
+    }
+    return;
+  }
+#endif
   const int npx = t[F_NPX], nb = t[F_NB], tpn = npx >> 2, R = t[F_R];
   const int shift = t[F_SHIFT];
   const v32i32 bias = aie::load_v<32>(rep_bias), mult = aie::load_v<32>(rep_mult), m64 = aie::load_v<32>(rep_m64);
@@ -376,5 +399,41 @@ void lp_out(uint8_t *__restrict obj, uint8_t *__restrict ar, const int32_t *__re
   const int nk = t[F_NK], r = s / nk, kk = s - r * nk, area = t[F_AREA];
   copy16(obj, st + r * area + kk * LP_G_O, imin(LP_G_O, area - kk * LP_G_O));
 }
+
+#ifdef LP_PROFILE
+// Measurement only (npu/tests/test_longpipe.py profile): the core program laps a stopwatch (the core module's Timer_Low)
+// at every boundary between a wait on a stream (the lock acquire) and the kernel call behind it; lp_lap adds the
+// cycles since the previous lap to a field of the op's record. The records are PR_N int32 per op (lp_plan.py
+// PROF_FIELDS) at the arena's end (past LP_ARENA), then the previous lap's timer value at PR_LAST; the dispatch's
+// closing control object (lp_plan.py prof_ctrl) drains them through lp_out. A first wait (s == 0) is also added to
+// the field PR_FIRST above it.
+enum Prof { PR_N = 16, PR_FIRST = 8, PR_LAST = 768 };
+static inline int32_t cycles() { return read_tm(0x340F8); }
+
+void lp_lap(uint8_t *__restrict ar, int32_t op, int32_t field, int32_t s) {
+  int32_t *prof = (int32_t *)(ar + LP_ARENA);
+  const int32_t now = cycles();
+  int32_t *r = prof + op * PR_N + field;
+  const int32_t d = now - prof[PR_LAST];
+  r[0] += d;
+  r[PR_FIRST] += s == 0 ? d : 0;
+  prof[PR_LAST] = now;
+}
+
+// T0 (the start of an op: its record zeroed first, and for op 0 the stopwatch started) or T1 (the end): the timer
+// into the field
+void lp_mark(uint8_t *__restrict ar, int32_t op, int32_t field) {
+  int32_t *prof = (int32_t *)(ar + LP_ARENA);
+  int32_t *r = prof + op * PR_N;
+  const int32_t now = cycles();
+  if (field == 0) {
+    for (int i = 0; i < PR_N; i++)
+      r[i] = 0;
+    if (op == 0)
+      prof[PR_LAST] = now;
+  }
+  r[field] = now;
+}
+#endif
 
 } // extern "C"

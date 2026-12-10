@@ -58,6 +58,15 @@ TILE = 4                      # pixels of a matrix tile
 WSHIFT = 6                    # weights are hi * 2^WSHIFT + lo, lo in [0, 2^WSHIFT)
 X_H, X_W, X_PX = 320, 512, 4  # the network input: RGBX u8
 X_ROW = X_W * X_PX            # 2048 B = one activation object
+# Measurement only (npu/tests/test_longpipe.py profile, a build with -DLP_PROFILE, never installed): the fields of a
+# profile record (npu/kernels/lp.cc `Prof`: PROF_N int32 per op and core; a first wait is also added to the field 8
+# above it), kept in the arena's tail (PROF_BYTES past ARENA) and drained, G_O bytes an object, after a dispatch's
+# last op to S past the scratch.
+PROF_FIELDS = ("T0 T1 C_WAIT C_WORK A_WAIT A_WORK W_WAIT W_WORK O_WAIT O_WORK X10 X11 A_WAIT0 X13 W_WAIT0 X15").split()
+PROF_N = len(PROF_FIELDS)
+PROF_OPS = 48                 # ops of the longest dispatch at most
+PROF_OBJS = PROF_OPS * PROF_N * 4 // G_O
+PROF_BYTES = PROF_OBJS * G_O + 64    # the records and the stopwatch's last lap
 
 
 def cdiv(a: int, b: int) -> int:
@@ -439,6 +448,18 @@ def entry_ctrl(nops: int) -> np.ndarray:
     return obj
 
 
+def prof_ctrl(nobj: int) -> np.ndarray:
+    """Profile builds: the object that closes a dispatch on every core: NOUT output objects of the profile records,
+    which sit in the arena past ARENA (lp_out's alpha path copies them: a stage of u8 rows)."""
+    f = np.zeros(NFIELDS, np.int32)
+    f[F["NOUT"]] = nobj
+    f[F["FLAGS"]] = FL_ALPHA
+    f[F["STAGE_OFF"]] = ARENA
+    obj = np.zeros(SLOT, np.uint8)
+    obj[:CTRL_BYTES] = f.view(np.uint8)
+    return obj
+
+
 # =============================================================================================
 # The whole plan
 # =============================================================================================
@@ -509,16 +530,23 @@ class Plan:
             w += NJ * l.wstride
         self.ctrl_base = w
         self.n_entries = 0
+        self.profile = False
         self.w_bytes = w
 
     def layer(self, name: str) -> Layer:
         return next(l for l in self.layers if l.name == name)
 
-    def set_entries(self, ranges: list[tuple[int, int]]) -> None:
-        """The dispatches: ranges of layer indices; every core's W region ends with one control object per entry."""
+    def set_entries(self, ranges: list[tuple[int, int]], profile: bool = False) -> None:
+        """The dispatches: ranges of layer indices; every core's W region ends with one control object per entry (and,
+        in a profile build, one more per entry: the closing object that drains the records)."""
         self.entries = ranges
+        self.profile = profile
         self.n_entries = len(ranges)
-        self.w_bytes = self.ctrl_base + self.n_entries * NJ * SLOT
+        self.w_bytes = self.ctrl_base + (2 if profile else 1) * self.n_entries * NJ * SLOT
+
+    def prof_objs(self, e: int) -> int:
+        """Profile objects per core entry e drains after its last op (0: not a profile build)."""
+        return cdiv(self.entry_ops(e) * PROF_N * 4, G_O) if self.profile else 0
 
     def entry_ops(self, e: int) -> int:
         a, b = self.entries[e]
@@ -545,10 +573,14 @@ class Plan:
             for j in range(NJ):
                 at = self.ctrl_off(e, j)
                 w[at:at + SLOT] = entry_ctrl(self.entry_ops(e))
+                if self.profile:
+                    at = self.ctrl_off(e, j, 1)
+                    w[at:at + SLOT] = prof_ctrl(self.prof_objs(e))
         return w
 
-    def ctrl_off(self, e: int, j: int) -> int:
-        return self.ctrl_base + (e * NJ + j) * SLOT
+    def ctrl_off(self, e: int, j: int, closing: int = 0) -> int:
+        """The entry's opening control object (closing 0) or, in a profile build, its closing one (1)."""
+        return self.ctrl_base + ((closing * self.n_entries + e) * NJ + j) * SLOT
 
     # -- DMA patterns: (buffer, offset, sizes, strides) in bytes ----------------------------------
     def act_taps(self, l: Layer, p: int, col: int) -> list[tuple[str, int, list[int], list[int]]]:
