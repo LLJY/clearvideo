@@ -7,8 +7,8 @@
     python npu/tests/test_resnet18.py hw [--take T] [--frames N] [--tensors]   # the design through pyxrt
     $P npu/tests/test_resnet18.py shim DIR [--cadence S] [--idle S]            # the installed shim through ctypes
     $P npu/tests/test_resnet18.py parity              # SVDLUT with the NPU features vs fp32, >= 40 dB per frame
-    $P npu/tests/test_resnet18.py cadence DIR --via shim [--yunet] [--yunet-every N] [--seg | --seg-every N]   # 30 Hz through the shim of DIR
-    python npu/tests/test_resnet18.py cadence DIR --via xrt [--priority default] [--yunet] [--yunet-every N] [--seg | --seg-every N]   # per-entry times
+    $P npu/tests/test_resnet18.py cadence DIR --via shim [--yunet] [--yunet-every N] [--seg [--seg-first] | --seg-every N]   # 30 Hz through the shim of DIR
+    python npu/tests/test_resnet18.py cadence DIR --via xrt [--priority default] [--yunet] [--yunet-every N] [--seg [--seg-first] | --seg-every N]   # per-entry times
     $P npu/tests/test_resnet18.py fault DIR           # the shim's dispatch-failure path (CVV_NPU_FAULT)
 
 `ref` runs in the venv (torch makes the oracle fast); `hw` and `cadence --via xrt` in the IRON environment (pyxrt);
@@ -22,7 +22,8 @@ network (DIR/seg, its own hardware context) on every frame, `--seg-every 2` on e
 with `--yunet-every 2` (the engine's 15 Hz), its alpha checked against the oracle (`test_longpipe.py ref` first).
 The dispatch order per frame is the engine's: YuNet, backbone, segmentation; but on a frame after one that
 segmented the backbone comes first and YuNet after it, so the dispatch that pays the resident design's reload is
-always the backbone. That dispatch is timed apart, as "(after seg)".
+always the backbone. That dispatch is timed apart, as "(after seg)". `--seg --seg-first` is the order of the
+engine's `segmentation_timing = "current"` at 30 Hz instead: YuNet, segmentation, backbone.
 """
 from __future__ import annotations
 
@@ -368,11 +369,11 @@ def cmd_cadence(a) -> None:
     network too (its own hardware context, npu/lp_design.py) on every Nth frame from the first (N = 1: 30 Hz, 2: 15 Hz
     on the YuNet frames of --yunet-every 2), its alpha checked against the oracle (`test_longpipe.py ref`). The order
     per frame is the engine's (clearvideo/src/pipeline.rs `Enhance::frame`): YuNet, backbone, segmentation, except on
-    a frame after one that segmented: backbone, YuNet, segmentation. The resident dispatch right after a segmentation
-    call (it reloads the resident design) is timed apart, its label suffixed "(after seg)". --via shim: the shim of
-    a.dir (priority NORMAL), each whole call timed, with the calling thread's CPU time of the frame's calls. --via
-    xrt: pyxrt on the artifacts of a.dir, each entry timed, at priority NORMAL or XRT's default (HIGH). Exits non-zero
-    on any mismatch."""
+    a frame after one that segmented: backbone, YuNet, segmentation; with --seg-first (segmentation_timing "current"
+    at 30 Hz): YuNet, segmentation, backbone. The resident dispatch right after a segmentation call (it reloads the
+    resident design) is timed apart, its label suffixed "(after seg)". --via shim: the shim of a.dir (priority
+    NORMAL), each whole call timed, with the calling thread's CPU time of the frame's calls. --via xrt: pyxrt on the
+    artifacts of a.dir, each entry timed, at priority NORMAL or XRT's default (HIGH). Exits non-zero on any mismatch."""
     import resnet18 as R
     import yunet_ref
 
@@ -386,6 +387,9 @@ def cmd_cadence(a) -> None:
         sys.exit("--yunet-every must be at least 1")
     yn = a.yunet or a.yunet_every is not None
     seg_every = a.seg_every or (1 if a.seg else 0)
+    seg_first = a.seg_first
+    if seg_first and seg_every != 1:
+        sys.exit("--seg-first needs segmentation on every frame (--seg)")
     if seg_every:
         import test_longpipe as TL
 
@@ -403,9 +407,11 @@ def cmd_cadence(a) -> None:
         return k
 
     def order(i: int) -> tuple[bool, bool]:
-        """(YuNet before the backbone, YuNet after it) for frame i: after a segmenting frame YuNet follows."""
+        """(YuNet before the backbone, YuNet after it) for frame i: YuNet follows the backbone when the previous
+        frame's last call was segmentation (not with --seg-first: its last call is the backbone)."""
         yunet = yn and i % every == 0
-        return yunet and not seg_due(i - 1), yunet and seg_due(i - 1)
+        after = seg_due(i - 1) and not seg_first
+        return yunet and not after, yunet and after
 
     def check_alpha(alpha: np.ndarray, i: int) -> None:
         bad["seg"] += int((alpha.reshape(seg_want.shape[1:]) != seg_want[(i // seg_every) % len(seg_want)]).any())
@@ -424,21 +430,26 @@ def cmd_cadence(a) -> None:
             lat.setdefault(key("cvv_face"), []).append(dt)
             check_heads(out, k)
 
+        def segment(i):
+            alpha, dt, _ = seg.seg(seg_x[(i // seg_every) % len(seg_x)])
+            lat.setdefault("cvv_seg", []).append(dt)
+            last_seg[0] = True
+            check_alpha(alpha, i)
+
         def frame(i):
             c0 = time.thread_time()
             first, then = order(i)
             if first:
                 face(i)
+            if seg_first and seg_due(i):
+                segment(i)
             f, dt = shim.backbone(x[i % len(x)])
             lat.setdefault(key("cvv_backbone"), []).append(dt)
             bad["backbone"] += int((f != sums[i % len(x)].astype(np.float32) * scale).any())
             if then:
                 face(i)
-            if seg_due(i):
-                alpha, dt, _ = seg.seg(seg_x[(i // seg_every) % len(seg_x)])
-                lat.setdefault("cvv_seg", []).append(dt)
-                last_seg[0] = True
-                check_alpha(alpha, i)
+            if not seg_first and seg_due(i):
+                segment(i)
             lat.setdefault("calling thread CPU per frame", []).append((time.thread_time() - c0) * 1e3)
     else:
         prio = PRIORITY_NORMAL if a.priority == "normal" else None
@@ -465,10 +476,21 @@ def cmd_cadence(a) -> None:
             lat.setdefault(key("yunet"), []).append(d.run("yunet"))
             check_heads(d.read(4, yunet_ref.OUT_BYTES), k)
 
+        def segment(i):
+            t1 = time.perf_counter()
+            sd.write(0, seg_x[(i // seg_every) % len(seg_x)])
+            for e in seg_names:
+                lat.setdefault(e, []).append(sd.run(e))
+            last_seg[0] = True
+            check_alpha(sd.read(3, pl.o_bytes), i)
+            lat.setdefault("seg (all + io)", []).append((time.perf_counter() - t1) * 1e3)
+
         def frame(i):
             first, then = order(i)
             if first:
                 face(i)
+            if seg_first and seg_due(i):
+                segment(i)
             t0 = time.perf_counter()
             d.write(0, R.x_input(x[i % len(x)]))
             lat.setdefault(key("backbone_a"), []).append(d.run("backbone_a"))
@@ -478,14 +500,8 @@ def cmd_cadence(a) -> None:
             bad["backbone"] += int((got != sums[i % len(x)]).any())
             if then:
                 face(i)
-            if seg_due(i):
-                t1 = time.perf_counter()
-                sd.write(0, seg_x[(i // seg_every) % len(seg_x)])
-                for e in seg_names:
-                    lat.setdefault(e, []).append(sd.run(e))
-                last_seg[0] = True
-                check_alpha(sd.read(3, pl.o_bytes), i)
-                lat.setdefault("seg (all + io)", []).append((time.perf_counter() - t1) * 1e3)
+            if not seg_first and seg_due(i):
+                segment(i)
     for i in range(10):
         frame(i)
     lat.clear()
@@ -497,7 +513,8 @@ def cmd_cadence(a) -> None:
             time.sleep(w)
         frame(i)
     label = (("shim, NORMAL" if a.via == "shim" else f"pyxrt, {a.priority.upper()}")
-             + (f", + YuNet {30 / every:g} Hz" if yn else "") + (f", + seg {30 / seg_every:g} Hz" if seg_every else ""))
+             + (f", + YuNet {30 / every:g} Hz" if yn else "") + (f", + seg {30 / seg_every:g} Hz" if seg_every else "")
+             + (" first" if seg_first else ""))
     for k, v in lat.items():
         print(f"{k} ({label}) x{len(v)}: p50 {pct(v, .5):.3f} p99 {pct(v, .99):.3f} p99.9 {pct(v, .999):.3f} "
               f"max {max(v):.3f} ms")
@@ -613,6 +630,8 @@ def main() -> None:
     p.add_argument("--seg", action="store_true", help="the segmentation network with every backbone frame (30 Hz)")
     p.add_argument("--seg-every", type=int, metavar="N", help="the segmentation network on every Nth frame (the first "
                    "of each N; implies --seg: 2 = 15 Hz on the frames of --yunet-every 2, as the engine's light rate)")
+    p.add_argument("--seg-first", action="store_true", help="with --seg: segmentation before the backbone (after "
+                   "YuNet), as the engine's segmentation_timing = \"current\" at 30 Hz")
     p = sub.add_parser("fault")
     p.add_argument("dir", type=Path, help="the install or a staged version directory")
     p = sub.add_parser("profile")
