@@ -4,9 +4,9 @@
 //!
 //! Where the parts come from (`clearvideo::pipeline`):
 //! - **Mask.** The NPU segments the 512x320 network input of a frame's pre-chain output (the pre-chain's
-//!   `SegInput`, after the frame's backbone dispatch, on the NPU worker), and the next frame copies the alpha into
+//!   `SegInput`, after the frame's resident dispatches, on the NPU worker), and the next frame copies the alpha into
 //!   one of two R8 images (double-buffered) at the start of its pre submission B. So a frame's mask is normally one
-//!   frame old (`age` 1); at the light rate (`segmentation = "light"`, 15 Hz: the frames without face detection) it
+//!   frame old (`age` 1); at the light rate (`segmentation = "light"`, 15 Hz: the face-detection frames) it
 //!   is 1 or 2 frames old; after NPU errors the last valid mask stays, ageing. The images are written only between
 //!   frames, never while a post submission can read them.
 //! - **Fill.** Blur at the look's `blur` step, or the user's picture (`.cvbg`, uploaded off the frame thread). Image

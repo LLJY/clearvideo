@@ -91,7 +91,7 @@ pub enum Segmentation {
     /// Every frame (30 Hz).
     #[default]
     Full,
-    /// The frames without face detection (15 Hz): half the NPU time.
+    /// The frames with face detection (15 Hz): half the NPU time.
     Light,
 }
 

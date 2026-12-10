@@ -12,14 +12,16 @@
 //! Person segmentation, while `background` is blur or image, runs on a third thread (`cv-seg`). It opens its NPU
 //! handle (about 121 ms) when a session's first frame wants it, closes it (about 10 ms) when the background turns
 //! off or the session ends, and reopens it with backoff after an error. A frame that segments writes the network
-//! input at the end of pre submission B and starts the call after its backbone: the call (about 9.5 ms) runs while
-//! the frame finishes its post-chain, in the time the NPU would idle until the next frame's YuNet. The next frame
+//! input at the end of pre submission B and starts the call after its resident dispatches: the call (about 9.5 ms)
+//! runs while the frame finishes its post-chain, in the time the NPU would idle until the next frame. The next frame
 //! joins it before its own pre submission B, which first copies the alpha into the older of two mask images: the
 //! mask is one frame late and the frame never waits on the camera's cadence. Every NPU call holds the one `NpuLink`,
-//! so segmentation never overlaps YuNet or the backbone (the first resident dispatch after it reloads the resident
-//! design, about 1.9 ms). At the light rate only the frames without face detection segment. The post-chain's
-//! hand-off (`cv_post::Background`) carries the latest valid mask, or none (the start, an outage, a build without
-//! segmentation: the whole frame is background).
+//! so segmentation never overlaps YuNet or the backbone. The first resident dispatch after a segmentation call
+//! reloads the resident design: about 1.9 ms more for the backbone, about 3 ms for YuNet (a single dispatch then
+//! nearly 5 ms long). So the backbone is always the one that pays: at the full rate a detection frame runs YuNet
+//! after its backbone (instead of beside pre submission B), and at the light rate only the detection frames segment.
+//! The post-chain's hand-off (`cv_post::Background`) carries the latest valid mask, or none (the start, an outage, a
+//! build without segmentation: the whole frame is background).
 
 use crate::face::{FaceTracker, SlotState};
 use crate::look::{BackgroundMode, Look, Segmentation, load_cvbg};
@@ -378,6 +380,8 @@ struct Enhance {
     seg_wanted: bool,
     /// A segmentation call was started and not joined yet.
     seg_pending: bool,
+    /// The NPU's last call was segmentation: the next resident dispatch reloads the resident design.
+    seg_before: bool,
     /// The last frame wrote the segmentation input (and started its call).
     seg_ran: bool,
     seg_ms: Option<f32>,
@@ -414,6 +418,7 @@ impl Enhance {
             frames: 0,
             seg_wanted: false,
             seg_pending: false,
+            seg_before: false,
             seg_ran: false,
             seg_ms: None,
             background: None,
@@ -471,11 +476,16 @@ impl Enhance {
         // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.
         self.face.tick(ts_ns, !self.npu.link().down);
         let detect = self.face.due();
-        // The face input only on a detection frame, and YuNet on it while the GPU runs submission B.
+        // YuNet overlaps submission B, unless the NPU's last call was segmentation: the first resident dispatch after
+        // one reloads the resident design, which costs YuNet about 3 ms (a single dispatch of nearly 5 ms) and the
+        // backbone about 1.9 ms, so YuNet then follows the backbone.
+        let after_seg = std::mem::take(&mut self.seg_before);
+        let face_early = detect && !after_seg;
+        // The face input only on a detection frame.
         let luma = self.npu.luma();
         let pre = self.pre.submit_a(gpu, input, detect.then_some(&*luma))?;
         drop(luma);
-        if detect {
+        if face_early {
             self.npu.start_face(self.tables);
         }
         // The previous frame's segmentation call: its mask is this frame's (one frame late), uploaded first thing in
@@ -489,20 +499,33 @@ impl Enhance {
                 fresh = seg_on.then_some(source);
             }
         }
-        // This frame's segmentation: every frame (full) or the frames without face detection (light), once the
-        // handle is open. Its input is the last pass of submission B.
-        self.seg_ran = seg_on && (self.bg.rate == Segmentation::Full || !detect) && self.npu.seg_ready();
+        // This frame's segmentation: every frame (full) or the frames with face detection (light: the next frame's
+        // backbone pays the reload, never YuNet), once the handle is open. Its input is the last pass of submission B.
+        self.seg_ran = seg_on && (self.bg.rate == Segmentation::Full || detect) && self.npu.seg_ready();
         let seg_input = self.seg_ran.then(|| self.npu.seg_input());
         let alpha = fresh.map(|_| self.npu.seg_alpha());
         let work = SegWork { input: seg_input.as_deref(), mask: alpha.as_deref().map(|a| (a, self.masks.next())) };
         let pre = pre.submit_b(gpu, work);
         drop((seg_input, alpha));
         // Joined whatever submission B did: a face job never outlives its frame.
-        let found = if detect { self.npu.join_face() } else { Ok(None) };
+        let found = if face_early { self.npu.join_face() } else { Ok(None) };
         let pre = pre?;
         if let Some(source) = fresh {
             self.masks.uploaded(source);
         }
+        self.backbone_ms = None;
+        let backbone = self.npu.link().dispatch(self.tables, |npu| npu.backbone(pre.rgb224))?;
+        // A detection frame after a segmentation call: YuNet now, while the CPU folds the tables.
+        let face_late = detect && !face_early;
+        if face_late {
+            self.npu.start_face(self.tables);
+        }
+        if let Some((feat, ms)) = backbone {
+            self.svdlut.update(&feat, SVDLUT_EMA);
+            self.tables = true;
+            self.backbone_ms = Some(ms);
+        }
+        let found = if face_late { self.npu.join_face() } else { found };
         self.face_ms = None;
         let mut ran = false;
         if let Some((faces, ms)) = found? {
@@ -512,16 +535,11 @@ impl Enhance {
         self.face.settle();
         // The primary's detection score, if this round matched it.
         self.detection = ran.then(|| self.face.primary().and_then(|p| self.face.slots()[p].as_ref()?.score()));
-        self.backbone_ms = None;
-        if let Some((feat, ms)) = self.npu.link().dispatch(self.tables, |npu| npu.backbone(pre.rgb224))? {
-            self.svdlut.update(&feat, SVDLUT_EMA);
-            self.tables = true;
-            self.backbone_ms = Some(ms);
-        }
-        // Segmentation after the backbone, on cv-seg, while this frame finishes (the next one joins it).
+        // Segmentation after the frame's resident dispatches, on cv-seg, while this frame finishes (the next one joins
+        // it).
         if self.seg_ran {
             self.npu.start_seg(frame);
-            self.seg_pending = true;
+            (self.seg_pending, self.seg_before) = (true, true);
         }
         let background = handoff(&self.bg, &self.masks, frame, pre.flow);
         self.background = background.as_ref().map(|b| BackgroundScalars {
