@@ -717,6 +717,7 @@ class BackgroundLookTest(TempDirCase):
         for line, active, written in [
             (None, "inactive", Look(room=1)),
             (None, "active", Look(room=1)),
+            ("available", "failed", Look(room=1)),  # the last line of a fatal exit
             ("unavailable no segmentation in this NPU build", "active", Look(room=1)),
             ("available", "active", picture),
         ]:
@@ -817,7 +818,8 @@ class BackgroundStatusTest(TempDirCase):
             (None, "failed", (False, "engine not running")),
             (None, None, (False, "engine not running")),  # systemd not read yet, or gone
             ("available", "active", (True, "")),
-            ("available", "failed", (True, "")),  # left by a fatal exit: what the last engine could do
+            ("available", "failed", (False, "engine not running")),  # the last line of a fatal exit is not trusted
+            ("error NPU reset", "activating", (False, "engine starting")),
             ("unavailable no segmentation in this NPU build", "active", (False, "no segmentation in this NPU build")),
             ("unavailable", "active", (False, "not supported by this engine")),
             ("error NPU reset, retrying", "active", (True, "NPU reset, retrying")),
@@ -850,7 +852,7 @@ class BackgroundStatusTest(TempDirCase):
         ]
         for line, converting, expected in cases:
             with self.subTest(line=line, converting=converting):
-                status = tray.parse_background_status(line, "inactive")
+                status = tray.parse_background_status(line, "inactive" if line is None else "active")
                 self.assertEqual(tray.background_menu(status, converting), expected)
         long = tray.background_menu(tray.BackgroundStatus(True), "x" * 200).choose
         self.assertLessEqual(len(long), len("Converting …") + tray.RECENT_LABEL_MAX)

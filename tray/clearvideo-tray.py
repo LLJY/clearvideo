@@ -7,8 +7,8 @@ A change is written atomically and the engine's main process gets SIGHUP (`syste
 applies without a restart. The status comes from the unit's state (systemd's D-Bus signals) plus the engine's files in
 $XDG_RUNTIME_DIR/clearvideo/ (`state`, and `background` where the engine says whether it can blur or replace the
 background), through an inotify directory monitor. Nothing polls: everything is read once at start and then updated
-only by events. Without a `background` file, no running engine can blur or replace the background: the tray then
-offers only Off, so it never writes background keys an older engine would reject.
+only by events. Unless the unit is active and its engine has written `background`, the tray offers only Off for the
+background, so it never writes background keys an older engine would reject.
 
 Background pictures are converted to the engine's .cvbg by cvbg.py (beside this script), in its own process group.
 
@@ -464,12 +464,13 @@ def parse_background_status(line: str | None, active: str | None) -> BackgroundS
     """The engine's `background` file: `available`; `unavailable <why>` for the life of the engine (no segmentation
     in its NPU build or shim, or no enhancement); `error <why>` while segmentation fails (the engine retries, and
     meanwhile treats the whole frame as background). An engine that can blur writes the file before it reports
-    ready and removes it on a clean exit, so no file means no engine running, or one from before background support
-    that would reject background keys in look.toml. The unit's ActiveState `active` tells these apart."""
-    if line is None:
-        if active in ("active", "reloading"):
-            return BackgroundStatus(False, "needs a newer ClearVideo engine")
+    ready (so before its unit is active) and removes it on a clean exit. The file counts only while the unit's
+    ActiveState `active` is active: a fatal exit leaves its last line behind. An active unit without the file runs an
+    engine from before background support, which would reject background keys in look.toml."""
+    if active not in ("active", "reloading"):
         return BackgroundStatus(False, "engine starting" if active == "activating" else "engine not running")
+    if line is None:
+        return BackgroundStatus(False, "needs a newer ClearVideo engine")
     word, _, rest = line.partition(" ")
     if word == "unavailable":
         return BackgroundStatus(False, _one_line(rest) or "not supported by this engine")
@@ -1115,7 +1116,7 @@ class ClearVideoTray:
 
     def _render(self):
         sd = self._systemd
-        self._render_background()  # without a background file, its message follows the unit's state
+        self._render_background()  # it follows the unit's state too
         if not sd.up:
             return  # the status says systemd is gone (or nothing was read yet) until it is back
         if sd.active is not None:
