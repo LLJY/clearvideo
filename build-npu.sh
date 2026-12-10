@@ -138,9 +138,10 @@ done
 
 # The integer calibration (`npu/oracle.py calibrate`, `npu/longpipe.py calibrate`, written to $WORK/<net>_q.npz) needs
 # recorded takes. Without a local one, use the published calibration: the same files this project's NPU builds use
-# (c2 = c1's resnet18_q.npz and yunet640x640_q.npz, byte for byte, plus longpipe_q.npz).
+# (c2 = c1's resnet18_q.npz and yunet640x640_q.npz, byte for byte, plus longpipe_q.npz, with NOTICE.txt and the
+# licence texts of the three source models).
 CALIB_URL=https://github.com/LLJY/clearvideo/releases/download/npu-calib-c2/clearvideo-npu-calib-c2.tar.gz
-CALIB_SHA256=3439b4fce0947c52892afe0a7ed782588d227efefae74f266d4add31055e41df
+CALIB_SHA256=bb71f501d38d025497ce1a11e6564e672501f196346b88dcaae46be0ca92cb29
 calib_missing=()
 for f in resnet18_q.npz yunet640x640_q.npz longpipe_q.npz; do [[ -f "$WORK/$f" ]] || calib_missing+=("$f"); done
 if (( ${#calib_missing[@]} )); then

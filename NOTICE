@@ -29,8 +29,27 @@ MIT License, Copyright (c) 2026 Sam Bhattacharyya
   - npu/ runs an integer version of its medium landscape network (medium_matting_landscape.onnx, weights release
     v0.0.5) for background blur and replacement. The NPU calibration release npu-calib-c2 (longpipe_q.npz) holds
     its weights quantized, derived from that model; npu/longpipe.py and bench/seg_eval.py read the ONNX model.
+    Its weights licence (https://github.com/sb2702/longpipe/blob/main/WEIGHTS_LICENSE) is reproduced below.
 
 PPR10K (Liang et al., "PPR10K: A Large-Scale Portrait Photo Retouching Dataset with Human-Region Mask and
 Group-Level Consistency", CVPR 2021) is the dataset the SVDLUT checkpoints were trained on.
 
-The Apache License 2.0 text is in bench/parity/LICENSE-Apache-2.0.
+The Apache License 2.0 text is in bench/parity/LICENSE-Apache-2.0. The npu-calib-c2 release tarball carries
+NOTICE.txt and the three licence texts beside the calibration files.
+
+Longpipe model weights: MIT License
+
+Copyright (c) 2026 Sam Bhattacharyya
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of these model weights and associated
+files (the "Weights"), to deal in the Weights without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Weights, and to permit persons to
+whom the Weights are furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+the Weights.
+
+THE WEIGHTS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE WEIGHTS OR THE USE OR OTHER DEALINGS IN THE WEIGHTS.
