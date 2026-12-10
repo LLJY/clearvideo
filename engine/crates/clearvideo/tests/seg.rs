@@ -228,8 +228,9 @@ fn paced_timing() {
             look.background != BackgroundMode::Off && look.segmentation == full && look.segmentation_timing == current;
         // Index 1: the backbone after a segmentation call; YuNet, and the processing of a detection frame, when YuNet
         // follows the backbone.
-        let (mut processing, mut latency, mut seg, mut post) =
-            ([Vec::new(), Vec::new()], Vec::new(), Vec::new(), Vec::new());
+        // The post-chain's GPU ms, and of that its background passes (before the final pass).
+        let (mut processing, mut latency, mut seg, mut post, mut post_bg) =
+            ([Vec::new(), Vec::new()], Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut backbone, mut face) = ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
         let mut after_seg = false;
         let start = Instant::now();
@@ -247,6 +248,7 @@ fn paced_timing() {
                 processing[(late && detect) as usize].push((done - t0).as_secs_f64() * 1e3);
                 latency.push((done - tick).as_secs_f64() * 1e3);
                 post.push(t.post.unwrap().total() as f64);
+                post_bg.push(t.post.unwrap().background.total() as f64);
                 backbone[(after_seg || seg_first) as usize].push(t.backbone_ms.unwrap() as f64);
                 face[late as usize].extend(t.face_ms.map(f64::from));
                 seg.extend(t.seg_ms.map(f64::from));
@@ -267,7 +269,7 @@ fn paced_timing() {
             stats(processing[0].clone())
         );
         println!("    latency           {}", stats(latency));
-        println!("    post-chain GPU    {}", stats(post));
+        println!("    post-chain GPU    {}   background passes {}", stats(post), stats(post_bg));
         println!("    backbone          {}   after seg {}", stats(backbone[0].clone()), stats(backbone[1].clone()));
         println!("    YuNet             {}   late {}", stats(face[0].clone()), stats(face[1].clone()));
         println!("    seg call          {}", stats(seg));
