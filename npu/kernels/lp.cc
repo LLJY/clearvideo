@@ -47,7 +47,7 @@ static inline void copy64(uint8_t *__restrict d, const uint8_t *__restrict s, in
 }
 
 // bytes (a multiple of 16) from src to dst, both 16-byte aligned
-static void copy16(uint8_t *__restrict d, const uint8_t *__restrict s, int bytes) {
+__attribute__((noinline)) static void copy16(uint8_t *__restrict d, const uint8_t *__restrict s, int bytes) {
   int i = 0;
   for (; i + 64 <= bytes; i += 64)
     aie::store_unaligned_v(d + i, aie::load_unaligned_v<64>(s + i, 16), 16);
@@ -55,7 +55,7 @@ static void copy16(uint8_t *__restrict d, const uint8_t *__restrict s, int bytes
     aie::store_v((int16_t *)(d + i), aie::load_v<8>((const int16_t *)(s + i)));
 }
 
-static void zero16(uint8_t *d, int bytes) {
+__attribute__((noinline)) static void zero16(uint8_t *d, int bytes) {
   int i = 0;
   const aie::vector<int16, 32> z = aie::zeros<int16, 32>();
   for (; i + 64 <= bytes; i += 64)
@@ -224,13 +224,28 @@ static void copy_span(const ActSeg &S, int a, int row, int off, int m, const uin
 }
 
 // ---- weights / compute ------------------------------------------------------------------------------------
-alignas(64) static int32_t sums[128]; // one tile pair's sums: [tile 0 hi, tile 1 hi, tile 0 lo, tile 1 lo][32]
+// The sums of a pass are [slice][tile][32] int32 (a tile: 4 pixels x 8 channels). A single-chunk op keeps a batch of
+// tiles in BSUM; a multi-chunk op's chunks accumulate in place in its PART region, which the last chunk's epilogue reads.
+constexpr int BATCH = 8; // tiles per batch
+alignas(64) static int32_t bsum[2 * BATCH * 32];
+alignas(64) static int32_t rep[64]; // the block's bias[32], mult[32]: its 8 channels' values for each of 4 pixels
 
-static inline void store_sums(MM &ah0, MM &ah1, MM &al0, MM &al1) {
-  aie::store_v(sums, ah0.template to_vector<int32>(0));
-  aie::store_v(sums + 32, ah1.template to_vector<int32>(0));
-  aie::store_v(sums + 64, al0.template to_vector<int32>(0));
-  aie::store_v(sums + 96, al1.template to_vector<int32>(0));
+static inline void acc_load(MM &m, const int32_t *p) { m = MM(aie::load_v<32>(p)); }
+
+static inline void acc_init(MM &ah0, MM &ah1, MM &al0, MM &al1, const int32_t *ih, const int32_t *il) {
+  if (ih) { // a later chunk continues the sums of the earlier ones
+    acc_load(ah0, ih);
+    acc_load(ah1, ih + 32);
+    acc_load(al0, il);
+    acc_load(al1, il + 32);
+  }
+}
+
+static inline void acc_store(MM &ah0, MM &ah1, MM &al0, MM &al1, int32_t *oh, int32_t *ol) {
+  aie::store_v(oh, ah0.template to_vector<int32>(0));
+  aie::store_v(oh + 32, ah1.template to_vector<int32>(0));
+  aie::store_v(ol, al0.template to_vector<int32>(0));
+  aie::store_v(ol + 32, al1.template to_vector<int32>(0));
 }
 
 #define LP_MAC4(a0, a1, bh, bl)                                                                                     \
@@ -239,20 +254,24 @@ static inline void store_sums(MM &ah0, MM &ah1, MM &al0, MM &al1) {
   ah1.mac(a1, bh);                                                                                                  \
   al1.mac(a1, bl)
 
-// The sums of a tile pair (tiles t, t + 1 of 4 pixels) over nib input blocks. p: tile t of row slot 0 of the first
-// block (int16 elements), ibs / rowb: elements between blocks / rows, ps: elements between a stride-2 row's planes;
-// wh / wl: the pair's hi / lo weight slices [ib][tap][8 ic][8 oc].
-using MacFn = void (*)(const int16_t *p, int ibs, int rowb, int ps, int nib, const int8_t *wh, const int8_t *wl);
+// The sums of a tile pair (tiles t, t + 1 of 4 pixels) over nib input blocks, continuing ih / il (hi / lo sums of the
+// two tiles) when given, into oh / ol. p: tile t of row slot 0 of the first block (int16 elements), ibs / rowb:
+// elements between blocks / rows, ps: elements between a stride-2 row's planes; wh / wl: the pair's hi / lo weight
+// slices [ib][tap][8 ic][8 oc].
+using MacFn = void (*)(const int16_t *p, int ibs, int rowb, int ps, int nib, const int8_t *wh, const int8_t *wl,
+                       const int32_t *ih, const int32_t *il, int32_t *oh, int32_t *ol);
 
 // 1x1
-static void mac1(const int16_t *p, int ibs, int, int, int nib, const int8_t *wh, const int8_t *wl) {
+static void mac1(const int16_t *p, int ibs, int, int, int nib, const int8_t *wh, const int8_t *wl, const int32_t *ih,
+                 const int32_t *il, int32_t *oh, int32_t *ol) {
   MM ah0, al0, ah1, al1;
+  acc_init(ah0, ah1, al0, al1, ih, il);
   for (int ib = 0; ib < nib; ib++) {
     const v32i16 a0 = aie::load_v<32>(p + ib * ibs), a1 = aie::load_v<32>(p + ib * ibs + 32);
     const v64i8 bh = aie::load_v<64>(wh + ib * 64), bl = aie::load_v<64>(wl + ib * 64);
     LP_MAC4(a0, a1, bh, bl);
   }
-  store_sums(ah0, ah1, al0, al1);
+  acc_store(ah0, ah1, al0, al1, oh, ol);
 }
 
 // One input row of a tile pair, KxK stride 1: tap dx of a tile is the tile's vector shifted by dx - K / 2 pixels,
@@ -301,8 +320,10 @@ static inline void row_s2(MM &ah0, MM &al0, MM &ah1, MM &al1, const int16_t *r, 
 
 // KxK: the 3x3's rows are unrolled, the 5x5's (the depthwise ones: one block) looped
 template <int K, int S>
-static void mac_k(const int16_t *p, int ibs, int rowb, int ps, int nib, const int8_t *wh, const int8_t *wl) {
+static void mac_k(const int16_t *p, int ibs, int rowb, int ps, int nib, const int8_t *wh, const int8_t *wl,
+                  const int32_t *ih, const int32_t *il, int32_t *oh, int32_t *ol) {
   MM ah0, al0, ah1, al1;
+  acc_init(ah0, ah1, al0, al1, ih, il);
   AIE_LOOP_NO_UNROLL
   for (int ib = 0; ib < nib; ib++) {
     const int16_t *pb = p + ib * ibs;
@@ -325,7 +346,46 @@ static void mac_k(const int16_t *p, int ibs, int rowb, int ps, int nib, const in
       }
     }
   }
-  store_sums(ah0, ah1, al0, al1);
+  acc_store(ah0, ah1, al0, al1, oh, ol);
+}
+
+// y = clip(rne_S(mult (2^6 hi + lo + bias) [+ skipm sk]), lo, hi) of nt tiles: hi / lo [tile][32] int32 sums, dst / sk
+// [tile][32] int16. WIDE: the sum in 64 bits (the int32 one could overflow).
+template <bool SKIP, bool WIDE>
+static void epi(const int32_t *__restrict hi, const int32_t *__restrict lo, int16_t *__restrict dst,
+                const int16_t *__restrict sk, int nt, int shift, int vlo, int vhi, int skipm) {
+  const v32i32 bias = aie::load_v<32>(rep), mult = aie::load_v<32>(rep + 32);
+  const v32i16 lov = aie::broadcast<int16, 32>((int16_t)vlo), hiv = aie::broadcast<int16, 32>((int16_t)vhi);
+  const v32i32 smv = aie::broadcast<int32, 32>(skipm);
+  AIE_LOOP_MIN_ITERATION_COUNT(2)
+  for (int i = 0; i < nt; i++) {
+    const v32i32 vh = aie::load_v<32>(hi + 32 * i), vl = aie::load_v<32>(lo + 32 * i);
+    aie::accum<acc64, 32> p;
+    if constexpr (WIDE) { // 2^6 mult acc_hi + mult (acc_lo + bias) in 64 bits
+      p = aie::mul(vh, aie::upshift(mult, 6));
+      p = aie::mac(p, aie::add(vl, bias), mult);
+    } else {
+      p = aie::mul(aie::add(aie::add(aie::upshift(vh, 6), vl), bias), mult);
+    }
+    if constexpr (SKIP)
+      p = aie::mac(p, aie::unpack(aie::load_v<32>(sk + 32 * i)), smv);
+    v32i16 y = p.template to_vector<int16>(shift);
+    aie::store_v(dst + 32 * i, aie::max(aie::min(y, hiv), lov));
+  }
+}
+
+// The head: channel 0 of each pixel through the alpha table, nt tiles of 4 u8 pixels
+static void epi_alpha(const int32_t *__restrict hi, const int32_t *__restrict lo, uint8_t *__restrict dst,
+                      const uint8_t *__restrict lut, int nt, int shift, int vlo, int vhi) {
+  const v32i32 bias = aie::load_v<32>(rep), mult = aie::load_v<32>(rep + 32);
+  const v32i16 lov = aie::broadcast<int16, 32>((int16_t)vlo), hiv = aie::broadcast<int16, 32>((int16_t)vhi);
+  for (int i = 0; i < nt; i++) {
+    const v32i32 vh = aie::load_v<32>(hi + 32 * i), vl = aie::load_v<32>(lo + 32 * i);
+    aie::accum<acc64, 32> p = aie::mul(aie::add(aie::add(aie::upshift(vh, 6), vl), bias), mult);
+    const v32i16 y = aie::max(aie::min(p.template to_vector<int16>(shift), hiv), lov);
+    for (int m = 0; m < 4; m++)
+      dst[4 * i + m] = lut[y.get(m * 8) + 128];
+  }
 }
 
 // One weight slot: output block group `s / nchunk` (nob blocks), input chunk `s % nchunk`, over every tile pair of
@@ -339,13 +399,13 @@ static void conv_slot(const int32_t *t, uint8_t *ar, const uint8_t *wb, int s) {
   const int16_t *in = (const int16_t *)(ar + t[F_IN_OFF]);
   const int slice = nob * n * 64;
   const uint8_t *lut = wb + LP_LUT_AT;
-  const int shift = t[F_SHIFT], flags = t[F_FLAGS];
+  const int shift = t[F_SHIFT], flags = t[F_FLAGS], vlo = t[F_LO], vhi = t[F_HI], skipm = t[F_SKIPM];
   const bool skip = t[F_S0_KIND + (t[F_NSEG] - 1) * SG_N + SG_KIND] == 1, alpha = (flags & LP_FL_ALPHA) != 0;
   const bool last = kc == nchunk - 1, wide = (flags & LP_FL_WIDE) != 0;
-  const v32i16 lov = aie::broadcast<int16, 32>((int16_t)t[F_LO]), hiv = aie::broadcast<int16, 32>((int16_t)t[F_HI]);
-  const v32i32 skipm = aie::broadcast<int32, 32>(t[F_SKIPM]);
   const MacFn mac = K == 1 ? mac1 : K == 3 ? (stride == 1 ? mac_k<3, 1> : mac_k<3, 2>) : (stride == 1 ? mac_k<5, 1> : mac_k<5, 2>);
   int32_t *part = (int32_t *)(ar + t[F_PART_OFF]);
+  int16_t *stage = (int16_t *)(ar + t[F_STAGE_OFF]);
+  const int16_t *skp = (const int16_t *)(ar + t[F_SKIP_OFF]);
   const int plen = R * tpn * 32;
   for (int bl = 0; bl < nob; bl++) {
     const int blk = grp * nob + bl;
@@ -355,49 +415,32 @@ static void conv_slot(const int32_t *t, uint8_t *ar, const uint8_t *wb, int s) {
     const int32_t *aux = (const int32_t *)(wb + LP_SLOT_W + bl * 64);
     const aie::vector<int32, 8> b8 = aie::load_v<8>(aux), m8 = aie::load_v<8>(aux + 8);
     const aie::vector<int32, 16> b16 = aie::concat(b8, b8), m16 = aie::concat(m8, m8);
-    const v32i32 bias = aie::concat(b16, b16), mult = aie::concat(m16, m16);
+    aie::store_v(rep, aie::concat(b16, b16));
+    aie::store_v(rep + 32, aie::concat(m16, m16));
     const int16_t *inb = in + (dw ? blk : kc * icbc) * ibs;
     for (int rr = 0; rr < R; rr++) {
       const int16_t *row = inb + rr * stride * rowb;
-      for (int tp = 0; tp < tpn; tp += 2) {
+      for (int tile = 0, nt; tile < tpn; tile += nt) {
+        nt = imin(BATCH, tpn - tile);
+        int32_t *oh = nchunk == 1 ? bsum : part + (rr * tpn + tile) * 32;
+        int32_t *ol = nchunk == 1 ? bsum + BATCH * 32 : oh + plen;
 #ifndef LP_PROF_NOMAC
-        mac(row + tp * 32, ibs, rowb, ps, icbc, wh, wl);
+        for (int u = 0; u < nt; u += 2)
+          mac(row + (tile + u) * 32, ibs, rowb, ps, icbc, wh, wl, kc ? oh + u * 32 : nullptr, kc ? ol + u * 32 : nullptr,
+              oh + u * 32, ol + u * 32);
 #endif
 #ifndef LP_PROF_NOEPI
-        for (int q = 0; q < 2; q++) {
-          const int tp1 = tp + q;
-          v32i32 vh = aie::load_v<32>(sums + 32 * q), vl = aie::load_v<32>(sums + 64 + 32 * q);
-          int32_t *pt = part + (rr * tpn + tp1) * 32;
-          if (kc > 0) {
-            vh = aie::add(vh, aie::load_v<32>(pt));
-            vl = aie::add(vl, aie::load_v<32>(pt + plen));
-          }
-          if (!last) {
-            aie::store_v(pt, vh);
-            aie::store_v(pt + plen, vl);
-            continue;
-          }
-          aie::accum<acc64, 32> p;
-          if (wide) { // 2^6 mult acc_hi + mult (acc_lo + bias) in 64 bits: the int32 sum could overflow
-            p = aie::mul(vh, aie::upshift(mult, 6));
-            p = aie::mac(p, aie::add(vl, bias), mult);
-          } else {
-            p = aie::mul(aie::add(aie::add(aie::upshift(vh, 6), vl), bias), mult);
-          }
-          if (skip) {
-            const v32i16 sk = aie::load_v<32>((const int16_t *)(ar + t[F_SKIP_OFF]) + ((rr * nb + blk) * npx + tp1 * 4) * 8);
-            p = aie::mac(p, aie::unpack(sk), skipm);
-          }
-          v32i16 y = p.template to_vector<int16>(shift);
-          y = aie::max(aie::min(y, hiv), lov);
-          if (alpha) {
-            uint8_t *st8 = ar + t[F_STAGE_OFF] + rr * npx + tp1 * 4;
-            for (int m = 0; m < 4; m++)
-              st8[m] = lut[y.get(m * 8) + 128];
-          } else {
-            aie::store_v((int16_t *)(ar + t[F_STAGE_OFF]) + ((rr * nb + blk) * npx + tp1 * 4) * 8, y);
-          }
-        }
+        if (!last)
+          continue;
+        const int off = ((rr * nb + blk) * npx + tile * 4) * 8;
+        if (alpha)
+          epi_alpha(oh, ol, ar + t[F_STAGE_OFF] + rr * npx + tile * 4, lut, nt, shift, vlo, vhi);
+        else if (wide)
+          skip ? epi<true, true>(oh, ol, stage + off, skp + off, nt, shift, vlo, vhi, skipm)
+               : epi<false, true>(oh, ol, stage + off, skp + off, nt, shift, vlo, vhi, skipm);
+        else
+          skip ? epi<true, false>(oh, ol, stage + off, skp + off, nt, shift, vlo, vhi, skipm)
+               : epi<false, false>(oh, ol, stage + off, skp + off, nt, shift, vlo, vhi, skipm);
 #endif
       }
     }
