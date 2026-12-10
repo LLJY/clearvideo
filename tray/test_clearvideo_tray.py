@@ -701,6 +701,36 @@ class BackgroundLookTest(TempDirCase):
         tray.ClearVideoTray._on_reset(fake, None)
         self.assertEqual(looks, [Look(**background)])
 
+    def test_no_new_background_keys_while_no_engine_can_blur(self):
+        """With no engine that can blur (none running, an older one, one without segmentation), only Off applies: a
+        picture whose conversion ends then is not switched on, and a look without background keys gains none."""
+        current = Look(room=1, background="blur", blur=2, edge=-1)
+        wanted = current._replace(room=2, background="image", background_image=IMAGE, segmentation="light")
+        self.assertEqual(tray.keep_background(current, wanted), current._replace(room=2))
+        self.assertEqual(
+            tray.keep_background(current, wanted._replace(background="off")),
+            current._replace(room=2, background="off"),
+        )
+        never = tray.keep_background(Look(), Look(face=1, background="blur", blur=1, edge=2))
+        self.assertEqual(tray.format_look(never), tray.format_look(Look(face=1)))
+        picture = Look(room=1, background="image", background_image=IMAGE)
+        for line, active, written in [
+            (None, "inactive", Look(room=1)),
+            (None, "active", Look(room=1)),
+            ("unavailable no segmentation in this NPU build", "active", Look(room=1)),
+            ("available", "active", picture),
+        ]:
+            with self.subTest(line=line, active=active):
+                submitted = []
+                fake = types.SimpleNamespace(
+                    look=Look(room=1), _background_line=line, _systemd=types.SimpleNamespace(active=active),
+                    _sync_radios=lambda: None, _submit=lambda *args: submitted.append(args), look_file=self.file,
+                    unit=UNIT,
+                )
+                fake._background_status = lambda fake=fake: tray.ClearVideoTray._background_status(fake)
+                tray.ClearVideoTray._set_look(fake, picture)
+                self.assertEqual(submitted, [(False, tray.apply_look, self.file, written, UNIT)])
+
     def test_image_mode_needs_a_usable_picture(self):
         picture = self.dir / "a.cvbg"
         with_picture = Look(blur=1, background_image=str(picture))
@@ -727,10 +757,11 @@ class BackgroundLookTest(TempDirCase):
 class BackgroundMenuWidgetsTest(TempDirCase):
     """The real Gtk menu, built without an indicator, systemd or engine."""
 
-    def build(self, look, line):
+    def build(self, look, line, active="active"):
         t = tray.ClearVideoTray.__new__(tray.ClearVideoTray)
         t.look, t.backgrounds, t.indicator = look, self.dir / "backgrounds", None
-        t._background, t._converting = tray.parse_background_status(line), None
+        t._background_line, t._converting = line, None
+        t._systemd = types.SimpleNamespace(active=active)
         t._build_menu()
         return t
 
@@ -752,11 +783,14 @@ class BackgroundMenuWidgetsTest(TempDirCase):
         )
 
     def test_options_are_greyed_out_together(self):
-        for line, on in [("available", True), ("error NPU reset", True), ("unavailable no seg", False)]:
+        for line, on in [("available", True), ("error NPU reset", True), ("unavailable no seg", False), (None, False)]:
             with self.subTest(line):
                 t = self.build(Look(background="image"), line)
                 options = (t._mi_strength, t._mi_edge, t._mi_quality, t._mi_timing)
                 self.assertEqual([item.get_sensitive() for item in options], [on] * 4)
+                self.assertEqual([item.get_sensitive() for _, item, _ in t._radios["background"]], [True, on, on])
+        self.assertEqual(t._mi_bg_note.get_label(), "Unavailable: needs a newer ClearVideo engine")
+        self.assertTrue(t._mi_bg_note.get_visible())
 
     def test_picking_an_edge_step_or_a_timing_applies_it(self):
         t = self.build(Look(background="blur", blur=-1), "available")
@@ -776,17 +810,23 @@ class BackgroundMenuWidgetsTest(TempDirCase):
 class BackgroundStatusTest(TempDirCase):
     def test_engine_background_lines(self):
         cases = [
-            (None, (True, "")),  # no file: stopped, or an engine from before the file
-            ("available", (True, "")),
-            ("unavailable no segmentation in this NPU build", (False, "no segmentation in this NPU build")),
-            ("unavailable", (False, "not supported by this engine")),
-            ("error NPU reset, retrying", (True, "NPU reset, retrying")),
-            ("error", (True, "engine error")),
-            ("a word from a newer engine", (True, "")),
+            (None, "active", (False, "needs a newer ClearVideo engine")),  # up, but from before the file
+            (None, "reloading", (False, "needs a newer ClearVideo engine")),
+            (None, "activating", (False, "engine starting")),
+            (None, "inactive", (False, "engine not running")),
+            (None, "failed", (False, "engine not running")),
+            (None, None, (False, "engine not running")),  # systemd not read yet, or gone
+            ("available", "active", (True, "")),
+            ("available", "failed", (True, "")),  # left by a fatal exit: what the last engine could do
+            ("unavailable no segmentation in this NPU build", "active", (False, "no segmentation in this NPU build")),
+            ("unavailable", "active", (False, "not supported by this engine")),
+            ("error NPU reset, retrying", "active", (True, "NPU reset, retrying")),
+            ("error", "active", (True, "engine error")),
+            ("a word from a newer engine", "active", (True, "")),
         ]
-        for line, expected in cases:
-            with self.subTest(line):
-                self.assertEqual(tray.parse_background_status(line), expected)
+        for line, active, expected in cases:
+            with self.subTest(line=line, active=active):
+                self.assertEqual(tray.parse_background_status(line, active), expected)
 
     def test_menu_state(self):
         every = {"off": True, "blur": True, "image": True}
@@ -805,10 +845,13 @@ class BackgroundStatusTest(TempDirCase):
             ),
             ("error NPU reset", None, ("Error: NPU reset", every, True, True, "Choose image…")),
             ("available", "IMG_0042.HEIC", ("", every, True, False, "Converting IMG_0042.HEIC…")),
+            (None, None, ("Unavailable: engine not running", {"off": True, "blur": False, "image": False}, False,
+                          False, "Choose image…")),
         ]
         for line, converting, expected in cases:
             with self.subTest(line=line, converting=converting):
-                self.assertEqual(tray.background_menu(tray.parse_background_status(line), converting), expected)
+                status = tray.parse_background_status(line, "inactive")
+                self.assertEqual(tray.background_menu(status, converting), expected)
         long = tray.background_menu(tray.BackgroundStatus(True), "x" * 200).choose
         self.assertLessEqual(len(long), len("Converting …") + tray.RECENT_LABEL_MAX)
 
@@ -816,9 +859,9 @@ class BackgroundStatusTest(TempDirCase):
         """The engine publishes `background` like `state`: a temp file renamed over it, removed on a clean exit."""
         path = self.dir / "background"
 
-        def replay(events):
+        def replay(events, active="active"):
             return [
-                tray.parse_background_status(tray.read_engine_state(path))
+                tray.parse_background_status(tray.read_engine_state(path), active)
                 for event, name, other in events
                 if tray.state_event_affects(event, name, other, path.name)
             ]
@@ -833,7 +876,7 @@ class BackgroundStatusTest(TempDirCase):
         path.write_text("error NPU reset\n")
         self.assertEqual(replay([("changed", "background", None)]), [(True, "NPU reset")])
         path.unlink()
-        self.assertEqual(replay([("deleted", "background", None)]), [(True, "")])
+        self.assertEqual(replay([("deleted", "background", None)], "inactive"), [(False, "engine not running")])
 
 
 class ConvertImageTest(TempDirCase):

@@ -164,7 +164,8 @@ on the NPU finds you in each frame; like everything else, it stays on the machin
 - While Blur or Image is on, your room is never shown. Until ClearVideo has found you (as the camera starts, or while
   the NPU recovers from an error), the whole frame counts as background.
 - Background needs an NPU build that includes segmentation (`./build-npu.sh` of this version). If the running engine
-  cannot do it, the menu says why and greys out everything but Off.
+  cannot do it, the menu says why and greys out everything but Off. The same happens while ClearVideo is not running,
+  and with an engine older than the tray, which would reject the background settings.
 
 **Pictures.** *Choose image…* reads JPEG, PNG, WebP, AVIF, HEIC/HEIF (iPhone photos), GIF (the first frame), BMP,
 TIFF, JPEG XL and SVG. The tray turns the picture upright (its EXIF orientation), converts its colours to sRGB (phone
@@ -219,8 +220,9 @@ camera stream, which `offline` replays through the same pipeline. Logs: `journal
 - **No "ClearVideo" camera in apps:** run `sudo engine/setup/loopback/install.sh` and check
   `cat /sys/class/video4linux/video42/name`. The device only appears to apps while the service runs.
 - **The camera LED stays on:** some app still has the ClearVideo camera open.
-- **Background greyed out, "Unavailable: …":** the engine's NPU build has no segmentation; run `./build-npu.sh`
-  again, then `systemctl --user restart clearvideo`.
+- **Background greyed out, "Unavailable: …":** "engine not running": turn on *ClearVideo Enabled*. "needs a newer
+  ClearVideo engine": the installed engine predates the background; run `engine/setup/install.sh`. A message about the
+  NPU build: it has no segmentation; run `./build-npu.sh` again, then `systemctl --user restart clearvideo`.
 
 ## Development
 
