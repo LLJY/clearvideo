@@ -18,13 +18,14 @@
 //! into the older of two mask images: the mask is one frame late and the frame never waits on it. With "current" the
 //! frame waits for its own call and copies the alpha before its post-chain: the mask is its own (age 0), for the
 //! call's time on every frame that segments. Every NPU call holds the one `NpuLink`, so segmentation never overlaps
-//! YuNet or the backbone. The first resident dispatch after a segmentation call reloads the resident design: about
-//! 1.9 ms more for the backbone, about 3 ms for YuNet (a single dispatch then nearly 5 ms long). So the backbone is
-//! always the one that pays: at the light rate only the detection frames segment; at the full rate a detection frame
-//! runs YuNet after its backbone (instead of beside pre submission B), except with "current", which segments between
-//! YuNet and the backbone. A change of rate or timing applies on the next frame. The post-chain's hand-off
-//! (`cv_post::Background`) carries the latest valid mask, or none (the start, an outage, a build without
-//! segmentation: the whole frame is background).
+//! YuNet or the backbone; the handle's open and close do not hold it and run beside resident dispatches in the other
+//! hardware context, which stay bit-exact through that (`cv-npu`'s `seg_stress` test). The first resident dispatch
+//! after a segmentation call reloads the resident design: about 1.9 ms more for the backbone, about 3 ms for YuNet (a
+//! single dispatch then nearly 5 ms long). So the backbone is always the one that pays: at the light rate only the
+//! detection frames segment; at the full rate a detection frame runs YuNet after its backbone (instead of beside pre
+//! submission B), except with "current", which segments between YuNet and the backbone. A change of rate or timing
+//! applies on the next frame. The post-chain's hand-off (`cv_post::Background`) carries the latest valid mask, or none
+//! (the start, an outage, a build without segmentation: the whole frame is background).
 
 use crate::face::{FaceTracker, SlotState};
 use crate::look::{BackgroundMode, Look, Segmentation, SegmentationTiming, load_cvbg};

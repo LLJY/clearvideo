@@ -9,10 +9,12 @@
 //! Skips (with a message) when no NPU build is installed, the build has no segmentation, or the references are
 //! missing.
 
+mod common;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::path::PathBuf;
 
+use common::{seg_ref, seg_rgbx};
 use cv_npu::{Npu, SEG_ALPHA_BYTES, SEG_H, SEG_IN_ROW, SEG_W, Seg};
 
 const TAKES: [&str; 3] = ["20261206-143831", "20261206-145214", "20261206-235558"];
@@ -49,36 +51,6 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// The data of a u8 `.npy` file (format 1 or 2, C order) with `per_frame` bytes per leading index; None when missing.
-fn npy_u8(name: &str, per_frame: usize) -> Option<Vec<u8>> {
-    let path = PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".cache/clearvideo/seg-npu/ref").join(name);
-    let Ok(data) = std::fs::read(&path) else {
-        eprintln!("SKIP: {} is missing (run npu/tests/test_longpipe.py ref)", path.display());
-        return None;
-    };
-    assert!(data.starts_with(b"\x93NUMPY"), "{}: not an .npy file", path.display());
-    let start = match data[6] {
-        1 => 10 + u16::from_le_bytes([data[8], data[9]]) as usize,
-        _ => 12 + u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize,
-    };
-    let header = std::str::from_utf8(&data[10..start]).unwrap_or_default();
-    assert!(header.contains("'|u1'") && header.contains("'fortran_order': False"), "{}: {header}", path.display());
-    let body = data[start..].to_vec();
-    assert!(body.len().is_multiple_of(per_frame), "{}: {} bytes", path.display(), body.len());
-    Some(body)
-}
-
-/// The shim's RGBX rows at `pitch` from the network input [3][320][512] (X = 0xA5, ignored; padding 0x5A).
-fn rgbx(planes: &[u8], pitch: usize) -> Vec<u8> {
-    let n = SEG_W * SEG_H;
-    let mut out = vec![0x5a; (SEG_H - 1) * pitch + SEG_IN_ROW];
-    for i in 0..n {
-        let at = (i / SEG_W) * pitch + (i % SEG_W) * 4;
-        out[at..at + 4].copy_from_slice(&[planes[i], planes[n + i], planes[2 * n + i], 0xa5]);
-    }
-    out
-}
-
 #[test]
 fn seg_on_hardware() {
     if let Err(e) = cv_npu::install_dir() {
@@ -98,7 +70,7 @@ fn seg_on_hardware() {
     let mut refs = Vec::new();
     for take in TAKES {
         let (Some(x), Some(alpha)) =
-            (npy_u8(&format!("x_{take}.npy"), frame), npy_u8(&format!("alpha_{take}.npy"), SEG_ALPHA_BYTES))
+            (seg_ref(&format!("x_{take}.npy"), frame), seg_ref(&format!("alpha_{take}.npy"), SEG_ALPHA_BYTES))
         else {
             return;
         };
@@ -113,7 +85,7 @@ fn seg_on_hardware() {
         let n = x.len() / frame;
         let mut differ = 0;
         for i in 0..n {
-            let input = rgbx(&x[i * frame..][..frame], SEG_IN_ROW);
+            let input = seg_rgbx(&x[i * frame..][..frame], SEG_IN_ROW);
             seg.run(&input, SEG_IN_ROW, &mut alpha).unwrap();
             differ += (alpha[..] != want[i * SEG_ALPHA_BYTES..][..SEG_ALPHA_BYTES]) as usize;
         }
@@ -123,7 +95,7 @@ fn seg_on_hardware() {
     }
     // A padded row pitch, and no allocation per call.
     let (take, x, want) = &refs[0];
-    let padded = rgbx(&x[..frame], SEG_IN_ROW + 256);
+    let padded = seg_rgbx(&x[..frame], SEG_IN_ROW + 256);
     let before = ALLOCATIONS.with(Cell::get);
     for _ in 0..10 {
         alpha.fill(0);
@@ -142,7 +114,7 @@ fn seg_on_hardware() {
     // SAFETY: as above.
     unsafe { std::env::remove_var("CVV_NPU_FAULT") };
     let mut faulty = opened.unwrap();
-    let input = rgbx(&x[..frame], SEG_IN_ROW);
+    let input = seg_rgbx(&x[..frame], SEG_IN_ROW);
     let first = format!("{:#}", faulty.run(&input, SEG_IN_ROW, &mut alpha).unwrap_err());
     assert!(first.contains("cvv_seg returned"), "{first}");
     let second = format!("{:#}", faulty.run(&input, SEG_IN_ROW, &mut alpha).unwrap_err());
