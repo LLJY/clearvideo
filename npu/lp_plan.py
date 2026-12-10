@@ -53,7 +53,8 @@ G_A, G_O = 2048, 1024         # activation / output object bytes
 SLOT_W, AUX = 4096, 512
 SLOT = SLOT_W + AUX
 LUT_AT = SLOT_W + 64          # the head's alpha table in its slot
-ARENA = 40960                 # bytes of a core's arena
+ARENA = 43264                 # bytes of a core's arena (the 4 KB of data memory left beside the fifos and the stack, less the kernels' statics)
+ACT_MAX = 4095               # the largest magnitude of an activation: 12-bit values (a u12 after a ReLU/ReLU6, an s12 else)
 TILE = 4                      # pixels of a matrix tile
 WSHIFT = 6                    # weights are hi * 2^WSHIFT + lo, lo in [0, 2^WSHIFT)
 X_H, X_W, X_PX = 320, 512, 4  # the network input: RGBX u8
@@ -64,9 +65,10 @@ X_ROW = X_W * X_PX            # 2048 B = one activation object
 # last op to S past the scratch.
 PROF_FIELDS = ("T0 T1 C_WAIT C_WORK A_WAIT A_WORK W_WAIT W_WORK O_WAIT O_WORK X10 X11 A_WAIT0 X13 W_WAIT0 X15").split()
 PROF_N = len(PROF_FIELDS)
-PROF_OPS = 48                 # ops of the longest dispatch at most
-PROF_OBJS = PROF_OPS * PROF_N * 4 // G_O
-PROF_BYTES = PROF_OBJS * G_O + 64    # the records and the stopwatch's last lap
+PROF_OPS = 24                 # ops of the longest dispatch of a profile build at most (the cores' spare data memory)
+PROF_OBJS = (PROF_OPS * PROF_N * 4 + G_O - 1) // G_O
+PROF_BYTES = PROF_OPS * PROF_N * 4 + 64    # the records and the stopwatch's last lap
+RS_VT = (80 + 8) * PXB        # a resize's scratch in its PART region: the vertical sums of one output row
 
 
 def cdiv(a: int, b: int) -> int:
@@ -150,10 +152,11 @@ XT = Tensor("x", 3, X_H, X_W, "x", 1, X_W)
 # =============================================================================================
 K_MM, K_RS = range(2)
 FL_ALPHA = 1                  # the op's output is the u8 alpha (stage [R][npx] u8, drained into O)
+FL_WIDE = 2                   # the op's int32 sums may overflow 2^6 acc_hi + acc_lo + bias: the epilogue adds them in 64 bits
 SEG_FIELDS = "KIND BYTES NR SPLIT NBA NPXA IB0 CH0".split()      # KIND: 0 tensor rows to IN, 1 residual, 2 X rows
 NSEG_MAX = 3
 FIELDS = ("KIND NACT NW NOUT FLAGS Y0 R RPC HIN WIN HOUT WOUT K STRIDE PT PL DW SPLIT NB NPX NIBP ICBC NCHUNK NOB "
-          "NGROUP SHIFT SKIPM LO HI WSHIFT NSEG IN_OFF IBS ROWB PS NSLOT SKIP_OFF STAGE_OFF PART_OFF ZERO NK AREA "
+          "NGROUP SHIFT SKIPM LO HI WSHIFT NSEG IN_OFF IBS ROWB PS LEAD NSLOT SKIP_OFF STAGE_OFF PART_OFF ZERO NK AREA "
           "YMUL YSH").split() + [f"S{i}_{f}" for i in range(NSEG_MAX) for f in SEG_FIELDS]
 F = {n: i for i, n in enumerate(FIELDS)}
 NFIELDS = len(FIELDS)
@@ -168,6 +171,7 @@ def fields_header() -> str:
     lines += [f"  SG_{n} = {i}," for i, n in enumerate(SEG_FIELDS)]
     lines += [f"  SG_N = {len(SEG_FIELDS)}", "};"]
     lines += [f"constexpr int LP_K_MM = {K_MM}, LP_K_RS = {K_RS};", f"constexpr int LP_FL_ALPHA = {FL_ALPHA};",
+              f"constexpr int LP_FL_WIDE = {FL_WIDE};",
               f"constexpr int LP_NJ = {NJ};", f"constexpr int LP_G_A = {G_A}, LP_G_O = {G_O};", f"constexpr int LP_SLOT_W = {SLOT_W};",
               f"constexpr int LP_LUT_AT = {LUT_AT};", f"constexpr int LP_ARENA = {ARENA};", f"constexpr int LP_PXB = {PXB};",
               f"constexpr int LP_X_ROW = {X_ROW};"]
@@ -207,6 +211,8 @@ class Layer:
     nslot_w: int = 0                # weight slots of a pass
     rowpos: int = 0                 # pixels of an IN slot row (stride 2: both planes)
     ps: int = 0                     # stride 2: pixels of a plane
+    lead: int = 0                   # bytes before slot 0 of every IN block's plane
+    wide: bool = False              # the int32 sums can overflow (acc_bound): the epilogue adds in 64 bits
     regions: dict = field(default_factory=dict)
     wbase: int = 0                  # byte offset in W of core 0's block of this layer
     wstride: int = 0                # bytes of one core's block (passes x (ctrl + slots))
@@ -250,17 +256,26 @@ class Layer:
 
 
 def in_geometry(l: Layer, r: int) -> dict:
-    """Sizes of the IN region of a pass of r rows."""
+    """Sizes of the IN region of a pass of r rows: IN[ib][slot][pos] of PXB-byte pixels behind one zero vector (`lead`
+    bytes), every row a multiple of 4 pixels (64 bytes) so that a tile's 4 pixels are one aligned vector. A 1x1 layer's
+    row is its npx pixels. A larger kernel's row ends in one zero vector (a stride-1 row is npx + 4 pixels; its first
+    pixel is position 0, and the taps left of it read the previous row's trailing vector, the first row's the previous
+    block's last row's or the lead): the 3x3 / 5x5 taps are shifts of the aligned vectors. A stride-2 row is two planes
+    of ps = npx + 4 pixels, the even source columns first (a stride-2 row has no left taps)."""
     npx = l.out.npx
+    lead = 0
     if l.rs:
-        rowpos, ps = npx // 2 + 2, 0
+        rowpos, ps = cdiv(npx // 2 + 2, 4) * 4, 0
+    elif l.q.k == 1:
+        assert l.q.stride == 1, l.name
+        rowpos, ps = npx, 0
     elif l.q.stride == 1:
-        rowpos, ps = npx + l.q.k - 1, 0
+        rowpos, ps, lead = npx + 4, 0, 4 * PXB
     else:
-        ps = npx + (l.q.k - 1) // 2
-        rowpos = 2 * ps
+        ps = npx + 4
+        rowpos, lead = 2 * ps, 4 * PXB
     nslot = l.nslot(r)
-    return dict(rowpos=rowpos, ps=ps, nslot=nslot, ibs=nslot * rowpos * PXB)
+    return dict(rowpos=rowpos, ps=ps, lead=lead, nslot=nslot, ibs=nslot * rowpos * PXB)
 
 
 def stage_bytes(l: Layer, r: int) -> int:
@@ -297,10 +312,10 @@ def plan_layer(l: Layer) -> None:
     unit = 2 if l.rs else (8 if l.alpha else 1)           # rows of a pass come in multiples of unit
     assert l.rpc % unit == 0, l.name
     skip_b = lambda r: r * o.nb * o.npx * PXB if l.skip is not None else 0   # noqa: E731
-    part_b = lambda r: r * (o.npx // TILE) * 2 * 128 if l.nchunk > 1 else 0   # noqa: E731
+    part_b = lambda r: (RS_VT if l.rs else r * (o.npx // TILE) * 2 * 128 if l.nchunk > 1 else 0)   # noqa: E731
     R = 0
     for r in range(l.rpc, 0, -unit):
-        if l.nib * in_geometry(l, r)["ibs"] + skip_b(r) + stage_bytes(l, r) + part_b(r) <= ARENA:
+        if l.nib * in_geometry(l, r)["ibs"] + in_geometry(l, r)["lead"] + skip_b(r) + stage_bytes(l, r) + part_b(r) <= ARENA:
             R = r
             break
     assert R, f"{l.name}: no pass fits the arena"
@@ -308,12 +323,14 @@ def plan_layer(l: Layer) -> None:
     l.bands = [(a, b - a) for a, b in l.bands]
     Rm = max(r for _, r in l.bands)
     g = in_geometry(l, Rm)
-    l.rowpos, l.ps = g["rowpos"], g["ps"]
+    l.rowpos, l.ps, l.lead = g["rowpos"], g["ps"], g["lead"]
     off, reg = 0, {}
-    for name, n in (("in", l.nib * g["ibs"]), ("skip", skip_b(Rm)), ("stage", stage_bytes(l, Rm)), ("part", part_b(Rm))):
+    for name, n in (("in", g["lead"] + l.nib * g["ibs"]), ("skip", skip_b(Rm)), ("stage", stage_bytes(l, Rm)),
+                    ("part", part_b(Rm))):
         reg[name] = off
         off += cdiv(n, 64) * 64
     assert off <= ARENA, (l.name, off)
+    reg["in"] += g["lead"]                                 # IN_OFF: block 0's slot 0 (ZERO starts LEAD bytes before)
     l.regions = {**reg, "ibs": g["ibs"]}
     if l.skip is not None:
         assert (l.skip.split, l.skip.nb, l.skip.npx, l.skip.h) == (o.split, o.nb, o.npx, o.h), l.name
@@ -357,6 +374,15 @@ def padded_weights(l: Layer) -> np.ndarray:
         c0 += n
     assert c0 == q.cin, (l.name, c0, q.cin)
     return wp
+
+
+def acc_bound(l: Layer) -> int:
+    """The largest magnitude, over the layer's output channels, that 2^6 acc_hi + acc_lo + bias can reach for any
+    input: |x| <= ACT_MAX on every tap with the sign of its weight."""
+    wp = padded_weights(l)
+    bias = np.zeros(l.out.blocks * 8, np.int64)
+    bias[:l.q.cout] = l.q.bias
+    return int((ACT_MAX * np.abs(wp.astype(np.int64)).sum(axis=(1, 2, 3)) + np.abs(bias)).max())
 
 
 def pack_slots(l: Layer, j: int) -> np.ndarray:
@@ -420,13 +446,15 @@ def ctrl_object(l: Layer, p: int) -> np.ndarray:
     g = in_geometry(l, r)
     nout = cdiv(r * o.npx, G_O) if l.alpha else r * nk
     ymul, ysh, pt = l.ymul
-    v = dict(KIND=l.kind, NACT=nact, NW=l.nslot_w, NOUT=nout, FLAGS=FL_ALPHA if l.alpha else 0, Y0=y0, R=r, RPC=l.rpc,
+    v = dict(KIND=l.kind, NACT=nact, NW=l.nslot_w, NOUT=nout, FLAGS=(FL_ALPHA if l.alpha else 0) | (FL_WIDE if l.wide else 0),
+             Y0=y0, R=r, RPC=l.rpc,
              HIN=q.hin, WIN=q.win, HOUT=q.hout, WOUT=q.wout, K=q.k, STRIDE=q.stride, PT=pt, PL=q.pad[1],
              DW=int(l.dw or l.rs), SPLIT=int(o.split == "pix"), NB=o.nb, NPX=o.npx, NIBP=l.nib, ICBC=l.icbc,
              NCHUNK=l.nchunk, NOB=l.nob, NGROUP=l.ngroup, SHIFT=q.shift, SKIPM=q.skip_mult, LO=q.lo, HI=q.hi,
              WSHIFT=WSHIFT, NSEG=len(segs), IN_OFF=l.regions["in"], IBS=l.regions["ibs"], ROWB=l.rowpos * PXB, PS=l.ps,
+             LEAD=l.lead,
              NSLOT=g["nslot"], SKIP_OFF=l.regions["skip"], STAGE_OFF=l.regions["stage"], PART_OFF=l.regions["part"],
-             ZERO=0 if l.rs else l.nib * l.regions["ibs"], NK=nk, AREA=o.area, YMUL=ymul, YSH=ysh)
+             ZERO=0 if l.rs else l.lead + l.nib * l.regions["ibs"], NK=nk, AREA=o.area, YMUL=ymul, YSH=ysh)
     for i, (sg, nr) in enumerate(segs):
         t = sg.t
         v.update({f"S{i}_KIND": sg.kind, f"S{i}_BYTES": nr * t.row_bytes, f"S{i}_NR": nr, f"S{i}_SPLIT": int(t.split == "pix"),
@@ -522,6 +550,7 @@ class Plan:
                         l.segs.append(Seg(2 if t is XT else 0, t, ib0))
                         ib0 += t.blocks
             plan_layer(l)
+            l.wide = not l.rs and acc_bound(l) >= 2 ** 31
             self.layers.append(l)
         w = 0
         for l in self.layers:
@@ -701,7 +730,7 @@ class CoreModel:
     def act(self, obj: np.ndarray, s: int) -> None:
         f = self.f
         if s == 0:
-            self.ar[f("IN_OFF"):f("IN_OFF") + f("ZERO")] = 0
+            self.ar[f("IN_OFF") - f("LEAD"):f("IN_OFF") - f("LEAD") + f("ZERO")] = 0
         soff, s0 = s * G_A, 0
         for g in range(f("NSEG")):
             n = f(f"S{g}_BYTES")
@@ -729,14 +758,16 @@ class CoreModel:
             pos += m
 
     def xrange(self) -> tuple[int, int, int]:
-        """(first source x kept, end, x of position 0): the source columns this core's pixels read."""
+        """(first source x kept, end, x of position 0): the source columns this core's pixels read. A stride-1 row's
+        position 0 is the core's first output pixel (the taps left of it are the negative positions), a stride-2
+        row's the first source column its first pixel reads, and a resize row's the first column it keeps."""
         f = self.f
         _, px0 = self.own()
         if f("KIND") == K_RS:
             xa = max(px0 // 2 - 1, 0)
             return xa, min((px0 + f("NPX")) // 2 + 1, f("WIN")), xa
         x00 = px0 * f("STRIDE") - f("PL")
-        return max(x00, 0), min((px0 + f("NPX") - 1) * f("STRIDE") - f("PL") + f("K"), f("WIN")), x00
+        return max(x00, 0), min((px0 + f("NPX") - 1) * f("STRIDE") - f("PL") + f("K"), f("WIN")), (x00 if f("STRIDE") == 2 else px0)
 
     def position(self, x: int, x00: int) -> int:
         f = self.f
@@ -819,7 +850,7 @@ class CoreModel:
                 ibg = blk if f("DW") else kc * icbc + ib
                 for tap in range(taps):
                     dy, dx = divmod(tap, k_)
-                    toff = dy * f("ROWB") + (dx * PXB if s_ == 1 else ((dx & 1) * f("PS") + (dx >> 1)) * PXB)
+                    toff = dy * f("ROWB") + ((dx - f("PL")) * PXB if s_ == 1 else ((dx & 1) * f("PS") + (dx >> 1)) * PXB)
                     off = f("IN_OFF") + ibg * f("IBS") + rr * s_ * f("ROWB") + tp * TILE * PXB + toff
                     a = ar16[(off // 2)[:, None] + np.arange(32)[None, :]].reshape(T, 4, 8).astype(np.int64)
                     for sl in range(2):

@@ -85,6 +85,19 @@ def weights_blob(split: tuple[str, ...] = SPLIT, profile: bool = False) -> np.nd
     return plan(split, profile).weights_blob()
 
 
+def profile_split() -> tuple[str, ...]:
+    """The dispatches of a profile build: layer ranges of at most P.PROF_OPS ops (the cores' spare data memory holds
+    that many records), cut greedily."""
+    pl = plan(())
+    cuts, n = [], 0
+    for l in pl.layers:
+        if n + l.npass > P.PROF_OPS:
+            cuts.append(l.name)
+            n = 0
+        n += l.npass
+    return tuple(cuts)
+
+
 def bd_dims(sizes: list[int], strides: list[int]) -> tuple[list[int], list[int]]:
     """A byte access pattern (row-major sizes, strides; innermost stride 1) as one shim BD can walk it: unit and
     contiguous dimensions merged, an innermost run longer than a BD wrap split in two."""

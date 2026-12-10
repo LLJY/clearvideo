@@ -153,6 +153,12 @@ def cmd_hw(a) -> None:
             nd += int((got != want[k]).any())
         bad += nd
         print(f"{take}: {n} frames, {nd} differ from the oracle (bit-exact: {nd == 0})", flush=True)
+    if a.synthetic:
+        q = LP.load_qnet()
+        for name, xq in synthetic_inputs():
+            nd = int((run(xq) != q.forward(xq)["tail"][0]).sum())
+            bad += nd > 0
+            print(f"synthetic {name}: {nd} alpha values differ from the oracle (bit-exact: {nd == 0})", flush=True)
     for e in names:
         v = lat[e]
         print(f"{e}: x{len(v)} p50 {pct(v, .5):.3f} p99 {pct(v, .99):.3f} max {max(v):.3f} ms")
@@ -303,6 +309,22 @@ def cmd_shim(a) -> None:
     sys.exit(1 if bad else 0)
 
 
+def synthetic_inputs() -> list[tuple[str, np.ndarray]]:
+    """Extreme network inputs u8 [3,320,512] (not from any take): they drive activations far past what a take does, so
+    they test the arithmetic beyond the calibration (the epilogue's int32 sums, the clamps)."""
+    rng = np.random.default_rng(7)
+    yy, xx = np.mgrid[0:LP.H, 0:LP.W]
+
+    def rgb(a):
+        return np.ascontiguousarray(np.broadcast_to(np.asarray(a, np.uint8), (3, LP.H, LP.W)))
+
+    return [("noise", rng.integers(0, 256, (3, LP.H, LP.W), dtype=np.uint8)),
+            ("binary noise", (rng.integers(0, 2, (3, LP.H, LP.W)) * 255).astype(np.uint8)),
+            ("white", rgb(255)), ("black", rgb(0)),
+            ("stripes", rgb(((xx // 3) % 2) * 255)), ("checker", rgb((((xx // 8) + (yy // 8)) % 2) * 255)),
+            ("ramp", rgb(xx * 255 // (LP.W - 1)))]
+
+
 def layer_type(l) -> str:
     """The kind of a plan layer for the profile tables: pw, dw KxK sS, conv3x3 (dense 3x3, incl. the stride-2 stem and
     down1, and the decoder's, whose Concat inputs it reads as segments), resize, head (the alpha conv and its table)."""
@@ -332,7 +354,7 @@ def cmd_profile(a) -> None:
     import test_resnet18 as T
 
     flags = tuple(f"-DLP_PROF_{v.upper()}" for v in a.variant)
-    split = D.SPLIT
+    split = D.profile_split()
     if a.build:
         design.BUILD = a.build
     built = design.compile_parts([D.build(split=split, profile=True, flags=flags)], "longpipe-prof")
@@ -402,8 +424,8 @@ def cmd_profile(a) -> None:
     us = lambda c: c * per_cycle * 1e3                  # noqa: E731  (cycles -> microseconds at the fitted rate)
     print(f"dispatches ({a.frames} frames at 30 Hz, p50): " + "; ".join(
         f"{e} wall {w:.3f} ms, slowest core {c:.0f} cycles" for e, w, c in zip(names, wall_p50, cyc)))
-    print(f"wall = {fixed:.3f} ms fixed per dispatch + cycles / {f_ghz:.3f} GHz (least squares over the 4 dispatches; "
-          f"the timer rate at this power state)")
+    print(f"wall = {fixed:.3f} ms fixed per dispatch + cycles / {f_ghz:.3f} GHz (least squares over the {len(names)} "
+          f"dispatches; the timer rate at this power state)")
     print(f"\n{'layer':10s} {'kind':9s} {'ops':>3} {'cycles':>8} " + " ".join(f"{c:>8}" for c in cols) + "   (cycles per layer, "
           "mean over cores; cycles = the layer's ops, slowest core)")
     lay = []
@@ -438,7 +460,7 @@ def cmd_profile(a) -> None:
                "output copy / resize (o_work)": sums["o_work"], "laps (measurement)": sums["lap"]}
     for k, v in buckets.items():
         print(f"  {k:52s} {us(v) / 1e3:7.3f} ms {100 * v / grand:5.1f} %")
-    print(f"  {'fixed per dispatch (wall - core span), x4':52s} {fixed * len(names):7.3f} ms")
+    print(f"  {f'fixed per dispatch (wall - core span), x{len(names)}':52s} {fixed * len(names):7.3f} ms")
     print(f"frames differing from the oracle: {bad} of {a.frames + 5}" + (" (a variant: values are garbage)" if flags else ""))
     sys.exit(0 if flags else (1 if bad else 0))
 
@@ -458,6 +480,7 @@ def main() -> None:
     p.add_argument("--dir", type=Path, help="test the artifacts of an install or staged version directory instead")
     p.add_argument("--repeat", type=int, default=0, help="then time N back-to-back frames")
     p.add_argument("--timeout", type=int, default=100, help="ms per dispatch")
+    p.add_argument("--synthetic", action="store_true", help="also run extreme synthetic inputs (noise, stripes, ...)")
     p = sub.add_parser("shim")
     p.add_argument("dir", type=Path, help="the install or a staged version directory")
     p.add_argument("--take", action="append", choices=LP.TAKES)
