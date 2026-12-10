@@ -24,6 +24,12 @@ YuNet face detector (https://github.com/opencv/opencv_zoo/tree/main/models/face_
 Copyright (c) 2020 Shiqi Yu
   - bench/setup.sh downloads face_detection_yunet_2023mar.onnx; npu/ runs an int8 version derived from it.
 
+Longpipe person matting (https://github.com/sb2702/longpipe, weights https://huggingface.co/Longpipe/longpipe),
+MIT License, Copyright (c) 2026 Sam Bhattacharyya
+  - npu/ runs an integer version of its medium landscape network (medium_matting_landscape.onnx, weights release
+    v0.0.5) for background blur and replacement. The NPU calibration release npu-calib-c2 (longpipe_q.npz) holds
+    its weights quantized, derived from that model; npu/longpipe.py and bench/seg_eval.py read the ONNX model.
+
 PPR10K (Liang et al., "PPR10K: A Large-Scale Portrait Photo Retouching Dataset with Human-Region Mask and
 Group-Level Consistency", CVPR 2021) is the dataset the SVDLUT checkpoints were trained on.
 
