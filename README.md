@@ -171,8 +171,10 @@ TIFF, JPEG XL and SVG. The tray turns the picture upright (its EXIF orientation)
 photos are often Display P3), fills transparent areas with white, and scales it to fill 1920×1080, cropping what sticks
 out evenly on both sides. The result is saved in `~/.local/share/clearvideo/backgrounds/` (8 MB per picture; the five
 most recently used are kept). HDR pictures (PQ or HLG) are not supported: export an SDR copy.
-Of a HEIF file with several images, the first is used. A picture that cannot be read gives a message that says why,
-or which package to install.
+Of a HEIF file with several images, the first is used. Pictures of up to 120 megapixels are read; for a HEIF file,
+that counts all its images, for an animated JPEG XL all its frames. An SVG must be self-contained: pictures it links
+to, beside it or on the web, are left out. A picture that cannot be read gives a message that says why, or which
+package to install.
 
 The tray saves the background in `look.toml` too, once you have changed it:
 

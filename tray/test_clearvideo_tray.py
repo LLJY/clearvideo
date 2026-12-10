@@ -6,6 +6,7 @@ import importlib.util
 import itertools
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from PIL import ExifTags, Image, ImageDraw, PngImagePlugin, features
+from PIL import ExifTags, Image, ImageDraw, ImageFile, PngImagePlugin, features
 
 _spec = importlib.util.spec_from_file_location("clearvideo_tray", Path(__file__).with_name("clearvideo-tray.py"))
 tray = importlib.util.module_from_spec(_spec)
@@ -1015,6 +1016,89 @@ class ConverterTest(ConvertCase):
                     self.assert_colour(out, "bg", (127, 127, 127), 1)
                 self.assertEqual(out.getchannel("A").getextrema(), (255, 255))
 
+    def test_colour_key_transparency_is_flattened_over_white(self):
+        """PNG tRNS: one colour of an RGB or grey picture is transparent, and turns white like alpha does."""
+        rgb = card().convert("RGB")
+        for name, im in [("keyed-rgb.png", rgb), ("keyed-grey.png", rgb.convert("L"))]:
+            with self.subTest(name):
+                out = self.convert(self.save(im, name, transparency=im.getpixel((159, 89))))
+                self.assert_colour(out, "corner", (255, 255, 255), 0)
+                self.assert_colour(out, "bg", im.convert("RGB").getpixel((80, 45)), 0)
+
+    def test_more_than_8_bits_of_grey_are_scaled_not_clipped(self):
+        """16-bit grey (PNG; TIFF in big-endian), 32-bit integer grey (read as 16-bit) and float grey (0..1) become 8
+        bits by scaling, rounded. A 16-bit colour key is compared before the scaling: 1000 turns white, 1001 (which
+        rounds to the same 4) does not."""
+        values = {"bg": 32896, "red": 25700, "green": 65535, "blue": 1001, "corner": 1000}
+        expected = {"bg": 128, "red": 100, "green": 255, "blue": 4, "corner": 4}
+        w, h, bw, bh = 160, 90, 40, 30  # card()'s layout
+
+        def region(x, y):
+            if y < bh:
+                return "red" if x < bw else "green" if x >= w - bw else "bg"
+            if y >= h - bh:
+                return "blue" if x < bw else "corner" if x >= w - bw else "bg"
+            return "bg"
+
+        samples = [values[region(x, y)] for y in range(h) for x in range(w)]
+        grey16 = Image.frombytes("I;16", (w, h), b"".join(v.to_bytes(2, "little") for v in samples))
+        grey16be = Image.frombytes("I;16B", (w, h), b"".join(v.to_bytes(2, "big") for v in samples))
+        integer, real = Image.new("I", (w, h)), Image.new("F", (w, h))
+        integer.putdata(samples)
+        real.putdata([v / 65535 for v in samples])
+        cases = [
+            ("grey16.png", grey16, {}),
+            ("grey16be.tif", grey16be, {}),
+            ("grey32.tif", integer, {}),
+            ("float.tif", real, {}),
+            ("keyed16.png", grey16, {"transparency": 1000}),
+        ]
+        for name, im, params in cases:
+            with self.subTest(name):
+                src = self.save(im, name, **params)
+                with Image.open(src) as stored:
+                    self.assertEqual(stored.mode, im.mode)
+                out = self.convert(src)
+                for point, grey in expected.items():
+                    grey = 255 if params and point == "corner" else grey
+                    self.assert_colour(out, point, (grey, grey, grey), 0)
+
+    def test_too_many_pixels_are_refused_from_the_header(self):
+        """Above MAX_PIXELS a picture is refused before anything decodes it: Pillow loads no pixels, and of the
+        external decoders only the program that reads sizes runs. A HEIF file counts all its top-level images (heif-dec
+        writes them all), a JPEG XL animation all its frames (djxl decodes them all)."""
+        im = card().convert("RGB")  # 160 x 90 = 14,400 pixels
+        sources = [(self.save(im, f"a.{ext}"), 14_399, []) for ext in ("jpg", "png", "gif", "bmp", "tif")]
+        sources += [(self.save(im, f"a.{ext}"), 14_399, []) for ext in ("webp", "avif") if features.check(ext)]
+        png = sources[1][0]
+        if shutil.which("heif-enc") and cvbg.available(cvbg.CODECS["HEIF"]):
+            heic = self.dir / "two.heic"
+            subprocess.run(["heif-enc", "-o", str(heic), str(png), str(png)], check=True, capture_output=True)
+            sources.append((heic, 20_000, ["heif-info"]))  # one image fits, both do not
+        if shutil.which("cjxl") and cvbg.available(cvbg.CODECS["JXL"]):
+            frames = [card(corner=c).convert("RGB") for c in ((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255))]
+            frames[0].save(apng := self.dir / "anim.png", save_all=True, append_images=frames[1:], duration=100)
+            subprocess.run(["cjxl", str(apng), str(jxl := self.dir / "anim.jxl")], check=True, capture_output=True)
+            sources.append((jxl, 20_000, ["jxlinfo"]))  # one frame fits, three do not
+        real_run = cvbg._run
+        for src, limit, programs in sources:
+            ran = []
+
+            def run(cmd, *args, ran=ran):
+                ran.append(cmd[0])
+                return real_run(cmd, *args)
+
+            with (
+                self.subTest(src.name),
+                mock.patch.object(cvbg, "MAX_PIXELS", limit),
+                mock.patch.object(cvbg, "_run", run),
+                mock.patch.object(ImageFile.ImageFile, "load", side_effect=AssertionError("decoded")),
+                mock.patch.object(Image, "MAX_IMAGE_PIXELS", Image.MAX_IMAGE_PIXELS),
+            ):
+                with self.assertRaisesRegex(cvbg.ConvertError, "larger than"):
+                    cvbg.convert(src, self.out)
+                self.assertEqual(ran, programs)
+
     def test_cover_fit_crops_the_long_side_evenly(self):
         """Bands that the crop must remove (red), keep at the very edge (green), and the short side kept whole."""
         tall = Image.new("RGB", (160, 120), "blue")  # 4:3: scale 12, 15 rows cut at the top and at the bottom
@@ -1172,6 +1256,57 @@ class ExternalDecoderTest(ConvertCase):
         self.assertEqual(im.getpixel((960, 1077))[:3], (0, 255, 0))
         self.assertEqual(im.getpixel((5, 540))[:3], (255, 255, 0))
         self.assertEqual(im.getpixel((960, 540))[:3], (0, 0, 255))
+
+    @unittest.skipUnless(shutil.which("rsvg-convert"), "needs librsvg")
+    def test_svg_cannot_pull_in_files_beside_it_or_from_the_network(self):
+        """A drawing that shows a picture beside it (by a relative and an absolute reference) and one from a server
+        renders without them: blue where they would be, and the server gets no connection."""
+        Image.new("RGB", (8, 8), (255, 0, 0)).save(private := self.dir / "private.png")
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            server.setblocking(False)
+            url = f"http://127.0.0.1:{server.getsockname()[1]}/private.png"
+            (svg := self.dir / "drawing.svg").write_text(
+                '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="160" '
+                'height="90"><rect width="160" height="90" fill="#00f"/>'
+                '<image href="private.png" width="40" height="90" preserveAspectRatio="none"/>'
+                f'<image x="60" href="{private.as_uri()}" width="40" height="90" preserveAspectRatio="none"/>'
+                f'<image x="120" xlink:href="{url}" width="40" height="90" preserveAspectRatio="none"/>'
+                "</svg>"
+            )
+            im = self.convert(svg)
+            with self.assertRaises(BlockingIOError):
+                server.accept()
+        for x in (240, 960, 1680):
+            self.assertEqual(im.getpixel((x, 540))[:3], (0, 0, 255))
+
+    @unittest.skipUnless(shutil.which("rsvg-convert"), "needs librsvg")
+    def test_the_decoder_runs_of_one_picture_share_one_deadline(self):
+        """An SVG takes two rsvg-convert runs, 0.6 s each here: one fits a 1 s deadline, both do not."""
+        slow = self.dir / "slow-rsvg-convert"
+        slow.write_text(
+            f"#!{sys.executable}\nimport os, sys, time\ntime.sleep(0.6)\n"
+            f"os.execv({shutil.which('rsvg-convert')!r}, ['rsvg-convert', *sys.argv[1:]])\n"
+        )
+        slow.chmod(0o755)
+        (svg := self.dir / "drawing.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="9"/>')
+        with (
+            mock.patch.dict(cvbg.CODECS, SVG=cvbg.CODECS["SVG"]._replace(command=str(slow))),
+            mock.patch.object(cvbg, "DECODER_TIMEOUT", 1),
+        ):
+            with self.assertRaisesRegex(cvbg.ConvertError, "took longer than 1 s"):
+                cvbg.convert(svg, self.out)
+
+    @unittest.skipUnless(shutil.which("cjxl") and shutil.which("djxl") and shutil.which("jxlinfo"), "needs libjxl")
+    def test_decoders_run_within_memory_and_file_size_limits(self):
+        """A lossless noise picture: djxl writes a 196 KB PNG of it and needs over 100 MB of address space."""
+        noise = Image.merge("RGB", [Image.effect_noise((256, 256), 64)] * 3)
+        jxl = self.dir / "noise.jxl"
+        subprocess.run(["cjxl", "-d", "0", str(self.save(noise, "noise.png")), str(jxl)], check=True, capture_output=True)
+        self.convert(jxl)  # within the real limits
+        for limit, value in (("DECODER_FILE_SIZE", 64 << 10), ("DECODER_MEMORY", 64 << 20)):
+            with self.subTest(limit), mock.patch.object(cvbg, limit, value):
+                with self.assertRaisesRegex(cvbg.ConvertError, "djxl cannot read it"):
+                    cvbg.convert(jxl, self.dir / limit)
 
 
 if __name__ == "__main__":
