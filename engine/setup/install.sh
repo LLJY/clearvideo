@@ -66,6 +66,7 @@ up_to_date() {
         && bsdtar -xOf "$pkg" usr/bin/clearvideo | cmp -s - "$BIN" \
         && bsdtar -xOf "$pkg" "usr/lib/systemd/user/$UNIT" | cmp -s - "/usr/lib/systemd/user/$UNIT" \
         && bsdtar -xOf "$pkg" "${TRAY_BIN#/}" | cmp -s - "$TRAY_BIN" \
+        && bsdtar -xOf "$pkg" usr/lib/clearvideo/cvbg.py | cmp -s - /usr/lib/clearvideo/cvbg.py \
         && bsdtar -xOf "$pkg" "${TRAY_AUTOSTART#/}" | cmp -s - "$TRAY_AUTOSTART" \
         && getcap "$BIN" | grep -q cap_sys_nice
 }
