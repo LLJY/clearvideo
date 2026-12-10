@@ -377,12 +377,17 @@ def padded_weights(l: Layer) -> np.ndarray:
 
 
 def acc_bound(l: Layer) -> int:
-    """The largest magnitude, over the layer's output channels, that 2^6 acc_hi + acc_lo + bias can reach for any
-    input: |x| <= ACT_MAX on every tap with the sign of its weight."""
-    wp = padded_weights(l)
+    """The largest magnitude, over the layer's output channels and any input (|x| <= ACT_MAX on every tap with the
+    sign of its weight), of each int32 value the epilogue's narrow path forms: 2^6 acc_hi on its own (`upshift(vh,
+    6)` converts through a saturating acc64 -> int32, and for a negative weight |2^6 hi| = |w - lo| can exceed |w|),
+    and the whole 2^6 acc_hi + acc_lo + bias. A partial sum over fewer input chunks is bounded by the same sums."""
+    wp = padded_weights(l).astype(np.int64)
+    hi, _ = split_weights(wp)
     bias = np.zeros(l.out.blocks * 8, np.int64)
     bias[:l.q.cout] = l.q.bias
-    return int((ACT_MAX * np.abs(wp.astype(np.int64)).sum(axis=(1, 2, 3)) + np.abs(bias)).max())
+    total = ACT_MAX * np.abs(wp).sum(axis=(1, 2, 3)) + np.abs(bias)
+    high = ACT_MAX * np.abs(hi.astype(np.int64) << WSHIFT).sum(axis=(1, 2, 3))
+    return int(np.maximum(total, high).max())
 
 
 def pack_slots(l: Layer, j: int) -> np.ndarray:
@@ -551,6 +556,7 @@ class Plan:
                         ib0 += t.blocks
             plan_layer(l)
             l.wide = not l.rs and acc_bound(l) >= 2 ** 31
+            assert not (l.alpha and l.wide), f"{l.name}: the head's epilogue (lp.cc epi_alpha) has no 64-bit path"
             self.layers.append(l)
         w = 0
         for l in self.layers:
