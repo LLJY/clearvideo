@@ -186,8 +186,9 @@ Sequence arrays (N frames; first_frame 1: no row for frame 0, which has no flow)
     z_<state>     (N,320,512) f4     the mask state after the frame's update (background.MaskTrack); 0 where invalid
     z_<state>_valid (N,) u1          0: no valid mask (none yet, or the newest older than HOLD_NS): all background
     mask_from_<state> (N,) i4        the frame whose mask reached the state on this frame, -1 none
-  states: `full` (30 Hz), `light` (15 Hz: the network on odd frames), `fail` (multi-synth-a only: 30 Hz, the network
-  from frame 4 on and none from frame 10 on, so frames 0-4 and 25-27 have no mask and 24 is the last held one),
+  states: `full` (30 Hz), `light` (15 Hz: the network on the face-detection frames 0, 2, 4, ...), `fail` (multi-synth-a
+  only: 30 Hz, the network from frame 4 on and none from frame 10 on, so frames 0-4 and 25-27 have no mask and 24 is
+  the last held one),
   `current_full` / `current_light` (the dark take and multi-synth-a: segmentation_timing "current", 30 / 15 Hz: the
   frame's own mask blended into the warped state at once; mask_from_<state> = the frame itself).
 
@@ -775,9 +776,11 @@ BG_PICTURE = "mosaic"  # the image case's picture (background.make_backgrounds),
 
 def _arrivals(feed, n, ready=0, outage=()):
     """Which frame's mask reaches the state on each frame (-1: none), for background.Feed arguments `feed`."""
-    chains = _proto()[2]
+    _proto()
+    import background as bg
     rate, late = feed[0], feed[1]
-    runs = lambda i: ready <= i and i not in outage and (rate == "full" or i % chains.FACE_EVERY == 1)  # noqa: E731
+    due = bg.Feed(rate, late, feed[2]).due
+    runs = lambda i: ready <= i and i not in outage and due(i)  # noqa: E731
     return [(k - 1 if late else k) if runs(k - 1 if late else k) else -1 for k in range(n)]
 
 
