@@ -381,7 +381,30 @@ def cmd_cadence(a) -> None:
     x, sums = ref["rgb224"], ref["sums"]
     scale = np.float32(R.qnet().by_name()["avgpool"].out_scale)
     lat: dict[str, list[float]] = {}
-    bad = {"backbone": 0, "yunet": 0, "seg": 0}
+    bad = {"backbone": 0, "yunet": 0, "seg": 0, "hands": 0}
+    hand = None
+    if a.hands:
+        import test_hands_hw as TH
+        hand = TH.Hands(a.dir)
+        fixture = Path.home() / '.cache/clearvideo/hands-npu/rust-ref'
+        palm_x = np.fromfile(fixture / 'palm-input.bin', np.uint8).reshape(192, 192, 3)
+        palm_ref = [np.fromfile(fixture / f'palm-{i}.bin', np.int16).reshape(shape)
+                    for i, shape in enumerate(((1, 2016, 18), (1, 2016, 1)))]
+        hand_x = np.fromfile(fixture / 'landmark-input.bin', np.uint8).reshape(224, 224, 3)
+        hand_ref = [np.fromfile(fixture / f'landmark-{i}.bin', np.float32).reshape(1, n)
+                    for i, n in enumerate((63, 1, 1, 63))]
+
+    def hands_sample():
+        t0 = time.perf_counter()
+        result = hand.palm(palm_x)
+        lat.setdefault('hands palm call', []).append((time.perf_counter() - t0) * 1e3)
+        bad['hands'] += int(any(not np.array_equal(got, want) for got, want in zip(result, palm_ref)))
+        for _ in range(2):
+            t0 = time.perf_counter()
+            result = hand.landmark(hand_x)
+            lat.setdefault('hands landmark call', []).append((time.perf_counter() - t0) * 1e3)
+            bad['hands'] += int(any(not np.array_equal(got, want) for got, want in zip(result, hand_ref)))
+        last_seg[0] = True
     every = 3 if a.yunet_every is None else a.yunet_every
     if every < 1:
         sys.exit("--yunet-every must be at least 1")
@@ -450,8 +473,12 @@ def cmd_cadence(a) -> None:
                 face(i)
             if not seg_first and seg_due(i):
                 segment(i)
+            if hand is not None and i % 2 == 0:
+                hands_sample()
             lat.setdefault("calling thread CPU per frame", []).append((time.thread_time() - c0) * 1e3)
     else:
+        if hand is not None:
+            raise ValueError('--hands requires --via shim')
         prio = PRIORITY_NORMAL if a.priority == "normal" else None
         feat_off = R.plan()[1]["feat"].off
         names = ("backbone_a", "backbone_b", "yunet")
@@ -521,7 +548,10 @@ def cmd_cadence(a) -> None:
     nseg = sum(seg_due(i) for i in range(10)) + sum(seg_due(i) for i in range(n))
     print(f"frames differing from the oracle: backbone {bad['backbone']} of {n + 10}"
           + (f", yunet {bad['yunet']} of {-(-n // every) - (-10 // every)}" if yn else "")
-          + (f", seg {bad['seg']} of {nseg}" if seg_every else ""))
+          + (f", seg {bad['seg']} of {nseg}" if seg_every else "")
+          + (f", hands {bad['hands']} mismatches" if hand is not None else ""))
+    if hand is not None:
+        hand.close()
     if a.counters:
         print(partitions())
     sys.exit(1 if any(bad.values()) else 0)
@@ -632,6 +662,7 @@ def main() -> None:
                    "of each N; implies --seg: 2 = 15 Hz on the frames of --yunet-every 2, as the engine's light rate)")
     p.add_argument("--seg-first", action="store_true", help="with --seg: segmentation before the backbone (after "
                    "YuNet), as the engine's segmentation_timing = \"current\" at 30 Hz")
+    p.add_argument("--hands", action="store_true", help="palm plus two landmark calls at 15 Hz with oracle comparisons")
     p = sub.add_parser("fault")
     p.add_argument("dir", type=Path, help="the install or a staged version directory")
     p = sub.add_parser("profile")

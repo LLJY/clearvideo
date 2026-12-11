@@ -36,12 +36,93 @@ def stats(v: list[float]) -> str:
     return f"min {s[0]:.3f} p50 {q(.5):.3f} p99 {q(.99):.3f} p99.9 {q(.999):.3f} max {s[-1]:.3f} ms (n={len(s)})"
 
 
+def hands_occupancy(directory: Path, seconds: float) -> None:
+    import hands as H
+    import hands_design as HD
+    import lp_plan as P
+    from test_hands_hw import Hands
+
+    pl = HD.plan()
+    src = directory / 'hands'
+    d = T.Xrt(src / 'hands.xclbin', {e: src / f'{e}.insts' for e in HD.ENTRIES},
+              [pl.x_bytes, pl.w_bytes, pl.s_bytes, pl.o_bytes], T.PRIORITY_NORMAL)
+    d.write(1, np.fromfile(src / 'hands.weights', np.uint8))
+    fixture = H.CACHE / 'hands-npu' / 'rust-ref'
+    palm = np.fromfile(fixture / 'palm-input.bin', np.uint8).reshape(192, 192, 3)
+    hand = np.fromfile(fixture / 'landmark-input.bin', np.uint8).reshape(224, 224, 3)
+    palm_ref = [np.fromfile(fixture / f'palm-{i}.bin', np.int16).reshape(shape)
+                for i, shape in enumerate(((1, 2016, 18), (1, 2016, 1)))]
+    hand_ref = [np.fromfile(fixture / f'landmark-{i}.bin', np.float32).reshape(1, n)
+                for i, n in enumerate((63, 1, 1, 63))]
+    resident = T.Shim(directory)
+    resident_ref = T.load_ref(T.TAKES[0])['rgb224'][0]
+    baseline = [resident.backbone(resident_ref)[1] for _ in range(10)]
+    lat = {name: [] for name in HD.ENTRIES}
+    reload = []
+    scratch = np.zeros(pl.s_bytes, np.uint8)
+    d.write(2, scratch)
+
+    def model(image, network):
+        index = 0 if network == 'palm' else 4
+        x = np.zeros(pl.x_bytes, np.uint8)
+        size = image.shape[0]
+        x[:P.X_H * P.X_ROW].reshape(P.X_H, P.X_W, 4)[:size, :size, :3] = image
+        d.write(0, x)
+        for i in range(4):
+            if network == 'palm' and i in (2, 3):
+                _, src_t, dst_t = pl.palm.host[i-2]
+                shape = pl.palm.q.graph.shapes[src_t.name]
+                v = P.get_tensor(scratch, src_t)[:shape[1], :shape[2], :shape[3]]
+                z = H.resize2_q(v).astype(np.int16)
+                dst = np.zeros((dst_t.c, dst_t.h, dst_t.w), np.int16)
+                dst[:, :z.shape[1], :z.shape[2]] = z
+                P.put_tensor(scratch, dst_t, dst)
+                d.write(2, scratch)
+            name = HD.ENTRIES[index+i]
+            dt = d.run(name)
+            lat[name].append(dt)
+            if dt > 5:
+                raise RuntimeError(f'{name} dispatch exceeded 5 ms: {dt:.3f}')
+            if network == 'palm' and i in (1, 2):
+                scratch[:] = d.read(2, pl.s_bytes)
+
+    # Whole-call checks use the same resident order and independently check output after every context switch.
+    shim = Hands(directory)
+    t0 = time.perf_counter()
+    try:
+        for i in range(max(1, int(seconds * 15))):
+            delay = t0 + i / 15 - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            model(palm, 'palm')
+            model(hand, 'landmark')
+            model(hand, 'landmark')
+            reload.append(resident.backbone(resident_ref)[1])
+            got = shim.palm(palm)
+            if any(not np.array_equal(a, b) for a, b in zip(got, palm_ref)):
+                raise AssertionError('palm mismatch after context switch')
+            got = shim.landmark(hand)
+            if any(not np.array_equal(a, b) for a, b in zip(got, hand_ref)):
+                raise AssertionError('landmark mismatch after context switch')
+    finally:
+        shim.close()
+        resident.close()
+    for name, v in lat.items():
+        print(f'hands {name}: {stats(v)}')
+    print(f'resident reload whole backbone: {stats(reload)}')
+    print(f'resident warm whole backbone (includes initial warm-up): {stats(baseline)}')
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("dir", type=Path)
     ap.add_argument("--seconds", type=float, default=20.0)
+    ap.add_argument("--hands", action="store_true", help="measure hand entries at 15 Hz with resident reloads")
     a = ap.parse_args()
     a.dir = install.pin(a.dir)   # the version it resolves to, leased: --gc never deletes it under the run
+    if a.hands:
+        hands_occupancy(a.dir, a.seconds)
+        return
     names = ("backbone_a", "backbone_b", "yunet")
     _, _, s_bytes, w_bytes = R.plan()
     names = tuple(e for e in names if (a.dir / f"{e}.insts").exists())   # an older backbone-only install has no yunet
