@@ -100,6 +100,24 @@ const char *cvv_seg_error(void *h) CVV_NOEXCEPT;
 /* Releases the segmentation handle and its hardware context (NULL is a no-op); a leaked one is kept. */
 void cvv_seg_close(void *h) CVV_NOEXCEPT;
 
+/* Hand models use their own optional, hash-checked hardware context. Inputs are tightly packed RGB u8 HWC.
+ * The palm output is anchor-major, 2016 boxes of 18 int16 values and 2016 int16 logits. Multiply by scales[0]
+ * and scales[1], respectively, to obtain the detector's fp32 units. Landmark outputs are the four model outputs
+ * in crop coordinates; presence and handedness already have sigmoid applied. No call allocates after open. */
+#define CVV_HANDS_PALM_BYTES (192 * 192 * 3)
+#define CVV_HANDS_LANDMARK_BYTES (224 * 224 * 3)
+#define CVV_HANDS_PALM_ANCHORS 2016
+#define CVV_HANDS_PALM_BOX_VALUES (CVV_HANDS_PALM_ANCHORS * 18)
+#define CVV_HANDS_POINTS 63
+void *cvv_hands_open(const char *dir, char *err, size_t err_len) CVV_NOEXCEPT;
+int cvv_hands_palm(void *h, const uint8_t *rgb192, int16_t boxes[CVV_HANDS_PALM_BOX_VALUES],
+                   int16_t logits[CVV_HANDS_PALM_ANCHORS]) CVV_NOEXCEPT;
+int cvv_hands_landmark(void *h, const uint8_t *rgb224, float points[CVV_HANDS_POINTS], float *presence,
+                       float *handedness, float world[CVV_HANDS_POINTS]) CVV_NOEXCEPT;
+const float *cvv_hands_scales(void) CVV_NOEXCEPT;
+const char *cvv_hands_error(void *h) CVV_NOEXCEPT;
+void cvv_hands_close(void *h) CVV_NOEXCEPT;
+
 #ifdef __cplusplus
 }
 #endif
