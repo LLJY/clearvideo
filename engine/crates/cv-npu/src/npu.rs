@@ -15,6 +15,9 @@
 //!
 //! # The install and its leases (shared with `build-npu.sh`)
 //!
+//! The NPU build comes from the user's install whenever there is one, else from the package's,
+//! `/usr/lib/clearvideo/npu`: only pacman changes that, so it is opened as is, without the lock and lease below.
+//!
 //! `~/.local/lib/clearvideo/npu` is a symlink to a version directory `npu-<id>` beside it. `build-npu.sh` publishes,
 //! activates (swaps the symlink) and garbage-collects versions holding the install lock `.npu.lock` (beside the
 //! symlink) exclusively. [`Npu::open`] holds it shared only while it resolves the symlink and takes the version's
@@ -38,6 +41,8 @@ use crate::svdlut::FEATURES;
 const LIBRARY: &str = "libcv_video_npu.so";
 /// The lease file in a version directory (written by `build-npu.sh`).
 const LEASE: &str = ".lease";
+/// The NPU build the clearvideo package installs.
+const PACKAGED: &str = "/usr/lib/clearvideo/npu";
 /// How often [`Npu::open`] resolves the symlink again when the version it resolved to vanished before its lease.
 const PIN_ATTEMPTS: usize = 3;
 const ERROR_LEN: usize = 512;
@@ -87,12 +92,55 @@ fn install_link() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".local/lib/clearvideo/npu"))
 }
 
-/// The version directory `~/.local/lib/clearvideo/npu` resolves to right now (canonical), if it holds the shim.
-/// For tools and tests: it takes no lease, so the version may change or go any time; [`Npu::open`] pins one.
+/// Where the NPU build is opened from.
+#[derive(Debug, PartialEq)]
+enum Source {
+    /// The user's install symlink (`build-npu.sh`), pinned with a lease.
+    User(PathBuf),
+    /// The package's directory, opened as is.
+    Packaged(PathBuf),
+}
+
+/// The user's install whenever its symlink `link` exists (it overrides the package's), else the package's
+/// directory `packaged` if it holds the shim; with neither, the user's, whose error says what to install.
+fn source(link: PathBuf, packaged: &Path) -> Source {
+    if link.symlink_metadata().is_err() && packaged.join(LIBRARY).is_file() {
+        Source::Packaged(packaged.to_path_buf())
+    } else {
+        Source::User(link)
+    }
+}
+
+fn located() -> Result<Source> {
+    Ok(source(install_link()?, Path::new(PACKAGED)))
+}
+
+/// Why the user's install symlink `link` gives no NPU build.
+fn missing(link: &Path) -> String {
+    if link.symlink_metadata().is_ok() {
+        format!(
+            "{} does not lead to an NPU build: run ./build-npu.sh again, or delete it to use the package's {PACKAGED}",
+            link.display()
+        )
+    } else {
+        format!(
+            "the ClearVideo NPU build is not installed: reinstall the clearvideo package ({PACKAGED}) or run \
+                 ./build-npu.sh"
+        )
+    }
+}
+
+/// The version directory the engine would open right now (canonical), holding the shim: the user's install, else the
+/// package's. For tools and tests: it takes no lease, so a user's version may change or go any time; [`Npu::open`]
+/// pins one.
 pub fn install_dir() -> Result<PathBuf> {
-    std::fs::canonicalize(install_link()?).ok().filter(|dir| dir.join(LIBRARY).is_file()).ok_or_else(|| {
-        anyhow!("the ClearVideo NPU build is not installed in ~/.local/lib/clearvideo/npu (run ./build-npu.sh)")
-    })
+    match located()? {
+        Source::Packaged(dir) => Ok(dir),
+        Source::User(link) => std::fs::canonicalize(&link)
+            .ok()
+            .filter(|dir| dir.join(LIBRARY).is_file())
+            .ok_or_else(|| anyhow!(missing(&link))),
+    }
 }
 
 /// Resolves the install symlink `link` to its canonical version directory and takes that version's lease (shared)
@@ -109,9 +157,7 @@ fn pin(link: &Path) -> Result<PathBuf> {
         .with_context(|| format!("could not open the NPU install lock {}", lock_path.display()))?;
     lock.lock_shared().with_context(|| format!("could not lock {}", lock_path.display()))?;
     for _ in 0..PIN_ATTEMPTS {
-        let dir = std::fs::canonicalize(link).with_context(|| {
-            format!("the ClearVideo NPU build is not installed in {} (run ./build-npu.sh)", link.display())
-        })?;
+        let dir = std::fs::canonicalize(link).with_context(|| missing(link))?;
         let lease_path = dir.join(LEASE);
         let lease = match File::open(&lease_path) {
             Ok(lease) => lease,
@@ -208,11 +254,15 @@ pub struct Npu {
 unsafe impl Send for Npu {}
 
 impl Npu {
-    /// Takes the install lock (shared), resolves `~/.local/lib/clearvideo/npu` once to its canonical version
-    /// directory, takes that version's shared lease for the process lifetime, releases the install lock, then
-    /// dlopens the shim from that directory and opens a hardware context (the shim verifies the artifact hash).
+    /// Opens the user's install, else the package's (see the module docs). The user's: takes the install lock
+    /// (shared), resolves `~/.local/lib/clearvideo/npu` once to its canonical version directory, takes that version's
+    /// shared lease for the process lifetime and releases the install lock. Then dlopens the shim from that directory
+    /// and opens a hardware context (the shim verifies the artifact hash).
     pub fn open() -> Result<Npu> {
-        let dir = pin(&install_link()?)?;
+        let dir = match located()? {
+            Source::User(link) => pin(&link)?,
+            Source::Packaged(dir) => dir,
+        };
         let shim = Shim::load(&dir.join(LIBRARY))?;
         let dir_c = c_path(&dir)?;
         let handle = open_handle(shim.open, &dir_c, &dir, "NPU open")?;
@@ -240,7 +290,7 @@ impl Npu {
         Ok(())
     }
 
-    /// The canonical version directory this NPU was opened from and holds the lease of.
+    /// The canonical directory this NPU was opened from (a user's version holds its lease).
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -557,6 +607,21 @@ mod tests {
         let root = scratch_install("nolease", false);
         let err = pin(&root.join("npu")).unwrap_err();
         assert!(format!("{err:#}").contains("rerun ./build-npu.sh"), "{err:#}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The user's install overrides the package's whenever its symlink exists, and the package's directory counts only
+    /// while it holds the shim.
+    #[test]
+    fn the_users_install_overrides_the_packages() {
+        let root = scratch_install("source", true);
+        let packaged = root.join("packaged");
+        std::fs::create_dir_all(&packaged).unwrap();
+        let (link, none) = (root.join("npu"), root.join("none"));
+        assert_eq!(source(none.clone(), &packaged), Source::User(none.clone()), "a package without the shim");
+        File::create(packaged.join(LIBRARY)).unwrap();
+        assert_eq!(source(link.clone(), &packaged), Source::User(link));
+        assert_eq!(source(none, &packaged), Source::Packaged(packaged));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

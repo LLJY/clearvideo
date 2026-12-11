@@ -11,8 +11,8 @@ pub struct Config {
     pub camera: PathBuf,
     /// Card label of the v4l2loopback device the result is published on.
     pub loopback_label: String,
-    /// Run the enhancement chain (needs the NPU install from `./build-npu.sh`). `false` is a bypass: decode,
-    /// convert to YUYV, publish.
+    /// Run the enhancement chain (needs the NPU build: the package's, or a user's from `./build-npu.sh`). `false` is
+    /// a bypass: decode, convert to YUYV, publish.
     pub enhance: bool,
     /// Steer the camera's auto exposure to the detected face (UVC ROI). Needs `enhance`; ignored in bypass.
     pub face_roi: bool,

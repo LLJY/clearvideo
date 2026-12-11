@@ -51,8 +51,8 @@ pub const SVDLUT_EMA: f32 = 0.8;
 /// one works again (an open alone does not end the outage).
 const NPU_RETRY_FIRST: Duration = Duration::from_secs(1);
 const NPU_RETRY_MAX: Duration = Duration::from_secs(30);
-const NPU_FIX: &str = "build and install the NPU design with ./build-npu.sh (in the ClearVideo checkout), or set \
-                       enhance = false (--enhance false) for the bypass";
+const NPU_FIX: &str = "reinstall the clearvideo package (or, for a build of your own, run ./build-npu.sh in the \
+                       ClearVideo checkout), or set enhance = false (--enhance false) for the bypass";
 /// The `background` status in the bypass.
 const BYPASS: &str = "the engine runs without enhancement (enhance = false)";
 

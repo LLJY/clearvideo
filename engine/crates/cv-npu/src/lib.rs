@@ -1,9 +1,9 @@
 //! The NPU side of ClearVideo and the CPU half of SVDLUT.
 //!
 //! - [`Npu`]: the resident NPU design (ResNet-18 backbone of SVDLUT PPR10K-a, YuNet face detection) through the host shim
-//!   `libcv_video_npu.so`, which `build-npu.sh` installs in a versioned directory behind the
-//!   `~/.local/lib/clearvideo/npu` symlink. A process pins one version (a lease the garbage collection respects); the
-//!   shim is dlopened once from it and never unloaded.
+//!   `libcv_video_npu.so`: the package's build in `/usr/lib/clearvideo/npu`, or, overriding it, a user's that
+//!   `build-npu.sh` installs in a versioned directory behind the `~/.local/lib/clearvideo/npu` symlink. A process pins
+//!   one version (a lease the garbage collection respects); the shim is dlopened once from it and never unloaded.
 //! - [`Seg`]: person segmentation (Longpipe medium) on a hardware context of its own, through the same shim's
 //!   optional entry points ([`Npu::seg_lib`]), opened only while a background mode is on.
 //! - [`Svdlut`]: the SVDLUT heads on the 512 backbone features, the rank-8 SVD LUT reconstruction, the

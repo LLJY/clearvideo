@@ -22,8 +22,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Publish the camera on the loopback device while an application is reading it. The NPU install is the one
-    /// present at start; a newer ./build-npu.sh install is used from the next restart.
+    /// Publish the camera on the loopback device while an application is reading it. The NPU build is the one
+    /// present at start (the user's ./build-npu.sh install, else the package's); a newer one is used from the next
+    /// restart.
     Run {
         /// Record per-frame timings and scalars (sigma, nlf/rej, face box and detection, face-core median, log
         /// gain, toe black point, tables) to this JSONL file, plus a summary line (after a 60-frame warm-up) when
