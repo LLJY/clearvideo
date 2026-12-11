@@ -410,7 +410,40 @@ pub fn scalars(w: &mut impl Write, pipe: &Pipeline) -> io::Result<()> {
     if let Some(b) = &s.background {
         background(w, b)?;
     }
+    if let Some(h) = &s.hands { hands(w, h)?; }
     Ok(())
+}
+
+fn hands(w: &mut impl Write, h: &crate::pipeline::HandsScalars) -> io::Result<()> {
+    write!(w, ",\"hands\":{{\"sampled\":{},\"search\":{},\"active\":{},\"tracks\":[", h.sampled, h.search, h.active)?;
+    for (i, t) in h.tracks.iter().flatten().enumerate() {
+        if i > 0 { w.write_all(b",")?; }
+        write!(w, "{{\"id\":{},\"valid\":{},\"presence\":{}}}", t.id, t.valid, t.presence)?;
+    }
+    w.write_all(b"],\"observations\":[")?;
+    for i in 0..h.plan.map_or(0, |p| p.count) {
+        if i > 0 { w.write_all(b",")?; }
+        write!(w, "{{\"id\":{},\"presence\":", h.plan.unwrap().crops[i].id)?;
+        match h.presence[i] { Some(v) => write!(w, "{v}")?, None => w.write_all(b"null")? }
+        w.write_all(b",\"gesture\":")?;
+        match h.gesture[i] {
+            Some(g) => write!(w, "\"{}\"", match g {
+                crate::hands::Gesture::ThumbsUp => "thumbs_up", crate::hands::Gesture::ThumbsDown => "thumbs_down",
+                crate::hands::Gesture::Peace => "peace",
+            })?,
+            None => w.write_all(b"null")?,
+        }
+        write!(w, ",\"coeffs\":{:?}}}", h.plan.unwrap().crops[i].coeffs)?;
+    }
+    w.write_all(b"],\"event\":")?;
+    match h.event {
+        Some(e) => write!(w, "{{\"kind\":\"{}\",\"x\":{},\"y\":{},\"t\":{}}}", e.kind.name(), e.x, e.y, e.t)?,
+        None => w.write_all(b"null")?,
+    }
+    for (key, value) in [("palm_ms", h.palm_ms), ("landmark0_ms", h.landmark_ms[0]), ("landmark1_ms", h.landmark_ms[1])] {
+        match value { Some(v) => write!(w, ",\"{key}\":{v:.3}")?, None => write!(w, ",\"{key}\":null")? }
+    }
+    w.write_all(b"}")
 }
 
 /// `,"background":{"fill":"blur","blur":0,"edge":0,"segmentation":"full","timing":"previous","mask":{"frame":N,

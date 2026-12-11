@@ -140,6 +140,7 @@ pub struct BackgroundScalars {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HandsScalars {
     pub sampled: bool,
+    pub plan: Option<crate::hands::SamplePlan>,
     pub search: bool,
     pub tracks: [Option<crate::hands::Track>; 2],
     pub presence: [Option<f64>; 2],
@@ -405,6 +406,14 @@ impl Pipeline {
     pub fn seg_input<T>(&self, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
         let e = self.enhance.as_ref().filter(|e| e.seg_ran)?;
         Some(read(e.npu.seg_input().mapped()))
+    }
+
+    /// Read the sampled hand inputs after inference has joined (`offline --dump-hands`).
+    pub fn hand_inputs<T>(&self, read: impl FnOnce(&[u8], [&[u8]; 2]) -> T) -> Option<T> {
+        let e = self.enhance.as_ref().filter(|e| e.hand_scalars.sampled)?;
+        let mut input = e.hands.as_ref()?.input();
+        let hands::Inputs { palm, crops: [a, b] } = &mut *input;
+        Some(read(palm.mapped(), [a.mapped(), b.mapped()]))
     }
 
     /// The latest valid mask image (R8u 512x320) and the frame it was computed from (`offline --dump-seg`).
@@ -681,6 +690,7 @@ impl Enhance {
                 count += 1;
             }
             self.hand_scalars.sampled = hand_work.is_some();
+            self.hand_scalars.plan = Some(plan);
             self.hand_scalars.search = plan.search;
             if let Some(s) = sample {
                 let mut palms = [crate::hands::Palm::default(); 2];
