@@ -33,6 +33,17 @@ MIT License, Copyright (c) 2026 Sam Bhattacharyya
     npu/longpipe.py and bench/seg_eval.py read the ONNX model.
     Its weights licence (https://github.com/sb2702/longpipe/blob/main/WEIGHTS_LICENSE) is reproduced below.
 
+MediaPipe hand models, Apache License 2.0, via OpenCV Zoo:
+  - Palm detection: https://github.com/opencv/opencv_zoo/tree/main/models/palm_detection_mediapipe
+  - Hand landmarks: https://github.com/opencv/opencv_zoo/tree/main/models/handpose_estimation_mediapipe
+  - bench/setup.sh downloads the 2023feb ONNX models; the package's NPU build ships quantized derivatives of both
+    models for gesture reactions.
+
+Noto Color Emoji (https://github.com/googlefonts/noto-emoji), SIL Open Font License 1.1
+  - engine/setup/emoji_atlas.py renders glyphs from the system font into reactions.atlas at package build time.
+    The package installs the atlas in /usr/share/clearvideo/reactions.atlas; no font file is bundled.
+  - License: https://github.com/googlefonts/noto-emoji/blob/main/LICENSE
+
 PPR10K (Liang et al., "PPR10K: A Large-Scale Portrait Photo Retouching Dataset with Human-Region Mask and
 Group-Level Consistency", CVPR 2021) is the dataset the SVDLUT checkpoints were trained on.
 
@@ -45,7 +56,7 @@ Apache License 2.0; Copyright (C) 2016-2022 Xilinx, Inc; Copyright (C) 2022-2023
     and NOTICE come with them (XRT-LICENSE, XRT-NOTICE).
 
 The Apache License 2.0 text is in bench/parity/LICENSE-Apache-2.0. The calibration and NPU build tarballs carry the
-licence texts of the three source models; the package installs them in /usr/share/licenses/clearvideo.
+licence texts of their source models; the package installs them in /usr/share/licenses/clearvideo.
 
 Longpipe model weights: MIT License
 

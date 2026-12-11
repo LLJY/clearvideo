@@ -76,6 +76,24 @@ while you are on a call:
   cropped to fill the frame. HDR pictures are not supported. If a picture can't be loaded, ClearVideo blurs instead.
 - If Background is greyed out, the menu says why (see [Troubleshooting](#troubleshooting)).
 
+### Reactions
+
+Turn **Reactions → On** in the tray to add animated effects to your video. Reactions are **Off** by default.
+Hold a gesture for about half a second; hands near your face are ignored.
+
+| Gesture | Effect |
+|---|---|
+| Thumbs up, one hand | 👍 bubble rising from the hand |
+| Thumbs down, one hand | 👎 bubble |
+| Thumbs up, both hands | Fireworks |
+| Thumbs down, both hands | Rain |
+| Peace, one hand | Balloons |
+| Peace, both hands | Confetti |
+| Heart (both hands) | Hearts |
+
+**Detection rate** offers **5 Hz (less power)**, **10 Hz** (default) and **15 Hz (most responsive)**.
+If Reactions is greyed out, its menu says why; Off is always available.
+
 ## Settings files
 
 The tray saves your choices to `~/.config/clearvideo/look.toml`. After editing it by hand, run
@@ -94,6 +112,8 @@ edge = 0                           # -2 (tighter) to 2 (softer)
 background_image = ""              # a picture converted by the tray (a .cvbg file)
 segmentation = "full"              # "full" (30 fps) or "light" (15 fps)
 segmentation_timing = "previous"   # "previous" (low latency) or "current" (exact)
+reactions = "off"                  # "off" or "on"
+reactions_rate = 10                # 5, 10 or 15 Hz
 ```
 
 To convert a picture without the tray, run `python3 /usr/lib/clearvideo/cvbg.py PICTURE`.
@@ -207,5 +227,5 @@ cd engine && cargo test --release -p cv-post     # needs the GPU and the test fi
 
 ## License
 
-GPL-3.0-or-later; see [LICENSE](LICENSE). SVDLUT, Image-Adaptive-3DLUT, LPTN, MobileIE, YuNet, Longpipe and the bundled
-XRT runtime are under their own licenses, listed in [NOTICE](NOTICE).
+GPL-3.0-or-later; see [LICENSE](LICENSE). SVDLUT, Image-Adaptive-3DLUT, LPTN, MobileIE, YuNet, Longpipe, MediaPipe,
+Noto Color Emoji and the bundled XRT runtime are under their own licenses, listed in [NOTICE](NOTICE).
