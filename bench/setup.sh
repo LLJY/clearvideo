@@ -25,6 +25,14 @@ fetch $C/models/yunet.onnx \
 fetch $C/models/rvm_mobilenetv3_fp32.onnx \
   https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx \
   88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828
+# Phase I's frozen MediaPipe models (NHWC fp32 graphs; transport is RGB u8).
+HANDS=https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models
+fetch $C/models/hands/palm_detection_mediapipe_2023feb.onnx \
+  $HANDS/palm_detection_mediapipe/palm_detection_mediapipe_2023feb.onnx \
+  78ff51c38496b7fc8b8ebdb6cc8c1abb02fa6c38427c6848254cdaba57fcce7c
+fetch $C/models/hands/handpose_estimation_mediapipe_2023feb.onnx \
+  $HANDS/handpose_estimation_mediapipe/handpose_estimation_mediapipe_2023feb.onnx \
+  db0898ae717b76b075d9bf563af315b29562e11f8df5027a1ef07b02bef6d81c
 SVD=https://github.com/WontaeaeKim/SVDLUT/raw/4759030
 fetch $C/weights/svdlut/fiveK_sRGB.pth $SVD/pretrained/fiveK_sRGB.pth d4db6c5db125c271c71592c629375da92e4d6c975dbc5b8d637a3c66091bb6b1
 fetch $C/weights/svdlut/ppr10K_a.pth $SVD/pretrained/ppr10K_a.pth 6ac8d5f016bd08dff45c89ae30e8996ccf07c699018241a0f04b8cec43359f42
