@@ -119,6 +119,11 @@ impl StateFile {
         runtime_path("background")
     }
 
+    /// `$XDG_RUNTIME_DIR/clearvideo/reactions` (None without `XDG_RUNTIME_DIR`).
+    pub fn reactions_path() -> Option<PathBuf> {
+        runtime_path("reactions")
+    }
+
     pub fn new(path: Option<PathBuf>) -> StateFile {
         StateFile { path, last: None }
     }

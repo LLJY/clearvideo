@@ -27,8 +27,10 @@
 //! applies on the next frame. The post-chain's hand-off (`cv_post::Background`) carries the latest valid mask, or none
 //! (the start, an outage, a build without segmentation: the whole frame is background).
 
+mod hands;
+
 use crate::face::{FaceTracker, SlotState};
-use crate::look::{BackgroundMode, Look, Segmentation, SegmentationTiming, load_cvbg};
+use crate::look::{BackgroundMode, Look, Reactions, Segmentation, SegmentationTiming, load_cvbg};
 use crate::signals;
 use crate::state::BackgroundState;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -200,6 +202,7 @@ impl Pipeline {
         self.reset();
         if let Some(e) = &mut self.enhance {
             e.want_seg(false);
+            if let Some(hands) = &e.hands { hands.want(false); }
         }
     }
 
@@ -211,6 +214,9 @@ impl Pipeline {
             e.pre.set_denoise(look.denoise_params());
             e.post.set_look(&look.params());
             e.set_background(look);
+            e.reactions_on = look.reactions == Reactions::On;
+            e.reactions_rate = look.reactions_rate.hz();
+            if let Some(hands) = &e.hands { hands.want(e.reactions_on); }
         }
     }
 
@@ -220,6 +226,7 @@ impl Pipeline {
     pub fn settle(&mut self) {
         if let Some(e) = &mut self.enhance {
             e.bg.take_loaded(true);
+            if e.reactions_on && let Some(hands) = &e.hands { hands.settle(); }
             if e.bg.mode != BackgroundMode::Off && e.npu.has_seg() {
                 e.npu.open_seg_and_wait();
                 e.seg_wanted = true;
@@ -247,6 +254,18 @@ impl Pipeline {
         }
         e.npu.sync_seg_error(&mut e.seg_error);
         match &e.seg_error.1 {
+            Some(error) => BackgroundState::Error(error),
+            None => BackgroundState::Available,
+        }
+    }
+
+    /// The reactions capability or the hands context's isolated outage, using the same three-line status protocol.
+    pub fn reactions_state(&mut self) -> BackgroundState<'_> {
+        let Some(e) = &mut self.enhance else { return BackgroundState::Unavailable(BYPASS) };
+        if let Some(reason) = &e.hands_unavailable { return BackgroundState::Unavailable(reason); }
+        if !e.reactions_on { return BackgroundState::Available; }
+        if let Some(hands) = &e.hands { hands.sync_error(&mut e.hands_error); }
+        match &e.hands_error.1 {
             Some(error) => BackgroundState::Error(error),
             None => BackgroundState::Available,
         }
@@ -403,6 +422,11 @@ struct Enhance {
     seg_ran: bool,
     seg_ms: Option<f32>,
     background: Option<BackgroundScalars>,
+    hands: Option<hands::Worker>,
+    hands_unavailable: Option<String>,
+    hands_error: (u64, Option<String>),
+    reactions_on: bool,
+    reactions_rate: u32,
 }
 
 impl Enhance {
@@ -413,10 +437,16 @@ impl Enhance {
             Ok(lib) => (Some(SegShared::new(gpu, lib)?), None),
             Err(e) => (None, Some(format!("{e:#}"))),
         };
+        let post = PostChain::new(gpu)?;
+        let (hands, hands_unavailable) = match post.reactions_available().map_err(|e| anyhow!("{e}"))
+            .and_then(|()| link.npu.hands_lib()) {
+            Ok(lib) => (Some(hands::Worker::new(lib)?), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
         Ok(Enhance {
             gpu: gpu.clone(),
             pre: PreChain::new(gpu)?,
-            post: PostChain::new(gpu)?,
+            post,
             svdlut,
             npu: NpuWorker::new(link, gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?, seg)?,
             npu_dir,
@@ -439,6 +469,11 @@ impl Enhance {
             seg_ran: false,
             seg_ms: None,
             background: None,
+            hands,
+            hands_unavailable,
+            hands_error: (0, None),
+            reactions_on: false,
+            reactions_rate: 10,
         })
     }
 
@@ -489,6 +524,7 @@ impl Enhance {
         let frame = self.frames;
         self.frames += 1;
         self.bg.take_loaded(false);
+        if let Some(hands) = &self.hands { hands.want(self.reactions_on); }
         let seg_on = self.bg.mode != BackgroundMode::Off && self.npu.has_seg();
         self.want_seg(seg_on);
         // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.

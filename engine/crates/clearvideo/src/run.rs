@@ -65,6 +65,7 @@ struct Control {
     state: StateFile,
     /// Whether background blur and replacement can work (`state::BackgroundState`).
     background: StateFile,
+    reactions: StateFile,
 }
 
 impl Control {
@@ -84,6 +85,7 @@ pub fn run(cfg: &Config, stats: Option<&Path>, record: Option<&Path>) -> Result<
         looks: LookFile::new(Look::default_path()),
         state: StateFile::new(StateFile::default_path()),
         background: StateFile::new(StateFile::background_path()),
+        reactions: StateFile::new(StateFile::reactions_path()),
     };
     let result = serve(cfg, stats, record, &signals, &mut ctl);
     // A clean exit leaves no status files; a failure leaves its `error` line (systemd restarts the service).
@@ -91,6 +93,7 @@ pub fn run(cfg: &Config, stats: Option<&Path>, record: Option<&Path>) -> Result<
         Ok(()) => {
             ctl.state.remove();
             ctl.background.remove();
+            ctl.reactions.remove();
         }
         Err(e) => ctl.state.set(State::Error(&format!("{e:#}"))),
     }
@@ -147,6 +150,7 @@ fn serve(
     // Before READY=1: the tray reads an active unit without the `background` file as an engine without background
     // support (whether this build has it was decided when the pipeline loaded the NPU shim, above).
     ctl.background.set(e.pipe.background_state());
+    ctl.reactions.set(e.pipe.reactions_state());
     // Everything the unit's `active` promises is up: GPU, pipeline (NPU open), loopback, and (long since) the SIGHUP
     // hold. Init failures never get here: the process exits non-zero without READY=1 and systemd fails the start.
     notify::ready();
@@ -159,6 +163,7 @@ fn serve(
         } else {
             ctl.state.set(State::Idle);
             ctl.background.set(e.pipe.background_state());
+    ctl.reactions.set(e.pipe.reactions_state());
             signals.wait_pri(e.sink.demand_fd())?;
         }
     }
@@ -292,6 +297,7 @@ fn frames(
         }
         ctl.state.set(if e.pipe.npu_down() { State::Error(NPU_DOWN) } else { State::Streaming });
         ctl.background.set(e.pipe.background_state());
+    ctl.reactions.set(e.pipe.reactions_state());
         roi.update(cam, e.pipe.face(), ts_ns);
     }
     Ok(())
