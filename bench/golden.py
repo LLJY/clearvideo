@@ -758,6 +758,50 @@ def check(take, root=GOLDEN):
     return ok
 
 
+# --- gesture fixtures (bench/gestures.py C2; independent of enhancement/background fixtures) -------------------------
+GOLDEN_GESTURES = Path.home() / ".cache/clearvideo/golden-gestures"
+
+
+def render_gestures(source, root=GOLDEN_GESTURES, force=False, rate=10, limit=None):
+    """Generate C2 fixtures; also exposed by `gestures.py golden SOURCE`.
+
+    Layout: golden-gestures/<source.stem>/index.json and little-endian C-order
+    raw .bin arrays, using Writer's usual {name,dtype,shape,file} entries.
+    Every sampled frame fNNNNNN has palm_coeffs (2,3 i4), palm_input (192,192,3
+    u1), palm_boxes (1,2016,18 f4), palm_scores (1,2016,1 f4) iff searching.
+    Each old tracked id has hand<ID>_coeffs (2,3 i4), hand<ID>_input (224,224,3
+    u1), hand<ID>_raw0..3 (the graph's fp32 outputs, graph order). New palms
+    never have an in-frame crop. index.json samples hold source t (ns), latest
+    face boxes, decoded palms/hands (1080p pixels) and Reaction events. Still
+    images also name their relative path and pass_index (search/crop). Empty
+    outputs are empty JSON lists, not invented zero arrays. `complete` stays
+    false if interrupted. No imagery or generated fixtures belong in git.
+    """
+    sys.path.insert(0, str(Path(__file__).parent))
+    import gestures
+    source, root = Path(source), Path(root) / Path(source).stem
+    root.mkdir(parents=True, exist_ok=True)
+    index = root / "index.json"
+    request = dict(source=str(source.resolve()), source_size=source.stat().st_size if source.is_file() else None,
+                   source_mtime_ns=source.stat().st_mtime_ns, rate=rate, limit=limit)
+    if index.exists() and not force:
+        cached = json.loads(index.read_text())
+        if cached.get("complete"):
+            if any(cached.get(key) != value for key, value in request.items()):
+                raise ValueError("gesture fixture source/rate/limit differs; regenerate with --force")
+            return root
+    meta = dict(**request, width=W, height=H, complete=False, arrays=[], samples=[])
+    index.write_text(json.dumps(meta))
+    writer = Writer(root)
+    for k, record in enumerate(gestures.run(source, rate, limit)):
+        for name, arr in record.pop("arrays").items():
+            writer._add(f"f{k:06d}/{name}", arr, frame=k)
+        meta["samples"].append(dict(frame=k, **record))
+    meta.update(complete=True, frames=len(meta["samples"]), arrays=writer.entries)
+    index.write_text(json.dumps(meta))
+    return root
+
+
 # --- the background fixtures (bench/background.py) -----------------------------------------------------------------
 GOLDEN_BG = Path.home() / ".cache/clearvideo/golden-bg"
 # take -> (first source frame, frames): lit and still; the dark take's motion section (where the teacher's run is);
