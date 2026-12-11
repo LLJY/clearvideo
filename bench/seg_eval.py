@@ -1677,8 +1677,8 @@ for _f in ("Longpipe xs", "Longpipe small", "Longpipe medium", "Longpipe large",
     LICENCE[_f] = "MIT"
 
 # Rough per-frame cost on the other two paths, from the MACs (ESTIMATES, not measurements):
-#  NPU: ResNet-18 = 1813.6 MMAC in 0.98 + 0.95 ms on 20 cores (ARCHITECTURE section 10) -> 0.94 TMAC/s for dense convs
-#       incl. its weight streaming; depthwise 3x3 runs at 10.7 GMAC/s per core (npu/SIZING.md) -> 0.214 TMAC/s on 20 cores.
+#  NPU: ResNet-18 = 1813.6 MMAC in 0.98 + 0.95 ms on 20 cores -> 0.94 TMAC/s for dense convs incl. its weight
+#       streaming; depthwise 3x3 runs at 10.7 GMAC/s per core -> 0.214 TMAC/s on 20 cores.
 #  GPU: hand-written Vulkan convs reach about 1 TFLOP/s fp16 effective on the 890M (assumption, not measured).
 NPU_DENSE_MACS_PER_S, NPU_DW_MACS_PER_S, GPU_FLOPS_PER_S = 0.94e12, 20 * 10.7e9, 1.0e12
 
