@@ -25,6 +25,7 @@ exactly as before. Inactive selects the original shader, with no extra work.
 
 `compare-server DIRECTORY` serves one JSON effect list per line, comparing
 DIRECTORY/{base.f32,gpu.f32,gpu.rgb,gpu.yuyv}; replies with PSNR values.
+The server replies `atlas ready` after validating the explicitly selected atlas.
 Rust tests generate synthetic bases at run time, use this oracle and remove the
 scratch files. No atlas or fixtures are written to the repository.
 """
@@ -223,6 +224,7 @@ def psnr(a, b, scale=1):
 def compare_server(directory, atlas_path):
     root = Path(directory)
     atlas = read_atlas(atlas_path)
+    print("atlas ready", flush=True)
     for line in sys.stdin:
         effects = json.loads(line)
         base = np.fromfile(root / "base.f32", np.float32).reshape(H, W, 3)
@@ -238,6 +240,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["compare-server"])
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--atlas", type=Path, default=Path.home() / ".cache/clearvideo/reactions.atlas")
+    parser.add_argument("--atlas", type=Path, required=True, help="exact atlas selected by the GPU loader's C3 precedence")
     args = parser.parse_args()
     compare_server(args.directory, args.atlas)

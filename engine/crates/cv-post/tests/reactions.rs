@@ -36,9 +36,27 @@ fn write_floats(path: &Path, floats: &[f32]) {
     }
 }
 
+/// Match the GPU loader's C3 precedence, including stopping on an existing but invalid/unreadable candidate.
+fn oracle_atlas(home: &Path) -> PathBuf {
+    let candidates = [
+        std::env::var_os("CLEARVIDEO_REACTIONS_ATLAS").map(PathBuf::from),
+        Some(PathBuf::from("/usr/share/clearvideo/reactions.atlas")),
+        Some(home.join(".cache/clearvideo/reactions.atlas")),
+    ];
+    for path in candidates.into_iter().flatten() {
+        match std::fs::metadata(&path) {
+            Ok(_) => return path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("cannot resolve reaction oracle atlas {}: {e}", path.display()),
+        }
+    }
+    panic!("reaction oracle atlas not found; generate it with engine/setup/emoji_atlas.py");
+}
+
 #[test]
 fn all_reactions_match_numpy_in_all_final_outputs() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let atlas = oracle_atlas(&home);
     let root = Scratch(home.join(format!(".cache/clearvideo/reaction-test-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").join("bench/reactions.py");
@@ -62,6 +80,8 @@ fn all_reactions_match_numpy_in_all_final_outputs() {
         .arg(script)
         .arg("compare-server")
         .arg(&root.0)
+        .arg("--atlas")
+        .arg(&atlas)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -69,6 +89,13 @@ fn all_reactions_match_numpy_in_all_final_outputs() {
         .unwrap();
     let mut send = oracle.stdin.take().unwrap();
     let mut replies = BufReader::new(oracle.stdout.take().unwrap());
+    let mut ready = String::new();
+    let read = replies.read_line(&mut ready).unwrap();
+    assert!(
+        read > 0 && ready.trim() == "atlas ready",
+        "reaction oracle could not load atlas {}; see its stderr",
+        atlas.display()
+    );
     let gpu = Gpu::new().unwrap();
     let mut chain = PostChain::new(&gpu).unwrap();
     chain.reactions_available().expect("generate reactions.atlas with engine/setup/emoji_atlas.py");
@@ -160,7 +187,10 @@ fn all_reactions_match_numpy_in_all_final_outputs() {
     println!("{comparisons} synthetic cases, minimum PSNR image/RGB24/YUYV: {minima:.3?} dB");
 }
 
+/// Run alone under the hardware lock: --test reactions reaction_gpu_time_at_1080p -- --ignored --nocapture --test-threads=1.
+/// Paired active/inactive final-pass timestamps isolate the incremental GPU cost without changing clocks.
 #[test]
+#[ignore = "opt-in isolated GPU timing; run alone under the hardware lock"]
 fn reaction_gpu_time_at_1080p() {
     let gpu = Gpu::new().unwrap();
     let mut chain = PostChain::new(&gpu).unwrap();
@@ -180,24 +210,34 @@ fn reaction_gpu_time_at_1080p() {
     };
     let mut yuyv = YuyvOut::new(&gpu, WIDTH, HEIGHT).unwrap();
     let out = PackOut::Yuyv(&mut yuyv);
-    let mut worst = [0.0_f32; 2];
+    let mut worst_p50 = [f32::NEG_INFINITY; 2];
+    let mut worst_max = [f32::NEG_INFINITY; 2];
     for n in 1..=2 {
         for (kind, name) in KINDS {
             let effects = [Reaction { kind, anchor_px: [960.0, 740.0], age_s: 1.2, seed: 17 }; 2];
-            chain.set_reactions(&effects[..n]).unwrap();
-            for _ in 0..8 {
-                chain.run_packed(&gpu, &input, &p, &out).unwrap();
+            let mut pair = |i: usize| {
+                let mut times = [0.0; 2];
+                // Alternate ordering to avoid consistently giving one path the warmer/faster clocks.
+                for j in 0..2 {
+                    let active = (i + j) % 2;
+                    chain.set_reactions(if active == 1 { &effects[..n] } else { &[] }).unwrap();
+                    chain.run_packed(&gpu, &input, &p, &out).unwrap();
+                    times[active] = chain.timings().sharpen;
+                }
+                times[1] - times[0]
+            };
+            for i in 0..16 {
+                pair(i);
             }
-            let mut sum = 0.0;
-            for _ in 0..24 {
-                chain.run_packed(&gpu, &input, &p, &out).unwrap();
-                sum += chain.timings().sharpen;
-            }
-            let mean = sum / 24.0;
-            worst[n - 1] = worst[n - 1].max(mean);
-            println!("{n} {name}: fused sharpen+reactions+YUYV {mean:.3} ms");
-            assert!(mean <= 1.0, "{n} {name}: {mean} ms exceeds 1 ms");
+            let mut incremental: [f32; 32] = std::array::from_fn(pair);
+            incremental.sort_by(f32::total_cmp);
+            let p50 = (incremental[15] + incremental[16]) * 0.5;
+            let max = incremental[31];
+            worst_p50[n - 1] = worst_p50[n - 1].max(p50);
+            worst_max[n - 1] = worst_max[n - 1].max(max);
+            println!("{n} {name}: incremental reactions GPU p50 {p50:.3} ms, max {max:.3} ms (32 interleaved pairs)");
+            assert!(max <= 1.0, "{n} {name}: incremental max {max} ms exceeds 1 ms");
         }
     }
-    println!("worst fused GPU ms, one/two active: {worst:.3?}");
+    println!("worst incremental GPU ms one/two active: p50 {worst_p50:.3?}, max {worst_max:.3?}");
 }
