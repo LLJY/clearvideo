@@ -1029,9 +1029,15 @@ class ClearVideoTray:
         self._set_look(DEFAULT_LOOK._replace(**{key: getattr(self.look, key) for key in keys}))
 
     def _set_look(self, look: Look):
-        if not self._background_status().available:  # e.g. a picture whose conversion ended after the engine stopped
+        active = self._systemd.active in ("active", "reloading")
+        # A running engine without a feature's status file rejects every key of that feature, even Off.
+        if active and self._background_line is None:
+            look = look._replace(**{key: getattr(DEFAULT_LOOK, key) for key in BACKGROUND_KEYS})
+        elif not self._background_status().available:  # e.g. a conversion ended after the engine stopped
             look = keep_background(self.look, look)
-        if not self._reactions_status().available:
+        if active and self._reactions_line is None:
+            look = look._replace(**{key: getattr(DEFAULT_LOOK, key) for key in REACTIONS_KEYS})
+        elif not self._reactions_status().available:
             look = keep_reactions(self.look, look)
         self.look = look
         self._sync_radios()

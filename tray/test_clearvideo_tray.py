@@ -968,13 +968,16 @@ class ReactionsLookTest(TempDirCase):
                 current = Look(background="blur", reactions="on", reactions_rate=15)
                 fake = types.SimpleNamespace(
                     look=current, _systemd=types.SimpleNamespace(active=active), _reactions_line=line,
-                    _background_status=lambda: tray.FeatureStatus(True), _sync_radios=lambda: None,
+                    _background_line="available", _background_status=lambda: tray.FeatureStatus(True),
+                    _sync_radios=lambda: None,
                     _submit=lambda *args: submitted.append(args), look_file=self.file, unit=UNIT,
                 )
                 fake._reactions_status = lambda: tray.ClearVideoTray._reactions_status(fake)
                 wanted = current._replace(room=2, reactions_rate=5)
                 tray.ClearVideoTray._set_look(fake, wanted)
                 expected = wanted if available else current._replace(room=2)
+                if line is None and active == "active":
+                    expected = expected._replace(reactions="off", reactions_rate=10)
                 self.assertEqual(submitted, [(False, tray.apply_look, self.file, expected, UNIT)])
                 tray.ClearVideoTray._set_look(fake, wanted._replace(reactions="off"))
                 self.assertEqual(fake.look, expected._replace(reactions="off"))
@@ -982,6 +985,48 @@ class ReactionsLookTest(TempDirCase):
     def test_reaction_status_path_follows_xdg(self):
         with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(self.dir)}):
             self.assertEqual(tray.reactions_status_path(), self.dir / "clearvideo" / "reactions")
+
+
+class LegacyEngineLookTest(TempDirCase):
+    def make_tray(self, look, active, background_line, reactions_line):
+        fake = types.SimpleNamespace(
+            look=look, _systemd=types.SimpleNamespace(active=active),
+            _background_line=background_line, _reactions_line=reactions_line,
+            _sync_radios=lambda: None, look_file=self.file, unit=UNIT,
+            _submit=lambda _, fn, *args: fn(*args, run=FakeRunner()),
+        )
+        fake._background_status = lambda: tray.ClearVideoTray._background_status(fake)
+        fake._reactions_status = lambda: tray.ClearVideoTray._reactions_status(fake)
+        return fake
+
+    def test_legacy_engines_omit_every_unsupported_key_on_every_write(self):
+        for feature, keys in (("background", tray.BACKGROUND_KEYS), ("reactions", tray.REACTIONS_KEYS)):
+            for active, rate in itertools.product(("active", "reloading"), (5, 15)):
+                current = Look(face=1, background="image", background_image=IMAGE, blur=2, edge=-1,
+                               segmentation="light", segmentation_timing="current",
+                               reactions="on", reactions_rate=rate)
+                lines = {"background_line": "available", "reactions_line": "available"}
+                lines[feature + "_line"] = None
+                fake = self.make_tray(current, active, **lines)
+                for wanted in (current._replace(room=2), current._replace(room=-1, **{feature: "off"})):
+                    with self.subTest(feature=feature, active=active, rate=rate, wanted=wanted):
+                        tray.ClearVideoTray._set_look(fake, wanted)
+                        table = tray.tomllib.loads(self.file.read_text())
+                        self.assertTrue(set(keys).isdisjoint(table))
+                        expected = wanted._replace(**{key: getattr(tray.DEFAULT_LOOK, key) for key in keys})
+                        self.assertEqual(tray.load_look(self.file), expected)
+                        self.assertEqual(fake.look, expected)
+
+    def test_unavailable_or_stopped_engines_keep_saved_feature_settings(self):
+        current = Look(background="image", background_image=IMAGE, blur=2, edge=-1,
+                       segmentation="light", segmentation_timing="current", reactions="on", reactions_rate=5)
+        for active, line in (("active", "unavailable NPU build missing"), ("inactive", None)):
+            with self.subTest(active=active):
+                fake = self.make_tray(current, active, line, line)
+                tray.ClearVideoTray._set_look(fake, current._replace(room=2))
+                self.assertEqual(tray.load_look(self.file), current._replace(room=2))
+                tray.ClearVideoTray._set_look(fake, current._replace(background="off", reactions="off"))
+                self.assertEqual(tray.load_look(self.file), current._replace(background="off", reactions="off"))
 
 
 class ReactionsStatusTest(TempDirCase):

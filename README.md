@@ -79,7 +79,8 @@ while you are on a call:
 ### Reactions
 
 Turn **Reactions → On** in the tray to add animated effects to your video. Reactions are **Off** by default.
-Hold a gesture for about half a second; hands near your face are ignored.
+Hold a gesture for about half a second. A hand is ignored when its palm centre is inside the face box; for two-hand
+gestures, the midpoint between the two palms is used instead.
 
 | Gesture | Effect |
 |---|---|
