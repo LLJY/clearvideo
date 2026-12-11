@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# Installs ClearVideo for the current user: checks the prerequisites, builds the pacman package from this checkout,
-# installs it (sudo, once), writes a default config if there is none, enables the systemd user service and starts
-# the tray (its XDG autostart entry comes with the package, as ClearVoice's).
+# Installs ClearVideo for the current user from this checkout: checks the prerequisites, builds the pacman package from
+# the working tree (with the release's prebuilt NPU build), installs it (sudo, once), writes a default config if there
+# is none, enables the systemd user service and starts the tray (its XDG autostart entry comes with the package).
 # Usage: engine/setup/install.sh        (as your user; idempotent, run it again after pulling changes)
-# Prerequisites it checks, naming the fix:
-#   - the NPU install ~/.local/lib/clearvideo/npu (./build-npu.sh)
-#   - the loopback device "ClearVideo" (sudo engine/setup/loopback/install.sh, once)
+# Prerequisite it checks, naming the fix: the loopback device "ClearVideo" (sudo engine/setup/loopback/install.sh).
 set -euo pipefail
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -30,25 +28,19 @@ TRAY_EXIT_WAIT=20
 TRAY_START_WAIT=2
 
 step "Checking prerequisites"
-missing=0
-# The engine opens only ~/.local/lib/clearvideo/npu (cv-npu's install_dir()); the package ships no NPU artifacts.
-if [[ ! -f $HOME/.local/lib/clearvideo/npu/libcv_video_npu.so ]]; then
-    echo "  missing: the NPU install (~/.local/lib/clearvideo/npu). Fix: run $ROOT/build-npu.sh" >&2
-    missing=1
-fi
 loopback=""
 for f in /sys/class/video4linux/video*/name; do
     [[ -f $f && "$(cat "$f")" == ClearVideo ]] && loopback="/dev/$(basename "$(dirname "$f")")"
 done
-if [[ -z $loopback ]]; then
-    echo "  missing: the v4l2loopback device \"ClearVideo\". Fix: sudo $ROOT/engine/setup/loopback/install.sh" >&2
-    missing=1
-fi
-((missing == 0)) || die "fix the missing prerequisites above, then run $0 again"
-echo "  NPU install: OK; loopback: $loopback \"ClearVideo\""
+fix_loopback="sudo $ROOT/engine/setup/loopback/install.sh"
+[[ -n $loopback ]] || die "the v4l2loopback device \"ClearVideo\" is missing. Fix: $fix_loopback, then run $0 again"
+echo "  loopback: $loopback \"ClearVideo\""
 if [[ ! -f /etc/udev/rules.d/70-clearvideo.rules ]]; then
     echo "  note: the loopback setup predates its clearvideo group rule, so at login the engine can lose the race" \
-        "with WirePlumber and \"ClearVideo\" is missing from PipeWire's cameras. Fix: sudo $ROOT/engine/setup/loopback/install.sh"
+        "with WirePlumber and \"ClearVideo\" is missing from PipeWire's cameras. Fix: $fix_loopback"
+fi
+if [[ -L $HOME/.local/lib/clearvideo/npu ]]; then
+    echo "  note: your own NPU build (~/.local/lib/clearvideo/npu, ./build-npu.sh) overrides the package's"
 fi
 
 step "Building the package (makepkg, in $CACHE)"
@@ -56,23 +48,23 @@ mkdir -p "$CACHE"
 pkg_env=(BUILDDIR="$CACHE/build" PKGDEST="$CACHE" SRCDEST="$CACHE/src" LOGDEST="$CACHE")
 cd "$ROOT/engine/setup/arch"
 # --syncdeps installs missing build or runtime dependencies with sudo pacman (nothing if all are present).
-env "${pkg_env[@]}" makepkg -f --syncdeps
+env "${pkg_env[@]}" CLEARVIDEO_CHECKOUT="$ROOT" makepkg -f --syncdeps
 pkg="$(env "${pkg_env[@]}" makepkg --packagelist)"
 [[ -f $pkg ]] || die "makepkg finished but $pkg does not exist"
 cd "$ROOT"
 
-# Installed already with the same version, binary, unit, tray and capability: nothing to do. pacman's --needed would
-# also skip a rebuilt binary of an unchanged version, so the contents are compared instead.
+# Installed already with the same version, the same files and the capability: nothing to do. pacman's --needed would
+# also skip a rebuilt package of an unchanged version, so every file is compared instead.
 up_to_date() {
-    local ver
+    local ver tree same
     ver="$(bsdtar -xOf "$pkg" .PKGINFO | sed -n 's/^pkgver = //p')"
-    [[ "$(pacman -Q clearvideo 2>/dev/null)" == "clearvideo $ver" ]] \
-        && bsdtar -xOf "$pkg" usr/bin/clearvideo | cmp -s - "$BIN" \
-        && bsdtar -xOf "$pkg" "usr/lib/systemd/user/$UNIT" | cmp -s - "/usr/lib/systemd/user/$UNIT" \
-        && bsdtar -xOf "$pkg" "${TRAY_BIN#/}" | cmp -s - "$TRAY_BIN" \
-        && bsdtar -xOf "$pkg" usr/lib/clearvideo/cvbg.py | cmp -s - /usr/lib/clearvideo/cvbg.py \
-        && bsdtar -xOf "$pkg" "${TRAY_AUTOSTART#/}" | cmp -s - "$TRAY_AUTOSTART" \
-        && getcap "$BIN" | grep -q cap_sys_nice
+    [[ "$(pacman -Q clearvideo 2>/dev/null)" == "clearvideo $ver" ]] && getcap "$BIN" | grep -q cap_sys_nice || return 1
+    tree="$(mktemp -d)"
+    bsdtar -xf "$pkg" -C "$tree" --exclude '.*'
+    same=0
+    (cd "$tree" && find . ! -type d -print0 | xargs -0 -I{} cmp -s {} /{} 2> /dev/null) || same=1
+    rm -rf "$tree"
+    return $same
 }
 installed=0
 if up_to_date; then
@@ -97,8 +89,8 @@ else
 # Card label of the v4l2loopback device the result is published on.
 #loopback_label = "ClearVideo"
 
-# Run the enhancement chain (needs the NPU install from ./build-npu.sh). false is a bypass: decode, convert to
-# YUYV, publish.
+# Run the enhancement chain (needs the NPU build: the package's, or your own from ./build-npu.sh). false is a bypass:
+# decode, convert to YUYV, publish.
 #enhance = true
 
 # Steer the camera's auto exposure to the detected face (UVC ROI). Needs enhance; ignored in bypass.

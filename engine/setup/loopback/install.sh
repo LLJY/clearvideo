@@ -3,7 +3,8 @@
 # "ClearVideo", exclusive_caps=1 (apps see it as a plain capture device), loaded at boot, and group-owned by the system
 # group `clearvideo`, which the user who runs this with sudo joins (the engine attaches to it at login, before the login
 # seat's ACL reaches it).
-# Usage: sudo engine/setup/loopback/install.sh    (idempotent; run it again after pulling changes)
+# Usage: sudo clearvideo-setup-camera    (the package's copy; in a checkout: sudo engine/setup/loopback/install.sh)
+# Idempotent: run it again after an update that changes it.
 # Never touches an existing v4l2loopback setup (e.g. OBS's virtual camera): it reports it and stops.
 set -euo pipefail
 
@@ -27,6 +28,11 @@ if ((${#others[@]})); then
     for f in "${others[@]}"; do echo "== $f" >&2; cat "$f" >&2; done
     exit 1
 fi
+modinfo v4l2loopback &> /dev/null || {
+    echo "this kernel has no v4l2loopback module: install v4l2loopback-dkms and your kernel's headers" \
+        "(e.g. sudo pacman -S v4l2loopback-dkms linux-headers), then run this again" >&2
+    exit 1
+}
 
 printf '%s\n' "$opts" > "$conf"
 echo v4l2loopback > "$load"
@@ -54,8 +60,8 @@ if ! id -nG "$owner" | tr ' ' '\n' | grep -qx "$group"; then
     joined=1
 fi
 cat > "$rules" <<EOF
-# Written by ClearVideo's engine/setup/loopback/install.sh: the engine attaches to its virtual camera at login, before
-# the login seat's ACL reaches the device, so that WirePlumber sees a camera when it first looks.
+# Written by ClearVideo's camera setup (clearvideo-setup-camera): the engine attaches to its virtual camera at login,
+# before the login seat's ACL reaches the device, so that WirePlumber sees a camera when it first looks.
 SUBSYSTEM=="video4linux", KERNEL=="video42", ATTR{name}=="ClearVideo", GROUP="$group", MODE="0660"
 EOF
 udevadm control --reload

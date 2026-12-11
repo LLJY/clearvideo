@@ -11,7 +11,8 @@ SVDLUT (https://github.com/WontaeaeKim/SVDLUT), Apache License 2.0
   - bench/enhance_lut.py re-implements its network and its CPU slicing/LUT-transform kernel in PyTorch.
   - bench/parity/svd/ holds a copy of its CPU kernel and an adapted binding (parity tests only).
   - The engine runs the PPR10K retoucher "c" checkpoint (pretrained/ppr10K_c.pth). bench/setup.sh downloads it;
-    build-npu.sh exports its ResNet-18 as int8 weights and its heads, both derived from that checkpoint.
+    build-npu.sh exports its ResNet-18 as int8 weights and its heads, both derived from that checkpoint, and the
+    clearvideo package ships them in its NPU build.
 
 Image-Adaptive-3DLUT (https://github.com/HuiZeng/Image-Adaptive-3DLUT), Apache License 2.0
   - bench/enhance_lut.py re-implements its network and trilinear kernel; bench/parity/tri3d/ holds a copy and an
@@ -27,15 +28,24 @@ Copyright (c) 2020 Shiqi Yu
 Longpipe person matting (https://github.com/sb2702/longpipe, weights https://huggingface.co/Longpipe/longpipe),
 MIT License, Copyright (c) 2026 Sam Bhattacharyya
   - npu/ runs an integer version of its medium landscape network (medium_matting_landscape.onnx, weights release
-    v0.0.5) for background blur and replacement. The NPU calibration release npu-calib-c2 (longpipe_q.npz) holds
-    its weights quantized, derived from that model; npu/longpipe.py and bench/seg_eval.py read the ONNX model.
+    v0.0.5) for background blur and replacement. The NPU calibration (clearvideo-npu-calibration.tar.gz, release
+    v1.0.0; longpipe_q.npz) and the package's NPU build hold its weights quantized, derived from that model;
+    npu/longpipe.py and bench/seg_eval.py read the ONNX model.
     Its weights licence (https://github.com/sb2702/longpipe/blob/main/WEIGHTS_LICENSE) is reproduced below.
 
 PPR10K (Liang et al., "PPR10K: A Large-Scale Portrait Photo Retouching Dataset with Human-Region Mask and
 Group-Level Consistency", CVPR 2021) is the dataset the SVDLUT checkpoints were trained on.
 
-The Apache License 2.0 text is in bench/parity/LICENSE-Apache-2.0. The npu-calib-c2 release tarball carries
-NOTICE.txt and the three licence texts beside the calibration files.
+XRT (https://github.com/Xilinx/XRT) and the XDNA driver's user-space shim (https://github.com/amd/xdna-driver),
+Apache License 2.0; Copyright (C) 2016-2022 Xilinx, Inc; Copyright (C) 2022-2023 Advanced Micro Devices, Inc
+  - The NPU build (clearvideo-npu-<id>.tar.zst on the releases, /usr/lib/clearvideo/npu/lib in the package) carries
+    a copy of their runtime libraries: XRT 2.25.0 and xdna-driver 31c01f2, built by ClearVoice's build-npu.sh
+    (https://github.com/LLJY/clearvoice). One change: xdna-driver's src/shim/buffer.cpp maps buffer objects without
+    MAP_LOCKED (the driver pins their pages already; MAP_LOCKED only charges them to RLIMIT_MEMLOCK). XRT's LICENSE
+    and NOTICE come with them (XRT-LICENSE, XRT-NOTICE).
+
+The Apache License 2.0 text is in bench/parity/LICENSE-Apache-2.0. The calibration and NPU build tarballs carry the
+licence texts of the three source models; the package installs them in /usr/share/licenses/clearvideo.
 
 Longpipe model weights: MIT License
 

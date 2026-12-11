@@ -1,18 +1,22 @@
-# Local package: builds this checkout (the repository root, three levels above this file).
-# Usually built by engine/setup/install.sh; by hand:
-#   cd engine/setup/arch && BUILDDIR=~/.cache/clearvideo/pkg/build PKGDEST=~/.cache/clearvideo/pkg makepkg -f
-# The NPU artifacts are not packaged: they stay user-local in ~/.local/lib/clearvideo/npu (./build-npu.sh).
-_root="$(realpath "$startdir/../../..")"
-
+# Maintainer: Lucas Lee Jing Yi <https://github.com/LLJY>
+#
+# Builds the release tag v$pkgver, with the prebuilt NPU build that release publishes: compiling it takes the IRON
+# toolchain, which is not packaged (./build-npu.sh in a checkout does it, and a user's build overrides this one).
+#   makepkg -si
+# engine/setup/install.sh builds a checkout's working tree instead, by setting CLEARVIDEO_CHECKOUT to its root.
 pkgname=clearvideo
-# The Cargo workspace's version.
-pkgver="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' "$_root/engine/Cargo.toml")"
+pkgver=1.0.0
 pkgrel=1
-pkgdesc='Webcam enhancer: camera -> Vulkan + XDNA2 NPU enhancement -> v4l2loopback camera "ClearVideo"'
+# The NPU build this package ships, named by build-npu.sh's content id (tested with ClearVoice sharing the NPU), and
+# the release that published it.
+_npu=7c923c9eb351b70f
+_npu_tag=v1.0.0
+pkgdesc='Webcam enhancer for AMD Ryzen AI laptops: face lighting, denoising, background blur; a virtual camera'
 arch=('x86_64')
-license=('GPL-3.0-or-later')
-# v4l2loopback: the module ships inside the linux-cachyos kernel package, so there is no package to depend on;
-# its one-time configuration is engine/setup/loopback/install.sh.
+url='https://github.com/LLJY/clearvideo'
+# GPL-3.0-or-later: ClearVideo. Apache-2.0: the NPU build's copy of XRT, and its SVDLUT-derived weights. MIT: its
+# YuNet- and Longpipe-derived weights.
+license=('GPL-3.0-or-later' 'Apache-2.0' 'MIT')
 depends=(
   'glibc'
   'gcc-libs'
@@ -22,6 +26,8 @@ depends=(
   'mesa'                # radeonsi_drv_video.so, the VA driver for VCN
   'vulkan-icd-loader'   # libvulkan, loaded at runtime
   'vulkan-radeon'       # RADV
+  'util-linux-libs'     # libuuid, for the NPU build's XRT
+  'kmod'                # modinfo and modprobe, for clearvideo-setup-camera
   'python>=3.11'        # the tray (tomllib)
   'python-gobject'      # the tray
   'gtk3'                # the tray
@@ -33,35 +39,52 @@ depends=(
   'libjxl'              # djxl: JPEG XL
   'librsvg'             # rsvg-convert: SVG
 )
-makedepends=('cargo' 'shaderc')   # shaderc: glslc compiles the compute shaders at build time
+optdepends=('v4l2loopback-dkms: the virtual camera, for kernels without v4l2loopback built in (CachyOS has it)')
+makedepends=('cargo' 'git' 'shaderc')   # shaderc: glslc compiles the compute shaders at build time
 install=clearvideo.install
-# The workspace's release profile already does thin LTO; one package, no -debug split.
-options=('!lto' '!debug')
+# The release profile already does thin LTO; one package, no -debug split. makepkg strips nothing, so the NPU build is
+# installed byte for byte as tested; package() strips the engine itself.
+options=('!lto' '!debug' '!strip')
+source=("$url/releases/download/$_npu_tag/clearvideo-npu-$_npu.tar.zst")
+sha256sums=('f91685ac1fa4f32eaca21e8444da57ad9def0e1850f6c51febd00c352b8b5dab')
+if [[ -z ${CLEARVIDEO_CHECKOUT:-} ]]; then
+  source+=("$pkgname::git+$url.git#tag=v$pkgver")
+  sha256sums+=('SKIP')
+fi
+
+# The tree being packaged: the release tag's, or the checkout's.
+_tree() {
+  echo "${CLEARVIDEO_CHECKOUT:-$srcdir/$pkgname}"
+}
 
 prepare() {
-  cd "$_root/engine"
+  cd "$(_tree)/engine"
+  local version
+  version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
+  if [[ $version != "$pkgver" ]]; then
+    error "the source is version $version, but this PKGBUILD's pkgver is $pkgver"
+    return 1
+  fi
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-  cd "$_root/engine"
+  cd "$(_tree)/engine"
   export RUSTUP_TOOLCHAIN=stable
-  # Package-private target dir: the developers' engine/target is left alone.
+  # Package-private target dir: a checkout's engine/target is left alone.
   export CARGO_TARGET_DIR="$srcdir/target"
   cargo build --release --frozen -p clearvideo
 }
 
-# No check(): the engine's tests need the GPU, the NPU install and the golden fixtures in ~/.cache/clearvideo.
+# No check(): the engine's tests need the GPU, the NPU and the golden fixtures in ~/.cache/clearvideo.
 # The tray's tests are hermetic: python3 -m pytest tray/
 
 package() {
-  cd "$_root"
-  install -Dm755 "$srcdir/target/release/clearvideo" "$pkgdir/usr/bin/clearvideo"
+  cd "$(_tree)"
+  install -Dm755 -s "$srcdir/target/release/clearvideo" "$pkgdir/usr/bin/clearvideo"
   install -Dm644 engine/setup/clearvideo.service "$pkgdir/usr/lib/systemd/user/clearvideo.service"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 NOTICE "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
-  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm755 engine/setup/loopback/install.sh "$pkgdir/usr/bin/clearvideo-setup-camera"
 
   # The tray, as ClearVoice's: one entry in the application menu, one in the XDG autostart of every user's
   # graphical session. The script's shebang is /usr/bin/python3 on purpose: a venv or pyenv python has no gi.
@@ -69,4 +92,10 @@ package() {
   install -Dm644 tray/cvbg.py "$pkgdir/usr/lib/clearvideo/cvbg.py"   # the tray's picture converter
   install -Dm644 tray/clearvideo-tray.desktop "$pkgdir/usr/share/applications/clearvideo-tray.desktop"
   install -Dm644 tray/clearvideo-tray.desktop "$pkgdir/etc/xdg/autostart/clearvideo-tray.desktop"
+
+  # The NPU build, as published: the engine opens it unless the user built their own (~/.local/lib/clearvideo/npu).
+  cp -a --no-preserve=ownership "$srcdir/clearvideo-npu-$_npu/npu" "$pkgdir/usr/lib/clearvideo/npu"
+
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE NOTICE "$srcdir/clearvideo-npu-$_npu"/licenses/*
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

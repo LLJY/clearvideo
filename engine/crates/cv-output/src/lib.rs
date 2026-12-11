@@ -165,7 +165,10 @@ fn find_device(sysfs: &Path, label: &str) -> io::Result<u32> {
     found.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            format!("no video4linux device named {label:?}; run engine/setup/loopback/install.sh"),
+            format!(
+                "no video4linux device named {label:?}; run sudo clearvideo-setup-camera (in a checkout: \
+                 sudo engine/setup/loopback/install.sh)"
+            ),
         )
     })
 }

@@ -13,30 +13,23 @@ EOF
   fi
 }
 
-_next_steps() {
-  cat <<'EOF'
-==> As your user (not root):
-      systemctl --user daemon-reload
-      systemctl --user enable --now clearvideo
-EOF
-  # On upgrade, a running engine keeps the old binary until restarted.
-  [ "$1" = upgrade ] && echo "      systemctl --user restart clearvideo     # if it was already running"
-  cat <<'EOF'
-==> The engine needs the NPU install in ~/.local/lib/clearvideo/npu: if it is missing, run ./build-npu.sh
-    in the ClearVideo checkout first. engine/setup/install.sh does all of this and checks it.
-==> The tray (clearvideo-tray) starts at your next graphical login. Start it now with: clearvideo-tray
-    After an upgrade, quit it from its menu and start it again to run the new version.
-EOF
-}
-
 post_install() {
   _setcap
-  _next_steps install
+  cat <<'EOF'
+==> Next steps:
+      sudo clearvideo-setup-camera               # the virtual camera, once
+      systemctl --user enable --now clearvideo   # as your user, not root
+    Then log out and back in (the camera's group and the tray start at login), and pick
+    the "ClearVideo" camera in your video app.
+EOF
 }
 
 post_upgrade() {
   _setcap
-  _next_steps upgrade
+  cat <<'EOF'
+==> As your user: systemctl --user daemon-reload && systemctl --user restart clearvideo
+    Quit the tray from its menu and start it again (clearvideo-tray) to run the new version.
+EOF
 }
 
 post_remove() {
@@ -46,7 +39,9 @@ post_remove() {
       systemctl --user stop clearvideo
       rm -f ~/.config/systemd/user/default.target.wants/clearvideo.service
       systemctl --user daemon-reload
-    ~/.config/clearvideo and the NPU install in ~/.local/lib/clearvideo are left in place.
+    ~/.config/clearvideo and an NPU build of your own (~/.local/lib/clearvideo) are left in place,
+    and so is the virtual camera: to remove it, delete /etc/modprobe.d/clearvideo.conf,
+    /etc/modules-load.d/clearvideo.conf and /etc/udev/rules.d/70-clearvideo.rules, then reboot.
     A running tray stays until you quit it from its menu.
 EOF
 }

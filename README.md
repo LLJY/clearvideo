@@ -19,29 +19,31 @@ about 6 % of one CPU core. Everything stays on your machine.
 - An **AMD Ryzen AI 300 series** laptop: XDNA2 NPU (`amdxdna` driver, Linux 6.14 or newer) and Radeon 800M iGPU
   (Mesa RADV and VA-API).
 - A webcam that streams **1080p30 MJPEG**. ClearVideo is tuned for the Framework Laptop Webcam Module (2nd Gen).
-- **Arch Linux** or an Arch-based distribution: the installer builds a pacman package.
-- `v4l2loopback` (`v4l2loopback-dkms`; built into CachyOS kernels), `uv`, `cargo`, `shaderc`, `curl`, `base-devel`.
+- **Arch Linux** or an Arch-based distribution.
+- `v4l2loopback`: built into CachyOS kernels; elsewhere `sudo pacman -S v4l2loopback-dkms linux-headers` (the headers
+  of your kernel).
 
 ## Install
 
 ```sh
-# 1. The NPU toolchain (XRT and IRON), built in your home directory, no root
-git clone https://github.com/LLJY/clearvoice && clearvoice/build-npu.sh
-
-# 2. ClearVideo
-git clone https://github.com/LLJY/clearvideo && cd clearvideo
-bench/setup.sh                          # Python environment and model weights
-./build-npu.sh                          # NPU programs and weights
-sudo engine/setup/loopback/install.sh   # the virtual camera
-engine/setup/install.sh                 # engine, background service and tray (asks for sudo once)
+sudo pacman -U https://github.com/LLJY/clearvideo/releases/download/v1.0.0/clearvideo-1.0.0-1-x86_64.pkg.tar.zst
+sudo clearvideo-setup-camera               # the virtual camera, once
+systemctl --user enable --now clearvideo
 ```
 
-Log out and back in, then pick the **ClearVideo** camera in your video app.
+Log out and back in, then pick the **ClearVideo** camera in your video app. The tray icon starts at login.
 
-To update: `git pull`, then run the last four commands again (each is safe to repeat).
+The package comes with the NPU programs prebuilt. To update, install the newer release's package the same way.
 
 The engine runs as your user, never as root. The package gives it the `cap_sys_nice` capability, which lets it use a
 high-priority GPU queue so that games don't make it stutter.
+
+**Build the package yourself** (needs `base-devel`):
+
+```sh
+git clone https://github.com/LLJY/clearvideo && cd clearvideo/engine/setup/arch
+makepkg -si      # builds the release tag; the NPU programs are the release's prebuilt ones
+```
 
 ## Using it
 
@@ -157,16 +159,17 @@ both running, background included, ClearVoice's slowest audio frames (p99.9) sta
 
 Logs: `journalctl --user -u clearvideo`.
 
-- **No "ClearVideo" camera in any app:** run `sudo engine/setup/loopback/install.sh`, and check that the service is
-  running. The camera only appears while it runs.
+- **No "ClearVideo" camera in any app:** run `sudo clearvideo-setup-camera`, and check that the service is running
+  (`systemctl --user status clearvideo`). The camera only appears while it runs.
 - **"ClearVideo" missing in OBS's PipeWire source or in browser camera lists, but listed by `v4l2-ctl --list-devices`:**
-  run `sudo engine/setup/loopback/install.sh` again and log out and back in. To fix it for the current session only,
-  run `systemctl --user restart wireplumber`.
-- **"the NPU is not usable":** run `./build-npu.sh` again and check that `/dev/accel/accel0` exists.
+  run `sudo clearvideo-setup-camera` again and log out and back in. To fix it for the current session only, run
+  `systemctl --user restart wireplumber`.
+- **"the NPU is not usable":** check that `/dev/accel/accel0` exists (the `amdxdna` driver, Linux 6.14 or newer), and
+  reinstall the package.
 - **Background greyed out:**
   - "engine not running": turn on *ClearVideo Enabled* in the tray.
-  - "needs a newer ClearVideo engine": run `engine/setup/install.sh`.
-  - A message about the NPU build: run `./build-npu.sh`, then `systemctl --user restart clearvideo`.
+  - "needs a newer ClearVideo engine": update the package.
+  - A message about the NPU build: reinstall the package, then `systemctl --user restart clearvideo`.
 - **"GPU queue priority default" in the log:** reinstall the package, or run
   `sudo setcap cap_sys_nice+ep /usr/bin/clearvideo`. ClearVideo still works; frame times just vary more while other
   apps use the GPU.
@@ -185,6 +188,18 @@ tray/     GTK tray app and its picture converter
 must match `npu/oracle.py` bit for bit. The test recordings are not published because they show a face. Record your
 own with `bench/capture.py` and render the test fixtures with `bench/golden.py`.
 
+To work on the NPU programs, build them yourself. Your build goes to `~/.local/lib/clearvideo/npu` and the engine uses
+it instead of the package's:
+
+```sh
+git clone https://github.com/LLJY/clearvoice && clearvoice/build-npu.sh   # the NPU toolchain (XRT, IRON), no root
+git clone https://github.com/LLJY/clearvideo && cd clearvideo
+bench/setup.sh                          # Python environment and model weights
+./build-npu.sh                          # NPU programs and weights
+sudo engine/setup/loopback/install.sh   # the virtual camera, once
+engine/setup/install.sh                 # builds and installs the package from your working tree
+```
+
 ```sh
 python3 -m pytest tray/                          # tray, no hardware needed
 cd engine && cargo test --release -p cv-post     # needs the GPU and the test fixtures
@@ -192,5 +207,5 @@ cd engine && cargo test --release -p cv-post     # needs the GPU and the test fi
 
 ## License
 
-GPL-3.0-or-later; see [LICENSE](LICENSE). SVDLUT, Image-Adaptive-3DLUT, LPTN, MobileIE, YuNet and Longpipe are under
-their own licenses, listed in [NOTICE](NOTICE).
+GPL-3.0-or-later; see [LICENSE](LICENSE). SVDLUT, Image-Adaptive-3DLUT, LPTN, MobileIE, YuNet, Longpipe and the bundled
+XRT runtime are under their own licenses, listed in [NOTICE](NOTICE).
