@@ -41,7 +41,7 @@ fn hands_failures_back_off_and_clear_when_disabled() {
         assert!(!off.pipeline().npu_down());
         assert_eq!(off.pipeline_mut().background_state(), BackgroundState::Available);
         assert!(off.pipeline().timings().seg_ms.is_some(), "background continues");
-        if !calls.is_empty() {
+        if frame > 0 && !calls.is_empty() {
             assert!(
                 matches!(off.pipeline_mut().reactions_state(), BackgroundState::Error(e) if e.contains("CVV_NPU_FAULT"))
             );

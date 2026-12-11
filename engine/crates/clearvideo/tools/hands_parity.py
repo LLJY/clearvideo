@@ -25,6 +25,7 @@ def compare(records, inputs, build, rate):
     tracker = G.Tracker(rate)
     palm, hand = [QNet.load(model, build) for model in ('palm', 'landmark')]
     events, samples, searches, crops_count = [], 0, 0, 0
+    completed = {r['hands']['observed_frame']: r['hands'] for r in records if r['hands']['observed_frame'] is not None}
     max_anchor_error = 0.
     for record in records:
         frame = record['frame']
@@ -33,8 +34,8 @@ def compare(records, inputs, build, rate):
         engine = record['hands']
         assert engine['sampled'] == (plan is not None), f'frame {frame}: sample schedule differs'
         if plan is None:
-            assert engine['event'] is None, f'frame {frame}: event on unsampled frame'
             continue
+        observed = completed[frame]
         search, crops = plan
         assert engine['search'] == search, f'frame {frame}: search schedule differs'
         src = np.fromfile(inputs / f'pre_{frame:06}.rgb', np.uint8).reshape(G.H, G.W, 3)
@@ -49,9 +50,10 @@ def compare(records, inputs, build, rate):
             logits = next(a for a in raw if a.size == 2016)
             palms = G.decode_palms(boxes, logits, coeff)
             searches += 1
-        assert len(crops) == len(engine['observations']), f'frame {frame}: crop count differs'
+        assert len(crops) == len(engine['crops']), f'frame {frame}: crop count differs'
         for i, (ident, coeff) in enumerate(crops):
-            got = engine['observations'][i]
+            got = observed['observations'][i]
+            assert engine['crops'][i] == {k: got[k] for k in ('id', 'coeffs')}, f'frame {frame}: dispatched crop differs'
             assert got['id'] == ident, f'frame {frame}: track id differs'
             assert np.array_equal(coeff, got['coeffs']), f'frame {frame}: Q16 crop coefficients differ'
             image = G.crop224(src, coeff)
@@ -62,9 +64,9 @@ def compare(records, inputs, build, rate):
             assert abs(observations[ident].presence - got['presence']) < 1e-6, f'frame {frame}: presence differs'
             assert G.gesture(observations[ident].points) == got['gesture'], f'frame {frame}: gesture differs'
             crops_count += 1
-        faces = engine['faces']
+        faces = observed['faces']
         emitted = tracker.update(t, palms, observations, faces)
-        expected = [] if engine['event'] is None else [engine['event']]
+        expected = [] if observed['event'] is None else [observed['event']]
         assert len(emitted) == len(expected), f'frame {frame}: events differ: Python {emitted}, engine {expected}'
         for a, b in zip(emitted, expected):
             a = asdict(a)
@@ -73,7 +75,7 @@ def compare(records, inputs, build, rate):
             assert error <= 1., f'frame {frame}: anchor error {error} px'
             max_anchor_error = max(max_anchor_error, error)
             events.append(dict(frame=frame, **a))
-        assert [h.id for h in tracker.tracks] == [h['id'] for h in engine['tracks']], f'frame {frame}: tracks differ'
+        assert [h.id for h in tracker.tracks] == [h['id'] for h in observed['tracks']], f'frame {frame}: tracks differ'
         samples += 1
         if samples % 50 == 0:
             print(f'{samples} samples, frame {frame}, {len(events)} events', flush=True)

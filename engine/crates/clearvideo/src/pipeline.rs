@@ -31,7 +31,7 @@
 //! work and any segmentation: Off is resident → hands; full/previous and light are resident → segmentation → hands;
 //! full/current is YuNet → segmentation → backbone → hands (YuNet may follow the backbone after a foreign context).
 //! With previous-mask timing a sampled frame waits for segmentation without consuming its result: the next frame
-//! still uploads exactly the same one-frame-late mask. Hands are joined before post, hence before the next frame's
+//! still uploads exactly the same one-frame-late mask. Hands overlap post and the next frame's decode/pre work, joining before its
 //! first resident call; after hands, the next detection runs backbone then YuNet so backbone pays the reload.
 
 mod hands;
@@ -141,6 +141,8 @@ pub struct BackgroundScalars {
 pub struct HandsScalars {
     pub sampled: bool,
     pub plan: Option<crate::hands::SamplePlan>,
+    pub observed_frame: Option<u64>,
+    pub observed_plan: Option<crate::hands::SamplePlan>,
     pub search: bool,
     pub tracks: [Option<crate::hands::Track>; 2],
     pub faces: Faces,
@@ -212,6 +214,9 @@ impl Pipeline {
     /// face, no mask). The last good SVDLUT tables are kept for an NPU outage.
     pub fn reset(&mut self) {
         if let Some(e) = &mut self.enhance {
+            if e.hand_pending.take().is_some() {
+                let _ = e.hands.as_ref().unwrap().join();
+            }
             e.pre.reset();
             e.post.reset();
             e.svdlut.reset();
@@ -247,6 +252,9 @@ impl Pipeline {
                 e.hand_tracker = crate::hands::Tracker::new(look.reactions_rate.hz()).expect("validated rate");
             }
             if look.reactions == Reactions::Off {
+                if e.hand_pending.take().is_some() {
+                    let _ = e.hands.as_ref().unwrap().join();
+                }
                 e.effects = hands::Effects::default();
             }
             e.reactions_on = look.reactions == Reactions::On;
@@ -275,9 +283,20 @@ impl Pipeline {
         }
     }
 
+    /// Drain the last offline frame's hand work, preserving its source-frame event in the final scalar record.
+    pub fn finish_hands(&mut self) -> Result<()> {
+        if let Some(e) = &mut self.enhance
+            && let Some(pending) = e.hand_pending.take()
+        {
+            let sample = e.hands.as_ref().unwrap().join()?.ok();
+            hands::complete(&mut e.hand_tracker, &mut e.hand_scalars, pending, sample)?;
+        }
+        Ok(())
+    }
+
     /// The NPU is in an outage: frames are post-processed with the last good tables and face box.
     pub fn npu_down(&self) -> bool {
-        self.enhance.as_ref().is_some_and(|e| e.npu.link().down)
+        self.enhance.as_ref().is_some_and(|e| e.resident_down)
     }
 
     /// The `background` status file's line: whether this NPU build segments, and whether segmentation is in an
@@ -487,6 +506,8 @@ struct Enhance {
     hand_tracker: crate::hands::Tracker,
     hand_scalars: HandsScalars,
     hand_faces: Faces,
+    hand_pending: Option<hands::Pending>,
+    resident_down: bool,
     effects: hands::Effects,
 }
 
@@ -540,6 +561,8 @@ impl Enhance {
             hand_tracker: crate::hands::Tracker::new(10)?,
             hand_scalars: HandsScalars::default(),
             hand_faces: Faces::default(),
+            hand_pending: None,
+            resident_down: false,
             effects: hands::Effects::default(),
         })
     }
@@ -597,15 +620,8 @@ impl Enhance {
         let seg_on = self.bg.mode != BackgroundMode::Off && self.npu.has_seg();
         self.want_seg(seg_on);
         self.hand_scalars = HandsScalars::default();
-        let hand_plan = if self.reactions_on && self.hands.is_some() {
-            self.hand_tracker.plan(ts_ns, Some(self.reactions_rate))?
-        } else {
-            None
-        };
-        let hand_ready = self.hands.as_ref().is_some_and(|h| h.ready());
-        let hand_work = hand_plan.filter(|_| hand_ready);
         // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.
-        self.face.tick(ts_ns, !self.npu.link().down);
+        self.face.tick(ts_ns, !self.resident_down);
         let detect = self.face.due();
         // YuNet overlaps submission B, unless the NPU's last call was segmentation: the first resident dispatch after
         // one reloads the resident design, which costs YuNet about 3 ms (a single dispatch of nearly 5 ms) and the
@@ -616,6 +632,13 @@ impl Enhance {
         let luma = self.npu.luma();
         let pre = self.pre.submit_a(gpu, input, detect.then_some(&*luma))?;
         drop(luma);
+        let deferred = self.hand_pending.take();
+        let mut hand_plan = if deferred.is_none() && self.reactions_on && self.hands.is_some() {
+            self.hand_tracker.plan(ts_ns, Some(self.reactions_rate))?
+        } else {
+            None
+        };
+        let mut hand_work = hand_plan.filter(|_| self.hands.as_ref().unwrap().ready());
         if face_early {
             self.npu.start_face(self.tables);
         }
@@ -658,6 +681,29 @@ impl Enhance {
         // Joined whatever submission B did: a face job never outlives its frame.
         let found = if face_early { self.npu.join_face() } else { Ok(None) };
         let pre = pre?;
+        if let Some(pending) = deferred {
+            let sample = self.hands.as_ref().unwrap().join()?.ok();
+            hands::complete(&mut self.hand_tracker, &mut self.hand_scalars, pending, sample)?;
+            hand_plan = self.hand_tracker.plan(ts_ns, Some(self.reactions_rate))?;
+            hand_work = hand_plan.filter(|_| self.hands.as_ref().unwrap().ready());
+            // Normally the frame after a sample is unsampled. A source gap or rate change can make it due: only
+            // then does it need a separate input submission, after the old result has supplied its new ROIs.
+            if let Some(plan) = hand_work {
+                let buffers = self.hands.as_ref().unwrap().input();
+                let crops = std::array::from_fn::<_, 2, _>(|i| HandCrop {
+                    coeffs: plan.crops[i].coeffs,
+                    out: &buffers.crops[i],
+                });
+                let mut cmd = gpu.begin()?;
+                self.hand_input.record(
+                    &mut cmd,
+                    pre.image,
+                    plan.search.then_some(&buffers.palm),
+                    &crops[..plan.count],
+                )?;
+                cmd.submit_wait()?;
+            }
+        }
         if let Some(source) = fresh {
             self.masks.uploaded(source);
         }
@@ -685,6 +731,7 @@ impl Enhance {
             (ran, self.face_ms) = (true, Some(ms));
         }
         self.face.settle();
+        self.resident_down = self.npu.link().down;
         // The primary's detection score, if this round matched it.
         self.detection = ran.then(|| self.face.primary().and_then(|p| self.face.slots()[p].as_ref()?.score()));
         // Any other frame that segments does so after its resident dispatches, on cv-seg: "previous" lets the call run
@@ -703,57 +750,22 @@ impl Enhance {
                 }
             }
         }
-        self.hand_scalars.faces = self.hand_faces;
         if let Some(plan) = hand_plan {
-            // A sampled frame's hands follow its segmentation even with previous-mask timing. Keep the completed
-            // segmentation job for next frame's mask upload: waiting here does not consume or advance that mask.
-            if hand_work.is_some() && self.seg_pending {
-                self.npu.wait_seg()?;
-            }
-            let sample = if hand_work.is_some() {
-                self.seg_before = true;
-                self.hands.as_ref().unwrap().sample(plan)?.ok()
-            } else {
-                None
-            };
-            let mut faces = [[0.0; 4]; FACE_SLOTS];
-            let mut count = 0;
-            for face in self.hand_faces.as_slice() {
-                faces[count] = face.rect.map(f64::from);
-                count += 1;
-            }
+            let pending = hands::Pending { frame, t: ts_ns, plan, faces: self.hand_faces };
             self.hand_scalars.sampled = hand_work.is_some();
             self.hand_scalars.plan = Some(plan);
             self.hand_scalars.search = plan.search;
-            if let Some(s) = sample {
-                let mut palms = [crate::hands::Palm::default(); 2];
-                let mut n = 0;
-                for palm in s.palms.into_iter().flatten() {
-                    palms[n] = palm;
-                    n += 1;
+            if hand_work.is_some() {
+                // Preserve previous-mask timing: wait for the foreign call, not its next-frame mask upload.
+                if self.seg_pending {
+                    self.npu.wait_seg()?;
                 }
-                let observations = std::array::from_fn::<_, 2, _>(|i| (plan.crops[i].id, s.hands[i].as_ref()));
-                let empty = crate::hands::Hand { points: [[0.0; 3]; 21], presence: 0.0 };
-                let mut obs = [(0, &empty); 2];
-                let mut m = 0;
-                for (i, (id, hand)) in observations.iter().enumerate() {
-                    if let Some(hand) = hand {
-                        obs[m] = (*id, *hand);
-                        m += 1;
-                        self.hand_scalars.presence[i] = Some(hand.presence);
-                        self.hand_scalars.gesture[i] = crate::hands::gesture(&hand.points);
-                    }
-                }
-                self.hand_scalars.event =
-                    self.hand_tracker.update(ts_ns, &palms[..n], &obs[..m], &faces[..count], false)?;
-                self.hand_scalars.palm_ms = s.palm_ms;
-                self.hand_scalars.landmark_ms = s.landmark_ms;
+                self.seg_before = true;
+                self.hands.as_ref().unwrap().start(plan);
+                self.hand_pending = Some(pending);
             } else {
-                self.hand_tracker.update(ts_ns, &[], &[], &faces[..count], true)?;
+                hands::complete(&mut self.hand_tracker, &mut self.hand_scalars, pending, None)?;
             }
-        }
-        for (dst, src) in self.hand_scalars.tracks.iter_mut().zip(self.hand_tracker.tracks()) {
-            *dst = Some(*src);
         }
         let (effects, count) = self.effects.frame(ts_ns, self.hand_scalars.event);
         self.hand_scalars.active = count;

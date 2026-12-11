@@ -424,7 +424,21 @@ fn hands(w: &mut impl Write, h: &crate::pipeline::HandsScalars) -> io::Result<()
         }
         write!(w, "{{\"id\":{},\"valid\":{},\"presence\":{}}}", t.id, t.valid, t.presence)?;
     }
-    w.write_all(b"],\"faces\":[")?;
+    w.write_all(b"],\"crops\":[")?;
+    if let Some(plan) = h.plan {
+        for (i, crop) in plan.crops().iter().enumerate() {
+            if i > 0 {
+                w.write_all(b",")?;
+            }
+            write!(w, "{{\"id\":{},\"coeffs\":{:?}}}", crop.id, crop.coeffs)?;
+        }
+    }
+    w.write_all(b"],\"observed_frame\":")?;
+    match h.observed_frame {
+        Some(frame) => write!(w, "{frame}")?,
+        None => w.write_all(b"null")?,
+    }
+    w.write_all(b",\"faces\":[")?;
     for (i, f) in h.faces.as_slice().iter().enumerate() {
         if i > 0 {
             w.write_all(b",")?;
@@ -432,11 +446,11 @@ fn hands(w: &mut impl Write, h: &crate::pipeline::HandsScalars) -> io::Result<()
         write!(w, "{:?}", f.rect)?;
     }
     w.write_all(b"],\"observations\":[")?;
-    for i in 0..h.plan.map_or(0, |p| p.count) {
+    for i in 0..h.observed_plan.map_or(0, |p| p.count) {
         if i > 0 {
             w.write_all(b",")?;
         }
-        write!(w, "{{\"id\":{},\"presence\":", h.plan.unwrap().crops[i].id)?;
+        write!(w, "{{\"id\":{},\"presence\":", h.observed_plan.unwrap().crops[i].id)?;
         match h.presence[i] {
             Some(v) => write!(w, "{v}")?,
             None => w.write_all(b"null")?,
@@ -454,7 +468,7 @@ fn hands(w: &mut impl Write, h: &crate::pipeline::HandsScalars) -> io::Result<()
             )?,
             None => w.write_all(b"null")?,
         }
-        write!(w, ",\"coeffs\":{:?}}}", h.plan.unwrap().crops[i].coeffs)?;
+        write!(w, ",\"coeffs\":{:?}}}", h.observed_plan.unwrap().crops[i].coeffs)?;
     }
     w.write_all(b"],\"event\":")?;
     match h.event {

@@ -52,7 +52,8 @@ pub fn offline(
     let mut out = BufWriter::with_capacity(1 << 20, create(output)?);
     let mut json = BufWriter::new(create(&json_path)?);
     for (i, jpeg) in jpegs.iter().enumerate() {
-        off.frame(&gpu, i, jpeg, &mut out, &mut json).with_context(|| format!("frame {i}"))?;
+        off.frame_inner(&gpu, i, jpeg, &mut out, &mut json, i + 1 == jpegs.len())
+            .with_context(|| format!("frame {i}"))?;
         if let Some(dir) = dump_hands {
             dump_hand_frame(&gpu, i, &off.pipe, dir)?;
         }
@@ -101,9 +102,24 @@ impl Offline {
         rgb: &mut impl Write,
         json: &mut impl Write,
     ) -> Result<()> {
+        self.frame_inner(gpu, index, jpeg, rgb, json, false)
+    }
+
+    fn frame_inner(
+        &mut self,
+        gpu: &Gpu,
+        index: usize,
+        jpeg: &[u8],
+        rgb: &mut impl Write,
+        json: &mut impl Write,
+        finish: bool,
+    ) -> Result<()> {
         let start = std::time::Instant::now();
         let out = PackOut::Rgb8(&mut self.rgb);
         rgb.write_all(self.pipe.process(gpu, jpeg, frame_ns(index as u64), out).map_err(|e| e.into_inner())?)?;
+        if finish {
+            self.pipe.finish_hands()?;
+        }
         let processing_ms = start.elapsed().as_secs_f64() * 1e3;
         write!(
             json,

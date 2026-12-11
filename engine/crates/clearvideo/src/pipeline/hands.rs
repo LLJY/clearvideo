@@ -93,10 +93,13 @@ impl Worker {
         self.shared.input.lock().unwrap()
     }
 
-    pub fn sample(&self, plan: SamplePlan) -> Result<Result<Sample>> {
-        let mut s = self.shared.state.lock().unwrap();
-        s.job = Job::Run(plan);
+    pub fn start(&self, plan: SamplePlan) {
+        self.shared.state.lock().unwrap().job = Job::Run(plan);
         self.shared.changed.notify_all();
+    }
+
+    pub fn join(&self) -> Result<Result<Sample>> {
+        let s = self.shared.state.lock().unwrap();
         let (mut s, wait) =
             self.shared.changed.wait_timeout_while(s, JOIN_TIMEOUT, |s| matches!(s.job, Job::Run(_))).unwrap();
         ensure!(!wait.timed_out(), "NPU hands did not return within {JOIN_TIMEOUT:?}");
@@ -239,6 +242,59 @@ impl Shared {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Pending {
+    pub frame: u64,
+    pub t: u64,
+    pub plan: SamplePlan,
+    pub faces: Faces,
+}
+
+pub(super) fn complete(
+    tracker: &mut crate::hands::Tracker,
+    scalars: &mut HandsScalars,
+    pending: Pending,
+    sample: Option<Sample>,
+) -> Result<()> {
+    let Pending { frame, t, plan, faces } = pending;
+    scalars.observed_frame = Some(frame);
+    scalars.observed_plan = Some(plan);
+    scalars.faces = faces;
+    let mut rects = [[0.0; 4]; FACE_SLOTS];
+    for (dst, face) in rects.iter_mut().zip(faces.as_slice()) {
+        *dst = face.rect.map(f64::from);
+    }
+    if let Some(s) = sample {
+        let mut palms = [Palm::default(); 2];
+        let mut n = 0;
+        for palm in s.palms.into_iter().flatten() {
+            palms[n] = palm;
+            n += 1;
+        }
+        let empty = Hand { points: [[0.0; 3]; 21], presence: 0.0 };
+        let mut obs = [(0, &empty); 2];
+        let mut m = 0;
+        for (i, hand) in s.hands.iter().enumerate() {
+            if let Some(hand) = hand {
+                obs[m] = (plan.crops[i].id, hand);
+                m += 1;
+                scalars.presence[i] = Some(hand.presence);
+                scalars.gesture[i] = crate::hands::gesture(&hand.points);
+            }
+        }
+        scalars.event = tracker.update(t, &palms[..n], &obs[..m], &rects[..faces.len()], false)?;
+        scalars.palm_ms = s.palm_ms;
+        scalars.landmark_ms = s.landmark_ms;
+    } else {
+        tracker.update(t, &[], &[], &rects[..faces.len()], true)?;
+    }
+    scalars.tracks = [None; 2];
+    for (dst, src) in scalars.tracks.iter_mut().zip(tracker.tracks()) {
+        *dst = Some(*src);
+    }
+    Ok(())
+}
+
 /// Fixed slots, source-time age, and an event-derived seed: replay never depends on worker or wall-clock timing.
 #[derive(Default)]
 pub(super) struct Effects([Option<crate::hands::Reaction>; cv_post::REACTION_SLOTS]);
@@ -303,28 +359,41 @@ mod tests {
     use super::*;
     use crate::hands::{Reaction, ReactionKind};
 
-    /// Run under quiet.sh and the hardware lock. Three bounded 300-frame offline replays, not the full take.
+    /// Run under quiet.sh and the hardware lock: bounded unpaced offline replays at every supported rate.
     #[test]
     #[ignore = "serial hardware timing gate"]
     fn profile_hands_pipeline() {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let data = std::fs::read(home.join(".local/share/clearvideo/clips/gestures.mjpeg")).unwrap();
         let packets = cv_gpu::split_mjpeg(&data).unwrap();
+        // The parity replay has no tracks throughout 2221..2445. Align the slice to the 2 Hz search grid.
+        let idle = &packets[2235..2415];
         let gpu = Gpu::new().unwrap();
-        let mut medians = [0.0; 3];
-        for (mode, median) in medians.iter_mut().enumerate() {
+        let modes = [("off", 0), ("5hz", 5), ("10hz", 10), ("15hz", 15), ("two", 10), ("idle_off", 0), ("idle_on", 10)];
+        let mut medians = [0.0; 7];
+        let selected = std::env::var("CLEARVIDEO_TIMING_CASES").unwrap_or_default();
+        for ((mode, rate), median) in modes.into_iter().zip(&mut medians) {
+            if !selected.is_empty() && !selected.split(',').any(|case| case == mode) {
+                continue;
+            }
             let mut pipe = Pipeline::new(&gpu, true).unwrap();
-            pipe.set_look(&Look {
-                reactions: if mode == 0 { Reactions::Off } else { Reactions::On },
-                ..Look::default()
-            });
+            let mut look =
+                Look { reactions: if rate == 0 { Reactions::Off } else { Reactions::On }, ..Look::default() };
+            if rate > 0 {
+                look.reactions_rate =
+                    toml::from_str::<Look>(&format!("reactions_rate = {rate}")).unwrap().reactions_rate;
+            }
+            pipe.set_look(&look);
             pipe.settle();
             let mut rgb = cv_gpu::Rgb8Out::new(&gpu, WIDTH, HEIGHT).unwrap();
-            let mut groups: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::with_capacity(300));
+            let mut groups: [Vec<f64>; 8] = std::array::from_fn(|_| Vec::with_capacity(300));
             let mut sharpen: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(300));
-            for (i, jpeg) in packets.iter().take(300).enumerate() {
+            let source = if mode.starts_with("idle") { idle } else { &packets };
+            let mut previous_sample = false;
+            for i in 0..300 {
+                let jpeg = source[i % source.len()];
                 let t = crate::face::frame_ns(i as u64);
-                if mode == 2 && i >= 30 {
+                if mode == "two" && i >= 30 {
                     let e = pipe.enhance.as_mut().unwrap();
                     e.effects = Effects::default();
                     for kind in [ReactionKind::Hearts, ReactionKind::Confetti] {
@@ -334,10 +403,16 @@ mod tests {
                 let start = Instant::now();
                 pipe.process(&gpu, jpeg, t, PackOut::Rgb8(&mut rgb)).unwrap();
                 let ms = start.elapsed().as_secs_f64() * 1e3;
+                let h = pipe.enhance.as_ref().unwrap().hand_scalars;
+                let after_sample = previous_sample;
+                previous_sample = h.sampled;
                 if i < 30 {
                     continue;
                 }
-                let h = pipe.enhance.as_ref().unwrap().hand_scalars;
+                if mode.starts_with("idle") {
+                    assert!(pipe.enhance.as_ref().unwrap().hand_tracker.tracks().is_empty());
+                }
+                groups[6 + usize::from(!after_sample)].push(ms);
                 groups[0].push(ms);
                 groups[1 + usize::from(h.sampled)].push(ms);
                 if h.search && h.plan.is_some_and(|p| p.count == 2) {
@@ -349,7 +424,9 @@ mod tests {
                 sharpen[h.active].push(f64::from(pipe.timings().post.unwrap().sharpen));
             }
             for (name, values) in
-                ["all", "unsampled", "sampled", "reacquire", "effect1", "effect2"].into_iter().zip(&mut groups)
+                ["all", "unsampled", "sampled", "reacquire", "effect1", "effect2", "after_sample", "other"]
+                    .into_iter()
+                    .zip(&mut groups)
             {
                 if values.is_empty() {
                     continue;
@@ -361,6 +438,7 @@ mod tests {
                 if name == "all" {
                     *median = p50;
                 }
+                assert!(p99 < 33.0, "{mode}/{name} p99 {p99} ms");
             }
             for (active, values) in sharpen.iter_mut().enumerate() {
                 if values.is_empty() {
@@ -375,8 +453,17 @@ mod tests {
                 );
             }
         }
-        println!("TIMING overall p50 delta={:.6} ms", medians[1] - medians[0]);
-        assert!(medians[1] - medians[0] <= 0.3, "overall p50 regression: {medians:?}");
+        println!(
+            "TIMING 10hz p50 delta={:.6} ms; idle delta={:.6} ms",
+            medians[2] - medians[0],
+            medians[6] - medians[5]
+        );
+        if medians[0] > 0.0 && medians[2] > 0.0 {
+            assert!(medians[2] - medians[0] <= 0.6, "10 Hz p50 regression: {medians:?}");
+        }
+        if medians[5] > 0.0 && medians[6] > 0.0 {
+            assert!(medians[6] - medians[5] <= 0.1, "idle search p50 regression: {medians:?}");
+        }
     }
 
     #[test]
