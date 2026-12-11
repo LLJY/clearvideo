@@ -101,7 +101,7 @@ def test_hold_and_cooldown(rate, count, effect):
 
 
 @pytest.mark.parametrize('rate', [5, 10, 15])
-@pytest.mark.parametrize('mode', ['invalid', 'face', 'outage', 'rate', 'gap', 'identity'])
+@pytest.mark.parametrize('mode', ['outage', 'rate', 'gap', 'identity', 'gesture'])
 def test_hold_clearing(rate, mode):
     tr = g.Trigger(rate)
     hands = [(1, hand())]
@@ -109,10 +109,10 @@ def test_hold_clearing(rate, mode):
     for i in range(math.ceil(.4*rate)):
         assert not tr.observe(i*dt, hands)
     t = math.ceil(.4*rate)*dt
-    if mode == 'face':
-        assert not tr.observe(t, hands, faces=[[400, 350, 300, 300]])
-    elif mode in ('invalid', 'outage'):
+    if mode == 'outage':
         assert not tr.observe(t, hands, valid=False)
+    elif mode == 'gesture':
+        assert not tr.observe(t, [(1, hand('fist'))])
     elif mode == 'rate':
         assert not tr.observe(t, hands, rate=5 if rate != 5 else 10)
     elif mode == 'identity':
@@ -123,20 +123,31 @@ def test_hold_clearing(rate, mode):
     assert not tr.observe(t+dt, hands)
 
 
-def test_face_any_overlap_and_precedence():
+def test_face_center_midpoint_and_precedence():
     hands = [(1, hand()), (2, hand(x=900))]
     assert g.candidate(hands)[0][0] == 'fireworks'
-    assert g.candidate(hands, [[440, 400, 1, 1]])[0] == ('thumbs_up', (2,))
+    # A fingertip overlap is not a palm-centre overlap.
+    assert g.candidate(hands[:1], [[440, 400, 1, 1]])[0] == ('thumbs_up', (1,))
+    a, b = [g.palm_center(h) for _, h in hands]
+    single_face = [[a[0]-1, a[1]-1, 2, 2]]
+    assert g.candidate(hands[:1], single_face) is None
+    assert g.candidate(hands, single_face)[0][0] == 'fireworks'
+    midpoint = (a+b)/2
+    mid_face = [[midpoint[0]-1, midpoint[1]-1, 2, 2]]
+    assert g.candidate(hands, mid_face)[0] == ('thumbs_up', (1,))
     assert g.candidate([(2, hand('peace')), (1, hand())])[0] == ('thumbs_up', (1,))
+    assert g.face_contains(a, [[*a, 1, 1]])
+    assert not g.face_contains(a+[1, 0], [[*a, 1, 1]])
 
 
 def test_face_excluded_hand_does_not_disable_other_hand():
     trigger = g.Trigger()
-    hands = [(1, hand()), (2, hand(x=900))]
+    hands = [(1, hand()), (2, hand('peace', x=900))]
+    a = g.palm_center(hands[0][1])
     events = []
     for i in range(7):
-        events += trigger.observe(i*100_000_000, hands, [[440, 400, 1, 1]])
-    assert [e.kind for e in events] == ['thumbs_up']
+        events += trigger.observe(i*100_000_000, hands, [[a[0]-1, a[1]-1, 2, 2]])
+    assert [e.kind for e in events] == ['balloons']
     assert events[0].x > 800
 
 
@@ -159,7 +170,8 @@ def test_pipeline_and_stale_search():
     assert len(tr.tracks) == 2
     tr.update(300_000_000, [palm(), palm(1000)], {})
     assert [h.id for h in tr.tracks] == [1, 2]
-    assert tr.plan(700_000_000) == (True, [])
+    assert tr.plan(700_000_000) == (True, [])  # first frame after the missed .5 s search deadline
+    assert tr.plan(1_000_000_000) == (True, [])
 
 
 def test_outage_and_rate_schedule():
@@ -171,7 +183,8 @@ def test_outage_and_rate_schedule():
     tr.update(70_000_000, [], {}, outage=True)
     assert not tr.tracks and tr.trigger.pending is None
     assert tr.plan(71_000_000) is None
-    assert tr.plan(137_000_000) == (True, [])
+    assert tr.plan(137_000_000) is None
+    assert tr.plan(570_000_000) == (True, [])
     with pytest.raises(ValueError):
         tr.plan(1)
 
@@ -184,6 +197,108 @@ def test_association_preserves_ids_and_valid_roi():
     tr.update(100_000_000, [palm(1000), palm()], {1: hand(), 2: hand(x=1000)})
     assert [t.id for t in tr.tracks] == [1, 2]
     assert tr.tracks[0].roi == g.roi_from_landmarks(hand().points)
+
+
+@pytest.mark.parametrize('count', [1, 2])
+def test_rejected_geometry_reacquires_matching_palm(count):
+    tracker = g.Tracker()
+    tracker.plan(0)
+    tracker.update(0, [palm(500+i*500) for i in range(count)], {})
+    tracker.plan(100_000_000)
+    tracker.update(100_000_000, [], {i+1: hand(x=500+i*500) for i in range(count)})
+    tiny = hand()
+    tiny.points[9, :2] = tiny.points[0, :2]+[2, 0]
+    fresh = palm(510)
+    tracker.plan(200_000_000)
+    tracker.update(200_000_000, [fresh], {1: tiny, **({2: hand(x=1000)} if count == 2 else {})})
+    assert not tracker.tracks[0].valid
+    assert tracker.tracks[0].presence == 0
+    assert tracker.tracks[0].roi == g.roi_from_palm(fresh)
+    assert tracker.plan(300_000_000)[0]  # neither the high raw score nor two occupied slots stop search
+
+
+@pytest.mark.parametrize('rate', [5, 10, 15])
+def test_empty_search_is_two_hz(rate):
+    tracker = g.Tracker(rate)
+    sampled = [i for i in range(300) if tracker.plan(i*1_000_000_000//30) is not None]
+    assert sampled == list(range(0, 300, 15))
+
+
+@pytest.mark.parametrize('rate', [5, 10, 15])
+@pytest.mark.parametrize('count', [1, 2])
+@pytest.mark.parametrize('gap', ['missing', 'low_presence', 'face'])
+def test_one_invalid_observation_pauses_hold(rate, count, gap):
+    trigger = g.Trigger(rate)
+    hands = [(i+1, hand(x=500+i*500)) for i in range(count)]
+    times = [i*1_000_000_000//rate for i in range(rate*2)]
+    for t in times[:2]:
+        assert not trigger.observe(t, hands)
+    before = trigger.elapsed
+    if gap == 'missing':
+        invalid, faces = hands[1:], []
+    elif gap == 'low_presence':
+        invalid, faces = [(1, g.Hand(hands[0][1].points, .1)), *hands[1:]], []
+    else:
+        center = np.mean([g.palm_center(h) for _, h in hands], axis=0)
+        invalid, faces = hands, [[center[0]-1, center[1]-1, 2, 2]]
+    assert not trigger.observe(times[2], invalid, faces)
+    assert trigger.elapsed == before and trigger.misses == 1
+    assert not trigger.observe(times[3], hands)
+    assert trigger.elapsed == before  # neither interval adjoining the invalid sample counts
+    events = []
+    for t in times[4:]:
+        events += trigger.observe(t, hands)
+    assert events[0].kind == ('thumbs_up' if count == 1 else 'fireworks')
+    assert events[0].t >= g.HOLD_NS+2*(1_000_000_000//rate)
+
+
+@pytest.mark.parametrize('rate', [5, 10, 15])
+def test_two_invalid_observations_clear_hold(rate):
+    trigger = g.Trigger(rate)
+    hands = [(1, hand())]
+    dt = math.ceil(1e9/rate)
+    trigger.observe(0, hands)
+    trigger.observe(dt, hands)
+    trigger.observe(2*dt, [])
+    assert trigger.pending is not None
+    trigger.observe(3*dt, [])
+    assert trigger.pending is None and trigger.elapsed == 0
+    assert not trigger.observe(4*dt, hands)
+    assert trigger.elapsed == 0
+
+
+def test_hidden_images_are_pruned_and_duplicate_content_stays_together(tmp_path):
+    for directory in ['visible', '.hidden/nested', 'visible/.ipynb_checkpoints', 'checkpoints/nested']:
+        (tmp_path/directory).mkdir(parents=True)
+        (tmp_path/directory/'a.png').write_bytes(b'synthetic image bytes')
+    duplicate = tmp_path/'visible/b.png'
+    duplicate.write_bytes(b'synthetic image bytes')
+    paths = g.image_paths(tmp_path)
+    assert paths == [tmp_path/'visible/a.png', duplicate]
+    assert g.content_id(paths[0]) == g.content_id(paths[1])
+
+
+@pytest.mark.parametrize('change', ['rate', 'limit', 'source'])
+def test_golden_cache_rejects_mismatched_request(tmp_path, change):
+    import json
+    import golden
+    source = tmp_path/'a'/'take.mjpeg'
+    source.parent.mkdir()
+    source.write_bytes(b'synthetic MJPEG source')
+    root = tmp_path/'fixtures'
+    target = root/source.stem
+    target.mkdir(parents=True)
+    meta = dict(complete=True, source=str(source.resolve()), source_size=source.stat().st_size,
+                source_mtime_ns=source.stat().st_mtime_ns, rate=10, limit=2)
+    (target/'index.json').write_text(json.dumps(meta))
+    assert golden.render_gestures(source, root, rate=10, limit=2) == target
+    rate, limit = (15 if change == 'rate' else 10), (1 if change == 'limit' else 2)
+    if change == 'source':
+        source = tmp_path/'b'/'take.mjpeg'
+        source.parent.mkdir()
+        source.write_bytes(b'synthetic MJPEG source')
+    with pytest.raises(ValueError, match='--force'):
+        golden.render_gestures(source, root, rate=rate, limit=limit)
 
 
 def test_anchors_and_decode():
@@ -232,8 +347,19 @@ def test_fixed_sampling(theta, center):
 @pytest.mark.parametrize('rate', [5, 10, 15])
 def test_source_cadence_does_not_drift(rate):
     tracker = g.Tracker(rate)
-    sampled = [i for i in range(300) if tracker.plan(i*1_000_000_000//30) is not None]
+    sampled, search = [], []
+    for i in range(300):
+        t = i*1_000_000_000//30
+        plan = tracker.plan(t)
+        if plan is not None:
+            sampled.append(i)
+            if plan[0]:
+                search.append(i)
+            tracker.update(t, [palm()] if i == 0 else [], {1: hand()})
     assert sampled == list(range(0, 300, 30//rate))
+    # First landmark is stale after acquisition; normal 2 Hz search follows it.
+    expected = [0, 30//rate] + [math.ceil((k*.5)*rate)*(30//rate) for k in range(1, 20)]
+    assert search == expected
 
 
 def test_sampling_integer_centres_and_boundary_rounding():

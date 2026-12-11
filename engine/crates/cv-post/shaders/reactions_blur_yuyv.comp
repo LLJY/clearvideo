@@ -1,0 +1,6 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define REACTIONS
+#define OUT_YUYV
+#define BG_BLUR
+#include "sharpen.glsl"

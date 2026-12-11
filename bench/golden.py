@@ -782,10 +782,15 @@ def render_gestures(source, root=GOLDEN_GESTURES, force=False, rate=10, limit=No
     source, root = Path(source), Path(root) / Path(source).stem
     root.mkdir(parents=True, exist_ok=True)
     index = root / "index.json"
-    if index.exists() and json.loads(index.read_text()).get("complete") and not force:
-        return root
-    meta = dict(source=str(source), source_size=source.stat().st_size if source.is_file() else None,
-                rate=rate, width=W, height=H, complete=False, arrays=[], samples=[])
+    request = dict(source=str(source.resolve()), source_size=source.stat().st_size if source.is_file() else None,
+                   source_mtime_ns=source.stat().st_mtime_ns, rate=rate, limit=limit)
+    if index.exists() and not force:
+        cached = json.loads(index.read_text())
+        if cached.get("complete"):
+            if any(cached.get(key) != value for key, value in request.items()):
+                raise ValueError("gesture fixture source/rate/limit differs; regenerate with --force")
+            return root
+    meta = dict(**request, width=W, height=H, complete=False, arrays=[], samples=[])
     index.write_text(json.dumps(meta))
     writer = Writer(root)
     for k, record in enumerate(gestures.run(source, rate, limit)):

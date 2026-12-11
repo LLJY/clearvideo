@@ -2,7 +2,7 @@
 """SPEC / fp32 oracle for ClearVideo reactions (C0/C2). No camera or NPU access.
 
     gestures.py run [TAKE.mjpeg | IMAGE_DIR] --limit 300
-    gestures.py build [--take gestures.mjpeg] [--split SECONDS] [--limit 300]
+    gestures.py build [--take gestures.mjpeg] [--block-seconds 2] [--limit 300]
     gestures.py golden SOURCE [--out DIR] [--limit 300]
 
 Source: 1920x1080 sRGB pre output, stored as rgba16f in the engine. Quantize
@@ -47,9 +47,10 @@ Shift uses the unexpanded local
 height, before square-long and scale. This single-affine sampler deliberately
 replaces OpenCV Zoo's multistage, clipped, integer crop/rotate/resize path.
 
-Tracking: <=2 monotonically numbered tracks. At each due sample, expire when
-age since last valid landmark (or creation) >500 ms. Search if <2 tracks OR
-any last presence <.8 (including newly found palms). Snapshot all old ROIs;
+Tracking: <=2 monotonically numbered tracks. At each source frame, expire when
+age since last valid landmark (or creation) >500 ms. Geometrically rejected,
+missing, low-presence or nonfinite observations mark the track invalid (stored
+presence=0), regardless of its raw presence score. Snapshot all old ROIs;
 run palm and old crops independently; only then decode/update. A new palm at
 k is first landmarked at k+1. Valid old landmarks keep their id and update ROI.
 Associate palms greedily score-first to unmatched tracks: palm-box IoU >=.1
@@ -58,8 +59,18 @@ id. A matched valid track retains its landmark ROI; a stale one gets the palm
 ROI. Unmatched palms fill empty slots only. A palm match is not presence and
 does not extend expiry. Missing/low/nonfinite landmarks invalidate that track
 for this sample; stale landmarks NEVER vote. Outage clears all tracks/holds.
-Schedule: first source frame immediately, then first frame at/after each
-origin+floor(n*1e9/rate) ns deadline; skip missed deadlines, never burst.
+Schedule: source-time origin is the first frame (reset on rate change). Palm
+search deadlines are origin+n*500000000 ns. Landmark deadlines are
+origin+floor(n*1e9/rate) ns, advanced even when no track exists. No tracks:
+search on the first frame at/after a search deadline, no work between them.
+With tracks: samples at landmark deadlines; a <2-track search runs on the
+first such sample at/after a search deadline. At 15 Hz this means samples
+0,8,15,23,... of its landmark grid (0,.5333,1,1.5333,... seconds). A stale
+track overrides this search throttle: search on each landmark sample until
+reacquired/expired, even with two tracks. Search deadlines advance only when
+search runs (even if two valid tracks previously suppressed it). Skip missed
+deadlines, never burst. A newly acquired palm waits for the NEXT landmark
+deadline; no crop is produced in the search frame.
 Raw .mjpeg has no timestamps: use the recording's fixed 30 Hz, floor(i*1e9/30).
 Other containers use their source PTS. Rate is 5/10/15;
 change restarts the schedule and clears holds (not cooldown). Nonmonotonic
@@ -79,18 +90,24 @@ joint cosine >=.75 (the MCP may bend to form the bottom V); index PIP is
 >=.1s above its tip (bent lobe), tip >=.35s above thumb tip; paired index tips
 and thumb tips each <=.35*mean(s) apart, wrists >=.6*mean(s) apart and on
 opposite outer sides of the joined tips. Thus one-hand hearts cannot vote.
-Any positive-area overlap of landmark axis-aligned bounds with ANY latest
-YuNet [x,y,w,h] box excludes that hand. Precedence: heart, two peace, two up,
-two down, then single up/down/peace by lowest track id. Two-hand anchors are
-the mean of the hands' mean(wrist,MCPs); single anchors that hand's mean.
-One global hold key=(kind, participating ids): valid observations of the same
-key for >=500 ms emit Reaction(kind,x,y,t), then global cooldown for 3 s.
-Invalid and face-excluded hands cannot participate in a candidate. Losing a
-participating hand changes/removes the key and clears its hold. An invalid
-nonparticipant does not invalidate another hand's valid observations (otherwise
-false palm acquisitions could continually suppress a single-hand hold).
-Explicit invalid samples and outages clear every hold. Candidate change
-restarts at zero. Cooldown observations do not pre-charge the next hold.
+Palm centre = mean(wrist, index/middle/ring/pinky MCP). Single-hand candidates
+are excluded iff that centre is inside a latest YuNet [x,y,w,h] face box
+(left/top inclusive, right/bottom exclusive). TWO-hand candidates test their
+midpoint only, not the individual centres. Precedence: heart, two peace, two
+up, two down, then single up/down/peace by lowest track id. The tested centre
+is also the event anchor.
+One global hold key=(kind, participating ids): >=500 ms accumulated source
+time emits Reaction(kind,x,y,t), then global cooldown for 3 s. Time accrues
+only between consecutive valid observations of the same key. One missing,
+geometrically invalid, low-presence or face-excluded participating observation
+pauses the hold; the interval into AND out of that invalid observation adds
+zero time. Two consecutive invalid observations clear it. A valid participating
+hand changing gesture (including neutral) clears it immediately; a surviving
+single-hand fallback does not replace a paused two-hand hold. For a heart,
+each surviving hand must still form a heart lobe. Candidate changes restart
+at zero. An invalid nonparticipant never resets another hand's hold. Explicit
+valid=False means NPU outage and clears immediately, as do rate changes and
+source gaps >1.5 landmark periods. Cooldown observations do not pre-charge.
 
 Calibration/evaluation: alternating 2-second source-time blocks (0,2,4,...
 calibration, 1,3,5,... evaluation), CLI-overridable with --block-seconds. The
@@ -99,7 +116,8 @@ cover the gesture windows in both sets: i2 measures integer-vs-fp32 fidelity,
 NOT model generalisation, so temporal adjacency is intentional and acceptable.
 Missing take is allowed: build uses no_gesture only. Each still is run twice
 (palm then landmarks) with fresh state, so unrelated images never manufacture
-holds. Still split uses SHA256(relative path) parity and is stable/disjoint.
+holds. Hidden/checkpoint directories are pruned before image selection; still
+split uses SHA256(file bytes) parity, so duplicates cannot cross the split.
 Raw arrays and JSON indexes live ONLY in ~/.cache.
 """
 import argparse
@@ -332,17 +350,18 @@ def gesture(points):
     return None
 
 
+def heart_lobe(p):
+    _, curl, _ = finger_states(p)
+    s = palm_size(p)
+    thumb = (np.linalg.norm(p[4, :2]-p[2, :2]) >= .35*s and
+             _cos(p[3, :2]-p[2, :2], p[4, :2]-p[3, :2]) >= .75)
+    return bool(all(curl[1:]) and thumb and p[8, 1]-p[6, 1] >= .1*s and p[4, 1]-p[8, 1] >= .35*s)
+
+
 def heart(a, b):
     s = (palm_size(a)+palm_size(b))/2
-    if s < 8:
+    if s < 8 or not all(heart_lobe(p) for p in (a, b)):
         return False
-    for p in (a, b):
-        _, curl, _ = finger_states(p)
-        thumb = (np.linalg.norm(p[4, :2]-p[2, :2]) >= .35*palm_size(p) and
-                 _cos(p[3, :2]-p[2, :2], p[4, :2]-p[3, :2]) >= .75)
-        if not (all(curl[1:]) and thumb and p[8, 1]-p[6, 1] >= .1*palm_size(p)
-                and p[4, 1]-p[8, 1] >= .35*palm_size(p)):
-            return False
     if np.linalg.norm(a[8, :2]-b[8, :2]) > .35*s or np.linalg.norm(a[4, :2]-b[4, :2]) > .35*s:
         return False
     left, right = sorted((a, b), key=lambda p: p[0, 0])
@@ -358,28 +377,33 @@ class Reaction:
     t: int
 
 
+def palm_center(hand):
+    return hand.points[[0, 5, 9, 13, 17], :2].mean(0)
+
+
+def face_contains(point, faces):
+    x, y = point
+    return any(fx <= x < fx+fw and fy <= y < fy+fh for fx, fy, fw, fh in faces)
+
+
 def candidate(hands, faces=()):
-    """hands: [(track id, Hand)] with valid observations only; key and pixel anchor."""
-    eligible = [(i, h) for i, h in sorted(hands) if not any(intersection(bounds(h.points), f) > 0 for f in faces)]
-    if not eligible:
-        return None
-    kind, chosen = None, eligible
+    """hands: [(track id, Hand)]; invalid observations cannot vote."""
+    eligible = [(i, h) for i, h in sorted(hands) if h.valid]
     if len(eligible) == 2:
         classes = [gesture(h.points) for _, h in eligible]
-        if heart(*(h.points for _, h in eligible)):
-            kind = 'hearts'
-        elif classes[0] == classes[1]:
-            kind = {'peace': 'confetti', 'thumbs_up': 'fireworks', 'thumbs_down': 'rain'}.get(classes[0])
-    if kind is None:
-        for item in eligible:
-            cls = gesture(item[1].points)
-            if cls:
-                kind, chosen = {'peace': 'balloons', 'thumbs_up': 'thumbs_up', 'thumbs_down': 'thumbs_down'}[cls], [item]
-                break
-    if kind is None:
-        return None
-    anchor = np.mean([h.points[[0, 5, 9, 13, 17], :2].mean(0) for _, h in chosen], axis=0)
-    return (kind, tuple(i for i, _ in chosen)), anchor
+        kind = 'hearts' if heart(*(h.points for _, h in eligible)) else (
+            {'peace': 'confetti', 'thumbs_up': 'fireworks', 'thumbs_down': 'rain'}.get(classes[0])
+            if classes[0] == classes[1] else None)
+        anchor = np.mean([palm_center(h) for _, h in eligible], axis=0)
+        if kind and not face_contains(anchor, faces):
+            return (kind, tuple(i for i, _ in eligible)), anchor
+    for ident, hand in eligible:
+        cls = gesture(hand.points)
+        anchor = palm_center(hand)
+        if cls and not face_contains(anchor, faces):
+            kind = {'peace': 'balloons', 'thumbs_up': 'thumbs_up', 'thumbs_down': 'thumbs_down'}[cls]
+            return (kind, (ident,)), anchor
+    return None
 
 
 class Trigger:
@@ -387,11 +411,19 @@ class Trigger:
         if rate not in (5, 10, 15):
             raise ValueError('rate must be 5, 10 or 15')
         self.rate = rate
-        self.pending = self.since = self.last = None
+        self.pending = self.last = None
+        self.elapsed = self.misses = 0
         self.cooldown_until = -1
 
     def clear(self):
-        self.pending = self.since = None
+        self.pending = None
+        self.elapsed = self.misses = 0
+
+    def pause(self):
+        self.misses += 1
+        if self.misses >= 2:
+            self.clear()
+        return []
 
     def observe(self, t, hands, faces=(), valid=True, rate=None):
         if rate is not None and rate != self.rate:
@@ -403,18 +435,36 @@ class Trigger:
             raise ValueError('source timestamps must increase')
         if self.last is not None and (t-self.last)*self.rate > 1_500_000_000:
             self.clear()
+        dt = 0 if self.last is None else t-self.last
         self.last = t
-        if not valid or any(not h.valid for _, h in hands) or t < self.cooldown_until:
+        if not valid or t < self.cooldown_until:
             self.clear()
             return []
-        c = candidate(hands, faces)
+        observed = {i: h for i, h in hands if h.valid}
+        if self.pending is not None:
+            kind, ids = self.pending
+            surviving = [observed[i] for i in ids if i in observed]
+            expected = {'thumbs_up': 'thumbs_up', 'fireworks': 'thumbs_up', 'thumbs_down': 'thumbs_down',
+                        'rain': 'thumbs_down', 'balloons': 'peace', 'confetti': 'peace'}
+            changed = any(not heart_lobe(h.points) if kind == 'hearts' else gesture(h.points) != expected[kind]
+                          for h in surviving)
+            if changed:
+                self.clear()
+            elif len(surviving) != len(ids):
+                return self.pause()
+            elif face_contains(np.mean([palm_center(h) for h in surviving], axis=0), faces):
+                return self.pause()
+        c = candidate(list(observed.items()), faces)
         if c is None:
             self.clear()
             return []
         key, anchor = c
         if key != self.pending:
-            self.pending, self.since = key, t
-        if t-self.since < HOLD_NS:
+            self.pending, self.elapsed = key, 0
+        elif self.misses == 0:
+            self.elapsed += dt
+        self.misses = 0
+        if self.elapsed < HOLD_NS:
             return []
         self.clear()
         self.cooldown_until = t+COOLDOWN_NS
@@ -428,13 +478,14 @@ class Track:
     box: np.ndarray
     seen: int
     presence: float = 0.
+    valid: bool = False
 
 
 class Tracker:
     def __init__(self, rate=10):
         if rate not in (5, 10, 15):
             raise ValueError('rate must be 5, 10 or 15')
-        self.rate, self.origin, self.next_index = rate, None, 0
+        self.rate, self.origin, self.next_index, self.next_search = rate, None, 0, 0
         self.tracks, self.next_id, self.last_frame = [], 1, None
         self.trigger = Trigger(rate)
 
@@ -446,17 +497,28 @@ class Tracker:
         if rate is not None and rate != self.rate:
             if rate not in (5, 10, 15):
                 raise ValueError('rate must be 5, 10 or 15')
-            self.rate, self.origin, self.next_index = rate, None, 0
+            self.rate, self.origin, self.next_index, self.next_search = rate, None, 0, 0
             self.trigger.rate = rate
             self.trigger.clear()
         if self.origin is None:
             self.origin = t
-        if t-self.origin < self.next_index*1_000_000_000//self.rate:
-            return None
-        self.next_index = ((t-self.origin+1)*self.rate-1)//1_000_000_000+1
         self.tracks = [h for h in self.tracks if t-h.seen <= EXPIRY_NS]
-        return len(self.tracks) < 2 or any(h.presence < PRESENCE_THRESHOLD for h in self.tracks), [
-            (h.id, h.roi.coeffs()) for h in self.tracks]
+        elapsed = t-self.origin
+        landmark_due = elapsed >= self.next_index*1_000_000_000//self.rate
+        search_due = elapsed >= self.next_search*500_000_000
+        if landmark_due:
+            self.next_index = ((elapsed+1)*self.rate-1)//1_000_000_000+1
+        if self.tracks:
+            if not landmark_due:
+                return None
+            search = any(not h.valid for h in self.tracks) or (len(self.tracks) < 2 and search_due)
+        else:
+            if not search_due:
+                return None
+            search = True
+        if search:
+            self.next_search = elapsed//500_000_000+1
+        return search, [(h.id, h.roi.coeffs()) for h in self.tracks]
 
     def update(self, t, palms, observations, faces=(), outage=False):
         """observations maps every dispatched old id to Hand, or None on failure."""
@@ -466,8 +528,9 @@ class Tracker:
         hands = []
         for track in self.tracks:
             hand = observations.get(track.id)
-            track.presence = hand.presence if hand is not None else 0.
-            if hand is None or not hand.valid:
+            track.valid = hand is not None and hand.valid
+            track.presence = hand.presence if track.valid else 0.
+            if not track.valid:
                 continue
             track.roi, track.box, track.seen = roi_from_landmarks(hand.points), bounds(hand.points[PALM_IDS]), t
             hands.append((track.id, hand))
@@ -483,7 +546,7 @@ class Tracker:
                     options.append((-overlap, distance, h.id, h))
             if options:
                 h = min(options, key=lambda x: x[:3])[3]
-                if h.presence < PRESENCE_THRESHOLD:
+                if not h.valid:
                     h.roi, h.box = roi_from_palm(palm), palm.box
                 matched.add(h.id)
             elif len(self.tracks) < 2:
@@ -543,8 +606,8 @@ def _video_times(source):
     return [int(round(float(f['best_effort_timestamp_time'])*1e9)) for f in rows]
 
 
-def frames(source, rate=10, limit=None):
-    """Yield (timestamp, source_u8, latest face boxes, independent-still name or None)."""
+def frames(source, rate=10, limit=None, tracker=None):
+    """Yield (timestamp, source_u8, latest faces, independent-still name or tracker plan)."""
     import cv2
     import chains
     import camera_probe as cp
@@ -568,7 +631,7 @@ def frames(source, rate=10, limit=None):
     source = Path(source)
     if source.is_dir():
         den = chains.AdaptiveDenoise()
-        paths = sorted(p for p in source.rglob('*') if p.suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'))
+        paths = image_paths(source)
         for i, path in enumerate(paths[:limit]):
             bgr = cv2.imread(str(path))
             if bgr is None:
@@ -587,7 +650,7 @@ def frames(source, rate=10, limit=None):
     times = _video_times(source)
     den = chains.AdaptiveDenoise()
     faces, sampled = [], 0
-    schedule = Tracker(rate)
+    schedule = tracker or Tracker(rate)
     timing = ['-framerate', '30'] if source.suffix == '.mjpeg' else []
     p = subprocess.Popen(['ffmpeg', '-hide_banner', '-loglevel', 'error', *timing, '-i', str(source), '-fps_mode',
                           'passthrough', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], stdout=subprocess.PIPE)
@@ -604,8 +667,9 @@ def frames(source, rate=10, limit=None):
             if i % chains.FACE_EVERY == 0:
                 faces = detect_faces(rgb)
             pre = den(rgb.astype(np.float32)/255, {})
-            if schedule.plan(t) is not None:
-                yield t, source_u8(pre), faces, None
+            plan = schedule.plan(t)
+            if plan is not None:
+                yield t, source_u8(pre), faces, plan
                 sampled += 1
                 if limit is not None and sampled >= limit:
                     break
@@ -619,18 +683,34 @@ def run(source, rate=10, limit=None, oracle=None):
     """Stream oracle records; independent stills get a search and a later crop sample."""
     oracle = oracle or Oracle()
     tracker = Tracker(rate)
-    for t, src, faces, still in frames(source, rate, limit):
-        if still is not None:
+    for t, src, faces, still in frames(source, rate, limit, tracker):
+        if isinstance(still, str):
             tracker = Tracker(rate)
             for k in range(2):
                 now = t+round(k*1e9/rate)
-                arrays, decoded = oracle.sample(src, now, tracker, tracker.plan(now), faces)
-                yield dict(t=now, still=still, pass_index=k, faces=faces, arrays=arrays, **decoded)
+                plan = tracker.plan(now)
+                if plan is not None:
+                    arrays, decoded = oracle.sample(src, now, tracker, plan, faces)
+                    yield dict(t=now, still=still, pass_index=k, faces=faces, arrays=arrays, **decoded)
         else:
-            plan = tracker.plan(t)
-            if plan is not None:
-                arrays, decoded = oracle.sample(src, t, tracker, plan, faces)
-                yield dict(t=t, still=None, faces=faces, arrays=arrays, **decoded)
+            arrays, decoded = oracle.sample(src, t, tracker, still, faces)
+            yield dict(t=t, still=None, faces=faces, arrays=arrays, **decoded)
+
+
+def image_paths(source):
+    """Prune hidden/checkpoint trees before choosing the deterministic image limit."""
+    import os
+    paths = []
+    for root, dirs, files in os.walk(source):
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and 'checkpoint' not in d.lower())
+        paths.extend(Path(root)/name for name in files if not name.startswith('.') and
+                     Path(name).suffix.lower() in ('.jpg', '.jpeg', '.png', '.webp'))
+    return sorted(paths)
+
+
+def content_id(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def calibration_subset(t, block_ns=2_000_000_000):
@@ -642,7 +722,7 @@ def fixture_records(root, source, rate):
     """Reuse a completed oracle fixture without rerunning the temporal pre-chain."""
     root = Path(root)
     meta = json.loads((root/'index.json').read_text())
-    if not meta['complete'] or meta['source'] != str(source) or meta['rate'] != rate:
+    if not meta['complete'] or meta['source'] != str(Path(source).resolve()) or meta['rate'] != rate:
         raise ValueError('fixture must be complete and match the source and sample rate')
     entries = {}
     for e in meta['arrays']:
@@ -659,7 +739,7 @@ def build_set(take=TAKE, negatives=HAGRID, out=CACHE/'hands-calib', block_second
 
     Alternating 2-second blocks cover every recorded gesture window in both sets.
     The take has no second complete pass; these gates measure quantization fidelity
-    against fp32, not model generalisation. HaGRID negatives use disjoint path-hash
+    against fp32, not model generalisation. HaGRID negatives use disjoint content-hash
     halves, with both a still's search and crop observations always in the same set.
     """
     import golden
@@ -681,8 +761,9 @@ def build_set(take=TAKE, negatives=HAGRID, out=CACHE/'hands-calib', block_second
         for record in records:
             if origin is None:
                 origin = record['t']
+            digest = None if video else content_id(source/record['still'])
             subset = calibration_subset(record['t']-origin, block_ns) if video else (
-                'calibration' if hashlib.sha256(record['still'].encode()).digest()[0] % 2 == 0 else 'evaluation')
+                'calibration' if int(digest[:2], 16) % 2 == 0 else 'evaluation')
             prefix = f'{source.stem}_{len(entries):06d}'
             root = out/subset/prefix
             root.mkdir(parents=True, exist_ok=True)
@@ -692,7 +773,7 @@ def build_set(take=TAKE, negatives=HAGRID, out=CACHE/'hands-calib', block_second
             meta = dict(source=str(source), subset=subset, complete=True, arrays=writer.entries, **record)
             (root/'index.json').write_text(json.dumps(meta))
             entries.append(dict(path=str(root.relative_to(out)), subset=subset, source=str(source), t=record['t'],
-                                still=record.get('still'), pass_index=record.get('pass_index')))
+                                still=record.get('still'), content_id=digest, pass_index=record.get('pass_index')))
     if not entries:
         raise ValueError('no take or no_gesture images found')
     (out/'index.json').write_text(json.dumps(dict(complete=True, rate=rate, block_ns=block_ns, samples=entries)))

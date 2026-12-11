@@ -14,6 +14,8 @@
 //! background_image = ""      # absolute path of a .cvbg file, for "image"
 //! segmentation = "full"      # "full" = 30 Hz, "light" = 15 Hz
 //! segmentation_timing = "previous"  # "previous": a frame gets the previous segmentation's mask; "current": its own
+//! reactions = "off"         # "off" | "on"
+//! reactions_rate = 10       # integer 5 | 10 | 15 Hz while a hand is tracked; empty search stays at 2 Hz
 //! ```
 //!
 //! A missing file or key means its default (0, "off", "", "full", "previous"). An unknown key, a non-integer step, a
@@ -138,6 +140,45 @@ impl SegmentationTiming {
     }
 }
 
+/// Whether macOS-style gesture reactions are enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reactions {
+    #[default]
+    Off,
+    On,
+}
+impl Reactions {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+}
+
+/// Validated landmark rate, separate from the -2..2 look steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReactionsRate(u32);
+impl Default for ReactionsRate {
+    fn default() -> Self {
+        Self(10)
+    }
+}
+impl ReactionsRate {
+    pub fn hz(self) -> u32 {
+        self.0
+    }
+}
+fn reactions_rate<'de, D: Deserializer<'de>>(d: D) -> Result<ReactionsRate, D::Error> {
+    let v = i64::deserialize(d)?;
+    if matches!(v, 5 | 10 | 15) {
+        Ok(ReactionsRate(v as u32))
+    } else {
+        Err(D::Error::custom(format!("reactions_rate {v} must be 5, 10 or 15")))
+    }
+}
+
 /// The six steps, each -2..=2, and the background settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -175,6 +216,10 @@ pub struct Look {
     pub segmentation: Segmentation,
     #[serde(deserialize_with = "one_of")]
     pub segmentation_timing: SegmentationTiming,
+    #[serde(deserialize_with = "one_of")]
+    pub reactions: Reactions,
+    #[serde(deserialize_with = "reactions_rate")]
+    pub reactions_rate: ReactionsRate,
 }
 
 fn step<'de, D: Deserializer<'de>>(d: D) -> Result<i8, D::Error> {
@@ -279,7 +324,7 @@ impl fmt::Display for Look {
         write!(
             f,
             "room {} face {} color {} sharpness {} warmth {} denoise {} background {} blur {} edge {} segmentation {} \
-             segmentation_timing {}",
+             segmentation_timing {} reactions {} reactions_rate {}",
             self.room,
             self.face,
             self.color,
@@ -290,7 +335,9 @@ impl fmt::Display for Look {
             self.blur,
             self.edge,
             self.segmentation.name(),
-            self.segmentation_timing.name()
+            self.segmentation_timing.name(),
+            self.reactions.name(),
+            self.reactions_rate.hz()
         )?;
         if !self.background_image.as_os_str().is_empty() {
             write!(f, " image {}", self.background_image.display())?;
@@ -414,6 +461,7 @@ mod tests {
             background_image: "/home/u/.local/share/clearvideo/backgrounds/0123456789abcdef.cvbg".into(),
             segmentation: Segmentation::Light,
             segmentation_timing: SegmentationTiming::Current,
+            ..Look::default()
         };
         assert_eq!(l, want);
     }
@@ -512,6 +560,25 @@ mod tests {
             let text = format!("background_image = \"{path}\"\n");
             assert!(err(&text).contains("neither empty nor an absolute path"), "{text}: {}", err(&text));
         }
+    }
+
+    #[test]
+    fn reaction_keys_are_strict_and_default_independently() {
+        assert_eq!((parse("").unwrap().reactions, parse("").unwrap().reactions_rate.hz()), (Reactions::Off, 10));
+        let on = parse("reactions = \"on\"\n").unwrap();
+        assert_eq!((on.reactions, on.reactions_rate.hz()), (Reactions::On, 10));
+        for rate in [5, 10, 15] {
+            let l = parse(&format!("reactions_rate = {rate}\n")).unwrap();
+            assert_eq!((l.reactions, l.reactions_rate.hz()), (Reactions::Off, rate));
+            assert!(parse(&format!("room = {rate}\n")).is_err());
+        }
+        for value in ["0", "-1", "7", "30", "true", "10.0", "\"10\"", "[10]", "{ hz = 10 }"] {
+            assert!(parse(&format!("reactions_rate = {value}\n")).is_err(), "{value}");
+        }
+        for value in ["\"On\"", "\"yes\"", "true", "1", "{ on = {} }", "[\"on\"]"] {
+            assert!(parse(&format!("reactions = {value}\n")).is_err(), "{value}");
+        }
+        assert_eq!(parse("reactions = \"off\"\nreactions_rate = 10\n").unwrap(), Look::default());
     }
 
     #[test]
@@ -623,7 +690,7 @@ mod tests {
         assert_eq!(
             l.to_string(),
             "room -2 face 1 color 2 sharpness -1 warmth 2 denoise -1 background off blur 0 edge 0 segmentation full \
-             segmentation_timing previous"
+             segmentation_timing previous reactions off reactions_rate 10"
         );
         let bg = Look {
             background: BackgroundMode::Image,
@@ -637,7 +704,7 @@ mod tests {
         assert_eq!(
             bg.to_string(),
             "room 0 face 0 color 0 sharpness 0 warmth 0 denoise 0 background image blur -1 edge 2 segmentation light \
-             segmentation_timing current image /b/c.cvbg"
+             segmentation_timing current reactions off reactions_rate 10 image /b/c.cvbg"
         );
     }
 

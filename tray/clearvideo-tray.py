@@ -2,11 +2,12 @@
 """ClearVideo tray: status, on/off, the live look tunables and the background of the ClearVideo engine.
 
 The tray owns $XDG_CONFIG_HOME/clearvideo/look.toml (five steps from -2 to 2 per tunable, plus the background: off,
-blur or image, its blur strength, the edge around the person, its picture, the segmentation rate and its timing).
+blur or image, its blur strength, the edge around the person, its picture, the segmentation rate and its timing,
+plus reactions and their detection rate).
 A change is written atomically and the engine's main process gets SIGHUP (`systemctl --user kill`), so the new look
 applies without a restart. The status comes from the unit's state (systemd's D-Bus signals) plus the engine's files in
-$XDG_RUNTIME_DIR/clearvideo/ (`state`, and `background` where the engine says whether it can blur or replace the
-background), through an inotify directory monitor. Nothing polls: everything is read once at start and then updated
+$XDG_RUNTIME_DIR/clearvideo/ (`state`, `background` and `reactions`), through an inotify directory monitor.
+Nothing polls: everything is read once at start and then updated
 only by events. Unless the unit is active and its engine has written `background`, the tray offers only Off for the
 background, so it never writes background keys an older engine would reject.
 
@@ -100,8 +101,12 @@ TIMINGS = (
     ("current", "Exact (current frame, about 10 ms more latency)"),
 )
 BACKGROUND_KEYS = ("background", "blur", "edge", "background_image", "segmentation", "segmentation_timing")
+REACTIONS_MODES = (("off", "Off"), ("on", "On"))
+REACTIONS_RATES = ((5, "5 Hz (less power)"), (10, "10 Hz"), (15, "15 Hz (most responsive)"))
+REACTIONS_KEYS = ("reactions", "reactions_rate")
 CHOICES = {
     "background": tuple(v for v, _ in BACKGROUND_MODES),
+    "reactions": tuple(v for v, _ in REACTIONS_MODES),
     "segmentation": tuple(v for v, _ in SEGMENTATION),
     "segmentation_timing": tuple(v for v, _ in TIMINGS),
 }
@@ -134,6 +139,8 @@ class Look(NamedTuple):
     background_image: str = ""  # an absolute path to a .cvbg, or empty
     segmentation: str = "full"
     segmentation_timing: str = "previous"  # "current": the mask of this frame, waited for
+    reactions: str = "off"
+    reactions_rate: int = 10
 
 
 DEFAULT_LOOK = Look()
@@ -160,6 +167,10 @@ def background_status_path() -> Path:
     return runtime_dir() / APP_ID / "background"
 
 
+def reactions_status_path() -> Path:
+    return runtime_dir() / APP_ID / "reactions"
+
+
 def parse_look(text: str) -> Look:
     """The contract's rules: a missing key is its default; an unknown key, or a value of the wrong type or outside
     its range or set, is invalid. Steps are integers from -2 to 2, background_image an absolute path or empty."""
@@ -171,6 +182,9 @@ def parse_look(text: str) -> Look:
         if key in CHOICES:
             if type(value) is not str or value not in CHOICES[key]:
                 raise ValueError(f"{key} must be one of {', '.join(CHOICES[key])}, got {value!r}")
+        elif key == "reactions_rate":
+            if type(value) is not int or value not in (5, 10, 15):
+                raise ValueError(f"reactions_rate must be 5, 10 or 15, got {value!r}")
         elif key == "background_image":
             if type(value) is not str or value and not value.startswith("/"):
                 raise ValueError(f"background_image must be an absolute path or empty, got {value!r}")
@@ -199,12 +213,16 @@ def _toml(value) -> str:
 
 
 def format_look(look: Look) -> str:
-    """The six tunables, then the four background keys unless they are all at their defaults: a look that never
-    used the background is written exactly as before the background existed."""
-    keys = [k for k in Look._fields if k not in BACKGROUND_KEYS]
+    """The six tunables, background keys when used, and only non-default reaction keys; older engines need no
+    new keys until those features are used."""
+    keys = [k for k in Look._fields if k not in BACKGROUND_KEYS + REACTIONS_KEYS]
     text = LOOK_HEADER + "".join(f"{key} = {_toml(getattr(look, key))}\n" for key in keys)
     if any(getattr(look, k) != getattr(DEFAULT_LOOK, k) for k in BACKGROUND_KEYS):
         text += BACKGROUND_HEADER + "".join(f"{key} = {_toml(getattr(look, key))}\n" for key in BACKGROUND_KEYS)
+    text += "".join(
+        f"{key} = {_toml(getattr(look, key))}\n" for key in REACTIONS_KEYS
+        if getattr(look, key) != getattr(DEFAULT_LOOK, key)
+    )
     return text
 
 
@@ -227,6 +245,12 @@ def keep_background(current: Look, look: Look) -> Look:
     look.toml for one background key it does not know, and one without segmentation has no use for a new one."""
     kept = look._replace(**{key: getattr(current, key) for key in BACKGROUND_KEYS})
     return kept._replace(background="off") if look.background == "off" else kept
+
+
+def keep_reactions(current: Look, look: Look) -> Look:
+    """Keep unavailable reaction settings unchanged, except that Off is always allowed."""
+    kept = look._replace(**{key: getattr(current, key) for key in REACTIONS_KEYS})
+    return kept._replace(reactions="off") if look.reactions == "off" else kept
 
 
 # ── systemd: actions (systemctl, on the action thread) ────────────────────────
@@ -416,7 +440,7 @@ class Status(NamedTuple):
 
 
 def read_engine_state(path: Path) -> str | None:
-    """The one line of an engine file (`state`: `idle`, `streaming`, `error <message>`; `background`); None if
+    """The one line of an engine file (`state`, `background` or `reactions`); None if
     missing."""
     try:
         return path.read_text(encoding="utf-8", errors="replace").strip()
@@ -456,28 +480,25 @@ def compute_status(active: str, engine_state: str | None) -> Status:
     return Status("stopped", "Stopped")
 
 
-class BackgroundStatus(NamedTuple):
-    available: bool  # False: Blur and Image cannot work with this engine
-    message: str = ""  # why not, or the engine's latest background error; "" when there is nothing to say
+class FeatureStatus(NamedTuple):
+    available: bool  # False: this feature cannot work with this engine
+    message: str = ""  # why not, or the engine's latest transient error
 
 
-def parse_background_status(line: str | None, active: str | None) -> BackgroundStatus:
-    """The engine's `background` file: `available`; `unavailable <why>` for the life of the engine (no segmentation
-    in its NPU build or shim, or no enhancement); `error <why>` while segmentation fails (the engine retries, and
-    meanwhile treats the whole frame as background). An engine that can blur writes the file before it reports
-    ready (so before its unit is active) and removes it on a clean exit. The file counts only while the unit's
-    ActiveState `active` is active: a fatal exit leaves its last line behind. An active unit without the file runs an
-    engine from before background support, which would reject background keys in look.toml."""
+def parse_feature_status(line: str | None, active: str | None) -> FeatureStatus:
+    """The engine's `background` or `reactions` file: `available`, `unavailable <why>` for unsupported features,
+    or `error <why>` for transient failures. Published before READY and removed on exit; only trust it while the
+    unit is active, since a fatal exit can leave a stale file. A missing file means an older engine."""
     if active not in ("active", "reloading"):
-        return BackgroundStatus(False, "engine starting" if active == "activating" else "engine not running")
+        return FeatureStatus(False, "engine starting" if active == "activating" else "engine not running")
     if line is None:
-        return BackgroundStatus(False, "needs a newer ClearVideo engine")
+        return FeatureStatus(False, "needs a newer ClearVideo engine")
     word, _, rest = line.partition(" ")
     if word == "unavailable":
-        return BackgroundStatus(False, _one_line(rest) or "not supported by this engine")
+        return FeatureStatus(False, _one_line(rest) or "not supported by this engine")
     if word == "error":
-        return BackgroundStatus(True, _one_line(rest) or "engine error")
-    return BackgroundStatus(True)
+        return FeatureStatus(True, _one_line(rest) or "engine error")
+    return FeatureStatus(True)
 
 
 class BackgroundMenu(NamedTuple):
@@ -488,7 +509,7 @@ class BackgroundMenu(NamedTuple):
     choose: str  # the label of "Choose image…"
 
 
-def background_menu(status: BackgroundStatus, converting: str | None) -> BackgroundMenu:
+def background_menu(status: FeatureStatus, converting: str | None) -> BackgroundMenu:
     """Off always stays selectable; an engine that cannot blur, or none at all, greys out everything else, and a
     picture being converted greys out the picture items."""
     on = status.available
@@ -770,6 +791,7 @@ class ClearVideoTray:
         self.look_file = look_path()
         self.state_file = state_path()
         self.background_file = background_status_path()
+        self.reactions_file = reactions_status_path()
         self.backgrounds = cvbg.backgrounds_dir()
         self.look = load_look(self.look_file)  # nothing is written until the user changes something
 
@@ -788,6 +810,7 @@ class ClearVideoTray:
         self._systemd = SystemdWatcher(self.unit_name, self._render, self._on_systemd_lost)
         self._state_monitor: Gio.FileMonitor | None = None
         self._background_line: str | None = None  # the engine's `background` file, None when it is missing
+        self._reactions_line: str | None = None
 
         # Pictures are converted on their own thread (one at a time), so look changes never wait for one.
         self._converter = ThreadPoolExecutor(max_workers=1, thread_name_prefix="convert")
@@ -839,6 +862,7 @@ class ClearVideoTray:
 
         self._radios: dict[str, list[tuple[object, Gtk.RadioMenuItem, int]]] = {}
         self._build_background_menu(m)
+        self._build_reactions_menu(m)
         m.append(Gtk.SeparatorMenuItem())
         for key, title, labels in CONTROLS:
             self._add_radios(self._submenu(m, title).get_submenu(), key, zip(range(STEP_MIN, STEP_MAX + 1), labels))
@@ -856,6 +880,7 @@ class ClearVideoTray:
 
         m.show_all()
         self._render_background()
+        self._render_reactions()
         if self.indicator:
             self.indicator.set_menu(m)
         self.menu = m
@@ -885,6 +910,20 @@ class ClearVideoTray:
         self._bg_menu = sub
         self._recent_items: list[Gtk.MenuItem] = []
         self._show_recent()
+
+    def _build_reactions_menu(self, m: Gtk.Menu):
+        sub = self._submenu(m, "Reactions").get_submenu()
+        self._mi_reactions_note = Gtk.MenuItem(label="")
+        self._mi_reactions_note.set_sensitive(False)
+        self._mi_reactions_note.set_no_show_all(True)
+        sub.append(self._mi_reactions_note)
+        self._add_radios(sub, "reactions", REACTIONS_MODES)
+        sub.append(Gtk.SeparatorMenuItem())
+        self._mi_reactions_rate = self._submenu(sub, "Detection rate")
+        self._add_radios(self._mi_reactions_rate.get_submenu(), "reactions_rate", REACTIONS_RATES)
+        info = Gtk.MenuItem(label="👍 👎 ✌️ 🫶, one or two hands")
+        info.set_sensitive(False)
+        sub.append(info)
 
     @staticmethod
     def _submenu(menu: Gtk.Menu, title: str) -> Gtk.MenuItem:
@@ -930,8 +969,8 @@ class ClearVideoTray:
         item.connect("activate", self._on_recent, path)
         return item
 
-    def _background_status(self) -> BackgroundStatus:
-        return parse_background_status(self._background_line, self._systemd.active)
+    def _background_status(self) -> FeatureStatus:
+        return parse_feature_status(self._background_line, self._systemd.active)
 
     def _render_background(self):
         state = background_menu(self._background_status(), self._converting)
@@ -946,6 +985,18 @@ class ClearVideoTray:
         self._mi_choose.set_label(state.choose)
         for item in (self._mi_choose, *self._recent_items):
             item.set_sensitive(state.pictures)
+
+    def _reactions_status(self) -> FeatureStatus:
+        return parse_feature_status(self._reactions_line, self._systemd.active)
+
+    def _render_reactions(self):
+        status = self._reactions_status()
+        note = f"{'Error' if status.available else 'Unavailable'}: {status.message}" if status.message else ""
+        self._mi_reactions_note.set_label(note)
+        self._mi_reactions_note.set_visible(bool(note))
+        for mode, item, _ in self._radios["reactions"]:
+            item.set_sensitive(status.available or mode == "off")
+        self._mi_reactions_rate.set_sensitive(status.available)
 
     def _sync_radios(self):
         """Select the radio items of self.look without firing their handlers."""
@@ -973,12 +1024,21 @@ class ClearVideoTray:
         self._set_look(look)
 
     def _on_reset(self, _item):
-        """The six tunables; the background has its own submenu and stays."""
-        self._set_look(DEFAULT_LOOK._replace(**{key: getattr(self.look, key) for key in BACKGROUND_KEYS}))
+        """The six tunables; background and reactions have their own submenus and stay."""
+        keys = BACKGROUND_KEYS + REACTIONS_KEYS
+        self._set_look(DEFAULT_LOOK._replace(**{key: getattr(self.look, key) for key in keys}))
 
     def _set_look(self, look: Look):
-        if not self._background_status().available:  # e.g. a picture whose conversion ended after the engine stopped
+        active = self._systemd.active in ("active", "reloading")
+        # A running engine without a feature's status file rejects every key of that feature, even Off.
+        if active and self._background_line is None:
+            look = look._replace(**{key: getattr(DEFAULT_LOOK, key) for key in BACKGROUND_KEYS})
+        elif not self._background_status().available:  # e.g. a conversion ended after the engine stopped
             look = keep_background(self.look, look)
+        if active and self._reactions_line is None:
+            look = look._replace(**{key: getattr(DEFAULT_LOOK, key) for key in REACTIONS_KEYS})
+        elif not self._reactions_status().available:
+            look = keep_reactions(self.look, look)
         self.look = look
         self._sync_radios()
         if self._systemd.active != "active":
@@ -1108,7 +1168,9 @@ class ClearVideoTray:
         # Read after the watch is in place, so a write in between is not lost. One line from tmpfs does not block.
         self._engine = read_engine_state(self.state_file)
         self._background_line = read_engine_state(self.background_file)
+        self._reactions_line = read_engine_state(self.reactions_file)
         self._render_background()
+        self._render_reactions()
 
     def _on_state_dir_event(self, _monitor, file, other_file, event):
         name = file.get_basename() if file else None
@@ -1120,12 +1182,16 @@ class ClearVideoTray:
         if state_event_affects(event.value_nick, name, other, self.background_file.name):
             self._background_line = read_engine_state(self.background_file)
             self._render_background()
+        if state_event_affects(event.value_nick, name, other, self.reactions_file.name):
+            self._reactions_line = read_engine_state(self.reactions_file)
+            self._render_reactions()
 
     # ── Showing ──
 
     def _render(self):
         sd = self._systemd
         self._render_background()  # it follows the unit's state too
+        self._render_reactions()
         if not sd.up:
             return  # the status says systemd is gone (or nothing was read yet) until it is back
         if sd.active is not None:
@@ -1139,6 +1205,7 @@ class ClearVideoTray:
     def _on_systemd_lost(self):
         self._show_status(Status("error", "Error: user systemd not reachable"))
         self._render_background()
+        self._render_reactions()
 
     def _show_status(self, status: Status):
         if status == self._status:
