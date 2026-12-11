@@ -137,11 +137,10 @@ for cmd in g++ sha256sum curl tar; do
 done
 
 # The integer calibration (`npu/oracle.py calibrate`, `npu/longpipe.py calibrate`, written to $WORK/<net>_q.npz) needs
-# recorded takes. Without a local one, use the published calibration: the same files this project's NPU builds use
-# (c2 = c1's resnet18_q.npz and yunet640x640_q.npz, byte for byte, plus longpipe_q.npz, with NOTICE.txt and the
-# licence texts of the three source models).
-CALIB_URL=https://github.com/LLJY/clearvideo/releases/download/npu-calib-c2/clearvideo-npu-calib-c2.tar.gz
-CALIB_SHA256=bb71f501d38d025497ce1a11e6564e672501f196346b88dcaae46be0ca92cb29
+# recorded takes. Without a local one, use the published calibration: the same files this project's NPU builds use,
+# with NOTICE.txt and the licence texts of the three source models.
+CALIB_URL=https://github.com/LLJY/clearvideo/releases/download/v1.0.0/clearvideo-npu-calibration.tar.gz
+CALIB_SHA256=4d7f5a49db65884778b1d3fa9b1f9c614c0b549f14ecbcb9a10169dd8ff3e15a
 calib_missing=()
 for f in resnet18_q.npz yunet640x640_q.npz longpipe_q.npz; do [[ -f "$WORK/$f" ]] || calib_missing+=("$f"); done
 if (( ${#calib_missing[@]} )); then
