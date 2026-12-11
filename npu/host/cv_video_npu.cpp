@@ -23,6 +23,7 @@
 // cvv_seg_layout.h (and SEG_ARTIFACTS / SEG_BUILD_ID in cvv_build.h); otherwise cvv_seg_open reports that.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,10 @@
 #if __has_include("cvv_seg_layout.h")
 #include "cvv_seg_layout.h"
 #define CVV_SEG 1
+#endif
+#if __has_include("cvv_hands_layout.h")
+#include "cvv_hands_layout.h"
+#define CVV_HANDS 1
 #endif
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
@@ -490,6 +495,172 @@ struct Seg : Handle {
 };
 #endif
 
+#ifdef CVV_HANDS
+struct Hands : Handle {
+  xrt::device device{0};
+  xrt::hw_context context;
+  xrt::kernel kernel;
+  xrt::bo insts[HANDS_N_ENTRIES], x, w, s, o;
+  xrt::run runs[HANDS_N_ENTRIES];
+  uint8_t *xm = nullptr, *sm = nullptr;
+  std::vector<float> heads;
+
+  explicit Hands(const std::string &dir) {
+    std::vector<char> xclbin_data, weights, head_data, stream[HANDS_N_ENTRIES];
+    Sha256 sha;
+    for (const char *name : HANDS_ARTIFACTS) {
+      std::vector<char> data = read_file(dir + "/" + name);
+      sha.update(data.data(), data.size());
+      const std::string file = name;
+      if (file == "hands/hands.xclbin") xclbin_data = std::move(data);
+      else if (file == "hands/hands.weights") weights = std::move(data);
+      else if (file == "hands/hands-heads.bin") head_data = std::move(data);
+      for (size_t i = 0; i < HANDS_N_ENTRIES; i++)
+        if (file == std::string("hands/") + HANDS_ENTRIES[i] + ".insts") stream[i] = std::move(data);
+    }
+    if (sha.hex() != HANDS_BUILD_ID)
+      throw std::runtime_error(dir + " holds hand artifacts from another build; rerun build-npu.sh");
+    constexpr size_t HEAD_FLOATS = 672 * 128 + 128;
+    if (weights.size() != HANDS_W_BYTES || head_data.size() != HEAD_FLOATS * sizeof(float))
+      throw std::runtime_error("unexpected hand weights size in " + dir);
+    for (size_t i = 0; i < HANDS_N_ENTRIES; i++)
+      if (stream[i].empty() || stream[i].size() % 4)
+        throw std::runtime_error(std::string("missing or malformed hands/") + HANDS_ENTRIES[i] + ".insts in " + dir);
+    heads.resize(HEAD_FLOATS);
+    std::memcpy(heads.data(), head_data.data(), head_data.size());
+    open_context(device, xclbin_data, context, kernel);
+    x = xrt::bo(device, HANDS_X_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(3));
+    w = xrt::bo(device, HANDS_W_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(4));
+    s = xrt::bo(device, HANDS_S_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(5));
+    o = xrt::bo(device, HANDS_O_BYTES, XRT_BO_FLAGS_HOST_ONLY, kernel.group_id(6));
+    xm = x.map<uint8_t *>();
+    sm = s.map<uint8_t *>();
+    std::memset(xm, 0, HANDS_X_BYTES);
+    x.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    std::memset(sm, 0, HANDS_S_BYTES);
+    s.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    std::memcpy(w.map<char *>(), weights.data(), HANDS_W_BYTES);
+    w.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    for (size_t i = 0; i < HANDS_N_ENTRIES; i++) {
+      insts[i] = xrt::bo(device, stream[i].size(), XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
+      std::memcpy(insts[i].map<char *>(), stream[i].data(), stream[i].size());
+      insts[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      runs[i] = xrt::run(kernel);
+      runs[i].set_arg(0, 3u);
+      runs[i].set_arg(1, insts[i]);
+      runs[i].set_arg(2, static_cast<uint32_t>(stream[i].size() / 4));
+      runs[i].set_arg(3, x);
+      runs[i].set_arg(4, w);
+      runs[i].set_arg(5, s);
+      runs[i].set_arg(6, o);
+    }
+  }
+
+  static size_t tensor_offset(const HandsTensor &t, size_t c, size_t y, size_t x) noexcept {
+    const size_t block = c / 8, core = block / t.blocks_per_core, local = block % t.blocks_per_core;
+    return t.offset + y * t.pitch + core * t.core_pitch + (local * t.padded_width + x) * 16 + (c % 8) * 2;
+  }
+  int16_t get(const HandsTensor &t, size_t c, size_t y, size_t x) const noexcept {
+    int16_t value;
+    std::memcpy(&value, sm + tensor_offset(t, c, y, x), sizeof value);
+    return value;
+  }
+  void put(const HandsTensor &t, size_t c, size_t y, size_t x, int16_t value) noexcept {
+    std::memcpy(sm + tensor_offset(t, c, y, x), &value, sizeof value);
+  }
+  static int16_t round16(int n) noexcept {
+    const int base = n >> 4, rem = n - base * 16;
+    return static_cast<int16_t>(base + (rem > 8 || (rem == 8 && (base & 1))));
+  }
+  void resize(size_t which) noexcept {
+    const HandsTensor &src = HANDS_RESIZE_SRC[which], &dst = HANDS_RESIZE_DST[which];
+    for (size_t c = 0; c < dst.channels; c++)
+      for (size_t y = 0; y < dst.height; y++) {
+        const int iy = static_cast<int>(y / 2), ya = std::max(iy - (y % 2 == 0), 0);
+        const int yb = std::min(ya + 1, static_cast<int>(src.height) - 1);
+        const int wy = y % 2 ? 3 : 1;
+        for (size_t x = 0; x < dst.width; x++) {
+          const int ix = static_cast<int>(x / 2), xa = std::max(ix - (x % 2 == 0), 0);
+          const int xb = std::min(xa + 1, static_cast<int>(src.width) - 1);
+          const int wx = x % 2 ? 3 : 1;
+          // At the left/top edge both taps clamp to zero; their weights still sum to four.
+          const int ya0 = y == 0 ? 0 : ya, yb0 = y == 0 ? 0 : yb;
+          const int xa0 = x == 0 ? 0 : xa, xb0 = x == 0 ? 0 : xb;
+          const int n = wy * (wx * get(src, c, ya0, xa0) + (4-wx) * get(src, c, ya0, xb0)) +
+                        (4-wy) * (wx * get(src, c, yb0, xa0) + (4-wx) * get(src, c, yb0, xb0));
+          put(dst, c, y, x, round16(n));
+        }
+      }
+  }
+  bool input(const uint8_t *rgb, size_t size) noexcept {
+    return guarded("writing hands input", [&] {
+      for (size_t y = 0; y < size; y++)
+        for (size_t col = 0; col < size; col++) {
+          const uint8_t *in = rgb + (y * size + col) * 3;
+          uint8_t *out = xm + y * HANDS_X_ROW + col * 4;
+          out[0] = in[0]; out[1] = in[1]; out[2] = in[2];
+        }
+      x.sync(XCL_BO_SYNC_BO_TO_DEVICE, size * HANDS_X_ROW, 0);
+    });
+  }
+  bool entry(size_t i) noexcept { return dispatch(runs[i], HANDS_ENTRIES[i]); }
+  bool read_s() noexcept { return guarded("reading hands scratch", [&] { s.sync(XCL_BO_SYNC_BO_FROM_DEVICE); }); }
+  bool write_s() noexcept { return guarded("writing hands scratch", [&] { s.sync(XCL_BO_SYNC_BO_TO_DEVICE); }); }
+
+  int palm(const uint8_t *rgb, int16_t *boxes, int16_t *logits) noexcept {
+    if (failed || !input(rgb, 192) || !entry(0) || !entry(1) || !read_s()) return -1;
+    resize(0);
+    if (!write_s() || !entry(2) || !read_s()) return -1;
+    resize(1);
+    if (!write_s() || !entry(3) || !read_s()) return -1;
+    size_t base = 0;
+    for (size_t stride = 0; stride < 2; stride++) {
+      const HandsTensor &b = HANDS_HEADS[stride], &score = HANDS_HEADS[2 + stride];
+      const size_t anchors = b.channels / 18;
+      for (size_t y = 0; y < b.height; y++)
+        for (size_t x = 0; x < b.width; x++)
+          for (size_t a = 0; a < anchors; a++, base++) {
+            logits[base] = get(score, a, y, x);
+            for (size_t k = 0; k < 18; k++) boxes[base * 18 + k] = get(b, a * 18 + k, y, x);
+          }
+    }
+    error[0] = 0;
+    return 0;
+  }
+  int landmark(const uint8_t *rgb, float *points, float *presence, float *handedness, float *world) noexcept {
+    if (failed || !input(rgb, 224)) return -1;
+    for (size_t i = 4; i < HANDS_N_ENTRIES; i++) if (!entry(i)) return -1;
+    if (!read_s()) return -1;
+    float pooled[672];
+    for (size_t c = 0; c < 672; c++) {
+      int64_t sum = 0;
+      for (size_t y = 0; y < 7; y++) for (size_t x = 0; x < 7; x++) sum += get(HANDS_LANDMARK, c, y, x);
+      pooled[c] = static_cast<float>(sum) * HANDS_GAP_SCALE;
+    }
+    const float *weight = heads.data();
+    float *outputs[] = {points, presence, handedness, world};
+    const size_t widths[] = {63, 1, 1, 63};
+    for (size_t h = 0; h < 4; h++) {
+      const size_t n = widths[h];
+      float *out = outputs[h];
+      std::fill(out, out + n, 0.0f);
+      for (size_t k = 0; k < 672; k++)
+        for (size_t j = 0; j < n; j++) {
+          volatile float product = pooled[k] * weight[k * n + j];
+          out[j] += product;
+        }
+      weight += 672 * n;
+      for (size_t j = 0; j < n; j++) out[j] += weight[j];
+      weight += n;
+    }
+    *presence = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(*presence))));
+    *handedness = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(*handedness))));
+    error[0] = 0;
+    return 0;
+  }
+};
+#endif
+
 void set_error(char *err, size_t len, const char *what) noexcept {
   if (err && len)
     std::snprintf(err, len, "%s", what);
@@ -572,4 +743,30 @@ CVV_API const char *cvv_seg_error(void *) noexcept { return "this NPU build has 
 CVV_API void cvv_seg_close(void *) noexcept {}
 #endif
 
-}  // extern "C"
+#ifdef CVV_HANDS
+CVV_API void *cvv_hands_open(const char *dir, char *err, size_t err_len) noexcept {
+  try {
+    return new Hands(dir);
+  } catch (const std::exception &e) {
+    set_error(err, err_len, e.what());
+  } catch (...) {
+    set_error(err, err_len, "unknown exception");
+  }
+  return nullptr;
+}
+CVV_API int cvv_hands_palm(void *h, const uint8_t *rgb, int16_t *boxes, int16_t *logits) noexcept {
+  return static_cast<Hands *>(h)->palm(rgb, boxes, logits);
+}
+CVV_API int cvv_hands_landmark(void *h, const uint8_t *rgb, float *points, float *presence, float *handedness,
+                               float *world) noexcept {
+  return static_cast<Hands *>(h)->landmark(rgb, points, presence, handedness, world);
+}
+CVV_API const float *cvv_hands_scales(void) noexcept { return HANDS_SCALES; }
+CVV_API const char *cvv_hands_error(void *h) noexcept { return h ? static_cast<Hands *>(h)->error : ""; }
+CVV_API void cvv_hands_close(void *h) noexcept {
+  Hands *n = static_cast<Hands *>(h);
+  if (n && !n->leaked) delete n;
+}
+#endif
+
+} // extern "C"

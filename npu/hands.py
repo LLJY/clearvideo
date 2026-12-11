@@ -6,7 +6,8 @@ fused without an intermediate rounding. A positive and negative fixed-point nume
 and skip terms in int64; select by the positive numerator's sign, RNE once, then saturate. Biases use RNE too.
 Palm half_pixel x2 Resize retains the signed separable numerator until one RNE /16; its scale is unchanged.
 Landmark host GAP sums integers in int64 then multiplies by float32(scale / 49); Gemms use original float32
-weights/biases, float32 dot then bias; sigmoid uses float64 exp and division, finally cast to float32.
+weights/biases, separately rounded float32 multiply and add in increasing input-channel order, then bias;
+scalar sigmoid uses float64 exp and division, finally cast to float32.
 Transport and crops come from bench/gestures.py; images are RGB u8 divided by 255 (no [-1,1] normalization).
 All generated data stays under ~/.cache/clearvideo; calibrate is safe to rerun after an atomic dataset replacement.
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -176,6 +178,15 @@ class Graph:
         return dict(zip((n.output[0] for n in self.nodes), s.run(None, {self.input: image[None].astype(np.float32)/255})))
 
 
+def host_gemm(x, weight, bias):
+    """Deterministic f32 dot: each product and addition rounds before the next input channel."""
+    x = np.asarray(x, np.float32).reshape(-1)
+    out = np.zeros(weight.shape[1], np.float32)
+    for k in range(x.size):
+        out += x[k] * weight[k]
+    return (out + bias).reshape(1, -1)
+
+
 class QNet:
     def __init__(self, graph, scales, layers, meta):
         self.graph, self.scales, self.layers, self.meta = graph, scales, layers, meta
@@ -234,7 +245,11 @@ class QNet:
             elif kind == 'GlobalAveragePool':
                 t[out] = (x.sum(axis=(-2, -1), keepdims=True, dtype=np.int64).astype(np.float32)*
                           np.float32(self.scales[n.input[0]]/49))
-            elif kind in ('Gemm', 'Sigmoid', 'Squeeze'):
+            elif kind == 'Gemm':
+                t[out] = host_gemm(x, g.params[n.input[1]], g.params[n.input[2]])
+            elif kind == 'Sigmoid':
+                t[out] = np.array([[1.0 / (1.0 + math.exp(-float(x.reshape(-1)[0])))]], np.float32)
+            elif kind == 'Squeeze':
                 t[out] = g.op(i, t)
             elif kind == 'MaxPool':
                 # No conversion to floating point: channel-wise maximum over the four exact integers.
