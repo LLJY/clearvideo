@@ -4,6 +4,7 @@
 pub mod clip;
 pub mod config;
 pub mod face;
+pub mod hands;
 pub mod look;
 pub mod notify;
 pub mod offline;

@@ -1,0 +1,40 @@
+#version 450
+// C2: Q16 inverse affine at +.5 centres, Q8 bilinear weights, black per-tap padding.
+// Pack four RGB pixels per invocation, without byte stores or atomics.
+layout(local_size_x = 64) in;
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1) writeonly buffer Out { uint words[]; } dst;
+layout(push_constant) uniform P { int a; int b; int c; int d; int e; int f; uint size; } pc;
+
+ivec2 axis(int a, int b, int c, ivec2 odd) {
+    // Split before multiplying: the full signed Q16 dot product can overflow int32.
+    // hi/lo represent 2*X. All intermediates fit int32 even at int32 coefficient limits.
+    int lo = (a & 65535) * odd.x + (b & 65535) * odd.y + 2 * (c & 65535);
+    int hi = (a >> 16) * odd.x + (b >> 16) * odd.y + 2 * (c >> 16) - 1 + (lo >> 16);
+    int rem = (((hi & 1) << 16) + (lo & 65535)) >> 1;
+    return ivec2(hi >> 1, (rem + 128) >> 8);
+}
+uvec3 tap(ivec2 p) {
+    if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, imageSize(src)))) return uvec3(0);
+    return uvec3(floor(clamp(imageLoad(src, p).rgb, 0.0, 1.0) * 255.0 + 0.5));
+}
+uvec3 pixel(uint i) {
+    ivec2 odd = 2 * ivec2(i % pc.size, i / pc.size) + 1;
+    ivec2 x = axis(pc.a, pc.b, pc.c, odd), y = axis(pc.d, pc.e, pc.f, odd);
+    uvec3 sum = uvec3(0);
+    for (int dx = 0; dx < 2; dx++) {
+        for (int dy = 0; dy < 2; dy++) {
+            uint weight = uint((dx == 0 ? 256-x.y : x.y) * (dy == 0 ? 256-y.y : y.y));
+            sum += tap(ivec2(x.x+dx, y.x+dy)) * weight;
+        }
+    }
+    return (sum + 32768u) >> 16;
+}
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    if (g >= pc.size * pc.size / 4u) return;
+    uvec3 a = pixel(4u*g), b = pixel(4u*g+1u), c = pixel(4u*g+2u), d = pixel(4u*g+3u);
+    dst.words[3u*g] = a.r | (a.g << 8) | (a.b << 16) | (b.r << 24);
+    dst.words[3u*g+1u] = b.g | (b.b << 8) | (c.r << 16) | (c.g << 24);
+    dst.words[3u*g+2u] = c.b | (d.r << 8) | (d.g << 16) | (d.b << 24);
+}
