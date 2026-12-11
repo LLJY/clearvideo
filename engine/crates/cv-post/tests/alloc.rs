@@ -10,7 +10,7 @@ use common::{ellipse_mask, uniform_flow};
 use cv_gpu::{Gpu, PackOut, Rgb8Out, YuyvOut, upload_rgb};
 use cv_post::{
     Background, Birth, Edge, FACE_SLOTS, FaceSlot, Fill, GTAB_LEN, HEIGHT, LTAB_LEN, LookParams, Mask, PostChain,
-    PostParams, ShadowToe, WIDTH,
+    PostParams, Reaction, ReactionKind, ShadowToe, WIDTH,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -136,6 +136,64 @@ fn steady_state_frames_do_not_allocate() {
     let allocations = ALLOCATIONS.with(Cell::get) - before;
     println!("{allocations} heap allocations in {n} steady-state frames");
     assert_eq!(ran, [true; 2], "paths taken (toe, mask rebuild)");
+    assert_eq!(allocations, 0);
+}
+
+/// Advancing and replacing one/two active reactions must not allocate on either the setter or any output path.
+#[test]
+fn reaction_frames_do_not_allocate() {
+    let gpu = Gpu::new().unwrap();
+    let mut chain = PostChain::new(&gpu).unwrap();
+    chain.reactions_available().expect("generate reactions.atlas with engine/setup/emoji_atlas.py");
+    let rgb = vec![0.4; (WIDTH * HEIGHT * 3) as usize];
+    let input = upload_rgb(&gpu, &rgb, WIDTH, HEIGHT).unwrap();
+    let gtab = vec![0.0; GTAB_LEN];
+    let ltab = vec![0.0; LTAB_LEN];
+    let p = PostParams {
+        gtab: &gtab,
+        ltab: &ltab,
+        bias: [0.2, 0.4, 0.6],
+        faces: [None; FACE_SLOTS],
+        sigma: 0.004,
+        scene_p95: 0.8,
+        background: None,
+    };
+    let mut yuyv = YuyvOut::new(&gpu, WIDTH, HEIGHT).unwrap();
+    let mut rgb8 = Rgb8Out::new(&gpu, WIDTH, HEIGHT).unwrap();
+    let kinds = [
+        ReactionKind::ThumbsUp,
+        ReactionKind::ThumbsDown,
+        ReactionKind::Fireworks,
+        ReactionKind::Rain,
+        ReactionKind::Balloons,
+        ReactionKind::Confetti,
+        ReactionKind::Hearts,
+    ];
+    let mut frame = |i: usize| {
+        let effects = [Reaction {
+            kind: kinds[i % 7],
+            anchor_px: [960.0 + i as f32, 740.0],
+            age_s: 0.5 + (i % 12) as f32 * 0.1,
+            seed: i as u32,
+        }; 2];
+        chain.set_reactions(&effects[..(i / 3) % 3]).unwrap();
+        match i % 3 {
+            0 => {
+                chain.run(&gpu, &input, &p).unwrap();
+            }
+            1 => chain.run_packed(&gpu, &input, &p, &PackOut::Rgb8(&mut rgb8)).unwrap(),
+            _ => chain.run_packed(&gpu, &input, &p, &PackOut::Yuyv(&mut yuyv)).unwrap(),
+        }
+    };
+    for i in 0..24 {
+        frame(i);
+    }
+    let before = ALLOCATIONS.with(Cell::get);
+    for i in 24..72 {
+        frame(i);
+    }
+    let allocations = ALLOCATIONS.with(Cell::get) - before;
+    println!("{allocations} allocations in 48 reaction setters+frames");
     assert_eq!(allocations, 0);
 }
 

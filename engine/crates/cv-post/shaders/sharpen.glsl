@@ -65,6 +65,10 @@ layout(push_constant) uniform P {
 #endif
 } pc;
 
+#ifdef REACTIONS
+#include "reactions.glsl"
+#endif
+
 shared float ys[SH][SW];
 shared float rows[SH][TW];
 
@@ -149,6 +153,9 @@ void main() {
         o[j] = px16(v).rgb;
 #else
         o[j] = px16(vec3(y + 1.403 * cr, y - 0.714 * cr - 0.344 * cb, y + 1.773 * cb)).rgb;
+#endif
+#ifdef REACTIONS
+        o[j] = reaction_over(o[j], p + ivec2(j, 0));
 #endif
     }
 

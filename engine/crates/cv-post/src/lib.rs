@@ -23,6 +23,7 @@
 mod background;
 mod compositor;
 mod opencv;
+mod reactions;
 mod sharpen;
 mod svdlut;
 mod toe;
@@ -35,6 +36,7 @@ mod shaders {
 
 pub use background::{BLUR_STEPS, Background, Fill, MASK_H, MASK_W, Mask};
 pub use compositor::{BLUR_SIGMA, Compositor, CompositorTimings, EDGE_MAX_RADIUS, HOLD_NS, LO_H, LO_W};
+pub use reactions::{REACTION_DURATION_S, REACTION_SLOTS, Reaction, ReactionKind};
 pub use sharpen::Sharpen;
 pub use svdlut::SvdlutApply;
 pub use toe::{LumaPercentile, ShadowToe, TOE_BLACK, TOE_PIVOT};
@@ -292,6 +294,17 @@ impl PostChain {
     pub fn reset(&mut self) {
         self.state = PostState::default();
         self.compositor.reset();
+        self.sharpen.set_reactions(&[]).expect("clearing reactions is infallible");
+    }
+
+    /// Optional atlas/pipeline availability, resolved at open. Missing or invalid assets never fail an unused chain.
+    pub fn reactions_available(&self) -> std::result::Result<(), &str> {
+        self.sharpen.reactions_available()
+    }
+
+    /// Replace the active effects (at most two), allocation-free; empty or expired effects select the original pass.
+    pub fn set_reactions(&mut self, effects: &[Reaction]) -> Result<()> {
+        self.sharpen.set_reactions(effects)
     }
 
     /// Switch to `look` from the next `run`. Allocation-free; the EMAs keep their values and ramp to the new
