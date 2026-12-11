@@ -143,6 +143,7 @@ pub struct HandsScalars {
     pub plan: Option<crate::hands::SamplePlan>,
     pub search: bool,
     pub tracks: [Option<crate::hands::Track>; 2],
+    pub faces: Faces,
     pub presence: [Option<f64>; 2],
     pub gesture: [Option<crate::hands::Gesture>; 2],
     pub event: Option<crate::hands::Reaction>,
@@ -215,6 +216,7 @@ impl Pipeline {
             e.post.reset();
             e.svdlut.reset();
             e.face.reset();
+            e.hand_faces = Faces::default();
             e.drop_masks();
             e.hand_tracker = crate::hands::Tracker::new(e.reactions_rate).expect("validated rate");
             e.effects = hands::Effects::default();
@@ -227,7 +229,9 @@ impl Pipeline {
         self.reset();
         if let Some(e) = &mut self.enhance {
             e.want_seg(false);
-            if let Some(hands) = &e.hands { hands.want(false); }
+            if let Some(hands) = &e.hands {
+                hands.want(false);
+            }
         }
     }
 
@@ -242,10 +246,14 @@ impl Pipeline {
             if e.reactions_on != (look.reactions == Reactions::On) {
                 e.hand_tracker = crate::hands::Tracker::new(look.reactions_rate.hz()).expect("validated rate");
             }
-            if look.reactions == Reactions::Off { e.effects = hands::Effects::default(); }
+            if look.reactions == Reactions::Off {
+                e.effects = hands::Effects::default();
+            }
             e.reactions_on = look.reactions == Reactions::On;
             e.reactions_rate = look.reactions_rate.hz();
-            if let Some(hands) = &e.hands { hands.want(e.reactions_on); }
+            if let Some(hands) = &e.hands {
+                hands.want(e.reactions_on);
+            }
         }
     }
 
@@ -255,7 +263,11 @@ impl Pipeline {
     pub fn settle(&mut self) {
         if let Some(e) = &mut self.enhance {
             e.bg.take_loaded(true);
-            if e.reactions_on && let Some(hands) = &e.hands { hands.settle(); }
+            if e.reactions_on
+                && let Some(hands) = &e.hands
+            {
+                hands.settle();
+            }
             if e.bg.mode != BackgroundMode::Off && e.npu.has_seg() {
                 e.npu.open_seg_and_wait();
                 e.seg_wanted = true;
@@ -291,9 +303,15 @@ impl Pipeline {
     /// The reactions capability or the hands context's isolated outage, using the same three-line status protocol.
     pub fn reactions_state(&mut self) -> BackgroundState<'_> {
         let Some(e) = &mut self.enhance else { return BackgroundState::Unavailable(BYPASS) };
-        if let Some(reason) = &e.hands_unavailable { return BackgroundState::Unavailable(reason); }
-        if !e.reactions_on { return BackgroundState::Available; }
-        if let Some(hands) = &e.hands { hands.sync_error(&mut e.hands_error); }
+        if let Some(reason) = &e.hands_unavailable {
+            return BackgroundState::Unavailable(reason);
+        }
+        if !e.reactions_on || e.hands.as_ref().is_some_and(|h| !h.wanted()) {
+            return BackgroundState::Available;
+        }
+        if let Some(hands) = &e.hands {
+            hands.sync_error(&mut e.hands_error);
+        }
         match &e.hands_error.1 {
             Some(error) => BackgroundState::Error(error),
             None => BackgroundState::Available,
@@ -468,6 +486,7 @@ struct Enhance {
     hand_input: HandInput,
     hand_tracker: crate::hands::Tracker,
     hand_scalars: HandsScalars,
+    hand_faces: Faces,
     effects: hands::Effects,
 }
 
@@ -481,11 +500,11 @@ impl Enhance {
         };
         let post = PostChain::new(gpu)?;
         let npu = NpuWorker::new(link, gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?, seg)?;
-        let (hands, hands_unavailable) = match post.reactions_available().map_err(|e| anyhow!("{e}"))
-            .and_then(|()| npu.link().npu.hands_lib()) {
-            Ok(lib) => (Some(hands::Worker::new(gpu, lib, npu.shared.link.clone())?), None),
-            Err(e) => (None, Some(format!("{e:#}"))),
-        };
+        let (hands, hands_unavailable) =
+            match post.reactions_available().map_err(|e| anyhow!("{e}")).and_then(|()| npu.link().npu.hands_lib()) {
+                Ok(lib) => (Some(hands::Worker::new(gpu, lib, npu.shared.link.clone())?), None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            };
         Ok(Enhance {
             gpu: gpu.clone(),
             pre: PreChain::new(gpu)?,
@@ -520,6 +539,7 @@ impl Enhance {
             hand_input: HandInput::new(gpu)?,
             hand_tracker: crate::hands::Tracker::new(10)?,
             hand_scalars: HandsScalars::default(),
+            hand_faces: Faces::default(),
             effects: hands::Effects::default(),
         })
     }
@@ -571,13 +591,17 @@ impl Enhance {
         let frame = self.frames;
         self.frames += 1;
         self.bg.take_loaded(false);
-        if let Some(hands) = &self.hands { hands.want(self.reactions_on); }
+        if let Some(hands) = &self.hands {
+            hands.want(self.reactions_on);
+        }
         let seg_on = self.bg.mode != BackgroundMode::Off && self.npu.has_seg();
         self.want_seg(seg_on);
         self.hand_scalars = HandsScalars::default();
         let hand_plan = if self.reactions_on && self.hands.is_some() {
             self.hand_tracker.plan(ts_ns, Some(self.reactions_rate))?
-        } else { None };
+        } else {
+            None
+        };
         let hand_ready = self.hands.as_ref().is_some_and(|h| h.ready());
         let hand_work = hand_plan.filter(|_| hand_ready);
         // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.
@@ -616,16 +640,19 @@ impl Enhance {
         let seg_input = self.seg_ran.then(|| self.npu.seg_input());
         let alpha = fresh.map(|_| self.npu.seg_alpha());
         let hand_buffers = hand_work.map(|_| self.hands.as_ref().unwrap().input());
-        let crops = hand_buffers.as_ref().map(|b| std::array::from_fn::<_, 2, _>(|i| HandCrop {
-            coeffs: hand_work.unwrap().crops[i].coeffs,
-            out: &b.crops[i],
-        }));
+        let crops = hand_buffers.as_ref().map(|b| {
+            std::array::from_fn::<_, 2, _>(|i| HandCrop {
+                coeffs: hand_work.unwrap().crops[i].coeffs,
+                out: &b.crops[i],
+            })
+        });
         let hands = hand_work.map(|p| HandWork {
             pass: &self.hand_input,
             palm: p.search.then(|| &hand_buffers.as_ref().unwrap().palm),
             crops: &crops.as_ref().unwrap()[..p.count],
         });
-        let work = SegWork { input: seg_input.as_deref(), mask: alpha.as_deref().map(|a| (a, self.masks.next())), hands };
+        let work =
+            SegWork { input: seg_input.as_deref(), mask: alpha.as_deref().map(|a| (a, self.masks.next())), hands };
         let pre = pre.submit_b(gpu, work);
         drop((seg_input, alpha, hand_buffers));
         // Joined whatever submission B did: a face job never outlives its frame.
@@ -654,6 +681,7 @@ impl Enhance {
         let mut ran = false;
         if let Some((faces, ms)) = found? {
             self.face.observe(faces.as_slice());
+            self.hand_faces = faces;
             (ran, self.face_ms) = (true, Some(ms));
         }
         self.face.settle();
@@ -675,18 +703,23 @@ impl Enhance {
                 }
             }
         }
+        self.hand_scalars.faces = self.hand_faces;
         if let Some(plan) = hand_plan {
             // A sampled frame's hands follow its segmentation even with previous-mask timing. Keep the completed
             // segmentation job for next frame's mask upload: waiting here does not consume or advance that mask.
-            if hand_work.is_some() && self.seg_pending { self.npu.wait_seg()?; }
+            if hand_work.is_some() && self.seg_pending {
+                self.npu.wait_seg()?;
+            }
             let sample = if hand_work.is_some() {
                 self.seg_before = true;
                 self.hands.as_ref().unwrap().sample(plan)?.ok()
-            } else { None };
+            } else {
+                None
+            };
             let mut faces = [[0.0; 4]; FACE_SLOTS];
             let mut count = 0;
-            for slot in self.face.slots().iter().flatten() {
-                faces[count] = slot.rect().map(f64::from);
+            for face in self.hand_faces.as_slice() {
+                faces[count] = face.rect.map(f64::from);
                 count += 1;
             }
             self.hand_scalars.sampled = hand_work.is_some();
@@ -695,26 +728,33 @@ impl Enhance {
             if let Some(s) = sample {
                 let mut palms = [crate::hands::Palm::default(); 2];
                 let mut n = 0;
-                for palm in s.palms.into_iter().flatten() { palms[n] = palm; n += 1; }
+                for palm in s.palms.into_iter().flatten() {
+                    palms[n] = palm;
+                    n += 1;
+                }
                 let observations = std::array::from_fn::<_, 2, _>(|i| (plan.crops[i].id, s.hands[i].as_ref()));
                 let empty = crate::hands::Hand { points: [[0.0; 3]; 21], presence: 0.0 };
                 let mut obs = [(0, &empty); 2];
                 let mut m = 0;
                 for (i, (id, hand)) in observations.iter().enumerate() {
                     if let Some(hand) = hand {
-                        obs[m] = (*id, *hand); m += 1;
+                        obs[m] = (*id, *hand);
+                        m += 1;
                         self.hand_scalars.presence[i] = Some(hand.presence);
                         self.hand_scalars.gesture[i] = crate::hands::gesture(&hand.points);
                     }
                 }
-                self.hand_scalars.event = self.hand_tracker.update(ts_ns, &palms[..n], &obs[..m], &faces[..count], false)?;
+                self.hand_scalars.event =
+                    self.hand_tracker.update(ts_ns, &palms[..n], &obs[..m], &faces[..count], false)?;
                 self.hand_scalars.palm_ms = s.palm_ms;
                 self.hand_scalars.landmark_ms = s.landmark_ms;
             } else {
                 self.hand_tracker.update(ts_ns, &[], &[], &faces[..count], true)?;
             }
         }
-        for (dst, src) in self.hand_scalars.tracks.iter_mut().zip(self.hand_tracker.tracks()) { *dst = Some(*src); }
+        for (dst, src) in self.hand_scalars.tracks.iter_mut().zip(self.hand_tracker.tracks()) {
+            *dst = Some(*src);
+        }
         let (effects, count) = self.effects.frame(ts_ns, self.hand_scalars.event);
         self.hand_scalars.active = count;
         self.post.set_reactions(&effects[..count])?;
@@ -1195,7 +1235,8 @@ impl NpuWorker {
     /// the outage and reopens with backoff).
     fn wait_seg(&self) -> Result<()> {
         let seg = self.seg();
-        let (_state, wait) = seg.changed.wait_timeout_while(seg.state(), JOIN_TIMEOUT, |s| matches!(s.job, SegJob::Run { .. })).unwrap();
+        let (_state, wait) =
+            seg.changed.wait_timeout_while(seg.state(), JOIN_TIMEOUT, |s| matches!(s.job, SegJob::Run { .. })).unwrap();
         ensure!(!wait.timed_out(), "NPU segmentation did not return within {JOIN_TIMEOUT:?}");
         Ok(())
     }

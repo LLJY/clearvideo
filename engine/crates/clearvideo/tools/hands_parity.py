@@ -62,7 +62,7 @@ def compare(records, inputs, build, rate):
             assert abs(observations[ident].presence - got['presence']) < 1e-6, f'frame {frame}: presence differs'
             assert G.gesture(observations[ident].points) == got['gesture'], f'frame {frame}: gesture differs'
             crops_count += 1
-        faces = [f['box'] for f in record['faces']]
+        faces = engine['faces']
         emitted = tracker.update(t, palms, observations, faces)
         expected = [] if engine['event'] is None else [engine['event']]
         assert len(emitted) == len(expected), f'frame {frame}: events differ: Python {emitted}, engine {expected}'

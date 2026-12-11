@@ -28,7 +28,14 @@ pub fn scalars_path(output: &Path) -> PathBuf {
 /// the look in force for the whole take (the default look unless `--look` names a file: `offline` never reads the
 /// user's look.toml by itself, so a replay is the same whatever the tray last wrote). `dump`: [`SegDump`]'s
 /// directory and frame count.
-pub fn offline(enhance: bool, look: &Look, input: &Path, output: &Path, dump: Option<(&Path, usize)>, dump_hands: Option<&Path>) -> Result<()> {
+pub fn offline(
+    enhance: bool,
+    look: &Look,
+    input: &Path,
+    output: &Path,
+    dump: Option<(&Path, usize)>,
+    dump_hands: Option<&Path>,
+) -> Result<()> {
     let data = std::fs::read(input).with_context(|| format!("reading {}", input.display()))?;
     let jpegs = split_mjpeg(&data).with_context(|| format!("splitting {}", input.display()))?;
     let gpu = Gpu::new()?;
@@ -37,14 +44,18 @@ pub fn offline(enhance: bool, look: &Look, input: &Path, output: &Path, dump: Op
     off.pipe.settle();
     eprintln!("clearvideo: look {look}");
     let mut dump = dump.map(|(dir, frames)| SegDump::new(&gpu, dir, frames)).transpose()?;
-    if let Some(dir) = dump_hands { std::fs::create_dir_all(dir)?; }
+    if let Some(dir) = dump_hands {
+        std::fs::create_dir_all(dir)?;
+    }
     let create = |p: &Path| File::create(p).with_context(|| format!("creating {}", p.display()));
     let json_path = scalars_path(output);
     let mut out = BufWriter::with_capacity(1 << 20, create(output)?);
     let mut json = BufWriter::new(create(&json_path)?);
     for (i, jpeg) in jpegs.iter().enumerate() {
         off.frame(&gpu, i, jpeg, &mut out, &mut json).with_context(|| format!("frame {i}"))?;
-        if let Some(dir) = dump_hands { dump_hand_frame(&gpu, i, &off.pipe, dir)?; }
+        if let Some(dir) = dump_hands {
+            dump_hand_frame(&gpu, i, &off.pipe, dir)?;
+        }
         if let Some(d) = &mut dump {
             d.frame(&gpu, i, &off.pipe).with_context(|| format!("dumping frame {i}"))?;
         }
@@ -94,7 +105,11 @@ impl Offline {
         let out = PackOut::Rgb8(&mut self.rgb);
         rgb.write_all(self.pipe.process(gpu, jpeg, frame_ns(index as u64), out).map_err(|e| e.into_inner())?)?;
         let processing_ms = start.elapsed().as_secs_f64() * 1e3;
-        write!(json, "{{\"frame\":{index},\"processing_ms\":{processing_ms:.6},\"sharpen_ms\":{:.6}", self.pipe.timings().post.map_or(0.0, |p| p.sharpen))?;
+        write!(
+            json,
+            "{{\"frame\":{index},\"processing_ms\":{processing_ms:.6},\"sharpen_ms\":{:.6}",
+            self.pipe.timings().post.map_or(0.0, |p| p.sharpen)
+        )?;
         stats::scalars(json, &self.pipe)?;
         json.write_all(b"}\n")?;
         Ok(())
@@ -108,12 +123,15 @@ fn dump_hand_frame(gpu: &Gpu, index: usize, pipe: &Pipeline, dir: &Path) -> Resu
     let rgb: Vec<u8> = pre.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
     std::fs::write(dir.join(format!("pre_{index:06}.rgb")), rgb)?;
     pipe.hand_inputs(|palm, crops| -> Result<()> {
-        if plan.search { std::fs::write(dir.join(format!("palm_{index:06}.rgb")), palm)?; }
+        if plan.search {
+            std::fs::write(dir.join(format!("palm_{index:06}.rgb")), palm)?;
+        }
         for (i, bytes) in crops.iter().enumerate().take(plan.count) {
             std::fs::write(dir.join(format!("crop_{index:06}_{i}.rgb")), bytes)?;
         }
         Ok(())
-    }).expect("sampled inputs exist")
+    })
+    .expect("sampled inputs exist")
 }
 
 /// `offline --dump-seg DIR`: the engine's person-segmentation data of the first `frames` frames, to check them against

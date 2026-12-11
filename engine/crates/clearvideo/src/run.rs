@@ -163,7 +163,7 @@ fn serve(
         } else {
             ctl.state.set(State::Idle);
             ctl.background.set(e.pipe.background_state());
-    ctl.reactions.set(e.pipe.reactions_state());
+            ctl.reactions.set(e.pipe.reactions_state());
             signals.wait_pri(e.sink.demand_fd())?;
         }
     }
@@ -297,7 +297,7 @@ fn frames(
         }
         ctl.state.set(if e.pipe.npu_down() { State::Error(NPU_DOWN) } else { State::Streaming });
         ctl.background.set(e.pipe.background_state());
-    ctl.reactions.set(e.pipe.reactions_state());
+        ctl.reactions.set(e.pipe.reactions_state());
         roi.update(cam, e.pipe.face(), ts_ns);
     }
     Ok(())
