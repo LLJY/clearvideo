@@ -193,6 +193,71 @@ impl Shared {
     }
 }
 
+/// Fixed slots, source-time age, and an event-derived seed: replay never depends on worker or wall-clock timing.
+#[derive(Default)]
+pub(super) struct Effects([Option<crate::hands::Reaction>; cv_post::REACTION_SLOTS]);
+
+impl Effects {
+    pub fn frame(&mut self, t: u64, event: Option<crate::hands::Reaction>) -> ([cv_post::Reaction; 2], usize) {
+        for slot in &mut self.0 {
+            if slot.is_some_and(|e| t.saturating_sub(e.t) as f64 * 1e-9 >= f64::from(cv_post::REACTION_DURATION_S)) {
+                *slot = None;
+            }
+        }
+        if let Some(event) = event {
+            let slot = self.0.iter().position(Option::is_none).unwrap_or_else(|| {
+                usize::from(self.0[1].unwrap().t < self.0[0].unwrap().t)
+            });
+            self.0[slot] = Some(event);
+        }
+        let mut out = [cv_post::Reaction { kind: cv_post::ReactionKind::ThumbsUp, anchor_px: [0.0; 2], age_s: 0.0, seed: 0 }; 2];
+        let mut n = 0;
+        for e in self.0.iter().flatten() {
+            use crate::hands::ReactionKind as H;
+            use cv_post::ReactionKind as P;
+            let kind = match e.kind {
+                H::ThumbsUp => P::ThumbsUp, H::ThumbsDown => P::ThumbsDown, H::Balloons => P::Balloons,
+                H::Fireworks => P::Fireworks, H::Rain => P::Rain, H::Confetti => P::Confetti, H::Hearts => P::Hearts,
+            };
+            let mut seed = e.t ^ ((e.kind as u64) << 56);
+            seed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            seed = (seed ^ (seed >> 27)).wrapping_mul(0x94d049bb133111eb);
+            out[n] = cv_post::Reaction {
+                kind, anchor_px: [e.x as f32, e.y as f32], age_s: t.saturating_sub(e.t) as f32 * 1e-9,
+                seed: (seed ^ (seed >> 31)) as u32,
+            };
+            n += 1;
+        }
+        (out, n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hands::{Reaction, ReactionKind};
+
+    #[test]
+    fn effects_age_expire_and_keep_their_seed_when_slots_change() {
+        let event = Reaction { kind: ReactionKind::Hearts, x: 123.25, y: 456.5, t: 1_000_000_000 };
+        let mut effects = Effects::default();
+        let (first, n) = effects.frame(event.t, Some(event));
+        assert_eq!(n, 1);
+        assert_eq!(first[0].anchor_px, [123.25, 456.5]);
+        let (aged, n) = effects.frame(event.t + 500_000_000, None);
+        assert_eq!(n, 1);
+        assert_eq!((aged[0].age_s, aged[0].seed), (0.5, first[0].seed));
+        let second = Reaction { t: event.t + 1_000_000_000, ..event };
+        assert_eq!(effects.frame(second.t, Some(second)).1, 2);
+        let (survivor, n) = effects.frame(event.t + 2_500_000_000, None);
+        assert_eq!(n, 1);
+        assert_eq!(survivor[0].age_s, 1.5);
+        let mut replay = Effects::default();
+        assert_eq!(replay.frame(second.t, Some(second)).0[0].seed, survivor[0].seed);
+        assert_eq!(effects.frame(second.t + 2_500_000_000, None).1, 0);
+    }
+}
+
 impl State {
     fn failed(&mut self, error: &anyhow::Error) {
         if self.error.is_none() { eprintln!("clearvideo: {error:#}; reactions paused, retrying hands with backoff"); }

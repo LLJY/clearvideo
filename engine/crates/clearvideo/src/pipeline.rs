@@ -216,6 +216,7 @@ impl Pipeline {
             e.face.reset();
             e.drop_masks();
             e.hand_tracker = crate::hands::Tracker::new(e.reactions_rate).expect("validated rate");
+            e.effects = hands::Effects::default();
         }
     }
 
@@ -240,6 +241,7 @@ impl Pipeline {
             if e.reactions_on != (look.reactions == Reactions::On) {
                 e.hand_tracker = crate::hands::Tracker::new(look.reactions_rate.hz()).expect("validated rate");
             }
+            if look.reactions == Reactions::Off { e.effects = hands::Effects::default(); }
             e.reactions_on = look.reactions == Reactions::On;
             e.reactions_rate = look.reactions_rate.hz();
             if let Some(hands) = &e.hands { hands.want(e.reactions_on); }
@@ -457,6 +459,7 @@ struct Enhance {
     hand_input: HandInput,
     hand_tracker: crate::hands::Tracker,
     hand_scalars: HandsScalars,
+    effects: hands::Effects,
 }
 
 impl Enhance {
@@ -508,6 +511,7 @@ impl Enhance {
             hand_input: HandInput::new(gpu)?,
             hand_tracker: crate::hands::Tracker::new(10)?,
             hand_scalars: HandsScalars::default(),
+            effects: hands::Effects::default(),
         })
     }
 
@@ -701,6 +705,9 @@ impl Enhance {
             }
         }
         for (dst, src) in self.hand_scalars.tracks.iter_mut().zip(self.hand_tracker.tracks()) { *dst = Some(*src); }
+        let (effects, count) = self.effects.frame(ts_ns, self.hand_scalars.event);
+        self.hand_scalars.active = count;
+        self.post.set_reactions(&effects[..count])?;
         let background = handoff(&self.bg, &self.masks, frame, ts_ns, pre.flow);
         self.background = background.as_ref().map(|b| BackgroundScalars {
             fill: match b.fill {
