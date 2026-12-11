@@ -26,6 +26,13 @@
 //! submission B), except with "current", which segments between YuNet and the backbone. A change of rate or timing
 //! applies on the next frame. The post-chain's hand-off (`cv_post::Background`) carries the latest valid mask, or none
 //! (the start, an outage, a build without segmentation: the whole frame is background).
+//!
+//! Sampled hands inputs are recorded in pre B. The hands thread runs and joins after all this frame's resident
+//! work and any segmentation: Off is resident → hands; full/previous and light are resident → segmentation → hands;
+//! full/current is YuNet → segmentation → backbone → hands (YuNet may follow the backbone after a foreign context).
+//! With previous-mask timing a sampled frame waits for segmentation without consuming its result: the next frame
+//! still uploads exactly the same one-frame-late mask. Hands are joined before post, hence before the next frame's
+//! first resident call; after hands, the next detection runs backbone then YuNet so backbone pays the reload.
 
 mod hands;
 
@@ -39,7 +46,7 @@ use cv_npu::{FACE_LUMA_LEN, Faces, Npu, SEG_ALPHA_BYTES, SEG_IN_ROW, Seg, SegLib
 use cv_post::{
     Background, FACE_SLOTS, Fill, LookParams, MASK_H, MASK_W, Mask, PostChain, PostParams, PostState, PostTimings,
 };
-use cv_pre::{PreChain, RGB224_BYTES, SEG_INPUT_BYTES, SegWork};
+use cv_pre::{HandCrop, HandInput, HandWork, PreChain, RGB224_BYTES, SEG_INPUT_BYTES, SegWork};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -129,6 +136,20 @@ pub struct BackgroundScalars {
     pub matte: bool,
 }
 
+/// Hand sampling, observations and the event emitted on this source frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HandsScalars {
+    pub sampled: bool,
+    pub search: bool,
+    pub tracks: [Option<crate::hands::Track>; 2],
+    pub presence: [Option<f64>; 2],
+    pub gesture: [Option<crate::hands::Gesture>; 2],
+    pub event: Option<crate::hands::Reaction>,
+    pub palm_ms: Option<f32>,
+    pub landmark_ms: [Option<f32>; 2],
+    pub active: usize,
+}
+
 /// The scalar state after the last frame (enhance only).
 #[derive(Clone, Copy, Debug)]
 pub struct Scalars {
@@ -167,6 +188,7 @@ pub struct Scalars {
     pub npu_ok: bool,
     /// The background hand-off of this frame (None: off).
     pub background: Option<BackgroundScalars>,
+    pub hands: Option<HandsScalars>,
 }
 
 /// MJPEG -> the final frame packed for output (YUYV or rgb24, from the working image before its u8 clip). With
@@ -193,6 +215,7 @@ impl Pipeline {
             e.svdlut.reset();
             e.face.reset();
             e.drop_masks();
+            e.hand_tracker = crate::hands::Tracker::new(e.reactions_rate).expect("validated rate");
         }
     }
 
@@ -214,6 +237,9 @@ impl Pipeline {
             e.pre.set_denoise(look.denoise_params());
             e.post.set_look(&look.params());
             e.set_background(look);
+            if e.reactions_on != (look.reactions == Reactions::On) {
+                e.hand_tracker = crate::hands::Tracker::new(look.reactions_rate.hz()).expect("validated rate");
+            }
             e.reactions_on = look.reactions == Reactions::On;
             e.reactions_rate = look.reactions_rate.hz();
             if let Some(hands) = &e.hands { hands.want(e.reactions_on); }
@@ -358,6 +384,7 @@ impl Pipeline {
             look: *e.post.look(),
             npu_ok: e.backbone_ms.is_some(),
             background: e.background.map(|b| BackgroundScalars { matte: e.post.compositor().has_matte(), ..b }),
+            hands: e.reactions_on.then_some(e.hand_scalars),
         })
     }
 
@@ -427,6 +454,9 @@ struct Enhance {
     hands_error: (u64, Option<String>),
     reactions_on: bool,
     reactions_rate: u32,
+    hand_input: HandInput,
+    hand_tracker: crate::hands::Tracker,
+    hand_scalars: HandsScalars,
 }
 
 impl Enhance {
@@ -438,9 +468,10 @@ impl Enhance {
             Err(e) => (None, Some(format!("{e:#}"))),
         };
         let post = PostChain::new(gpu)?;
+        let npu = NpuWorker::new(link, gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?, seg)?;
         let (hands, hands_unavailable) = match post.reactions_available().map_err(|e| anyhow!("{e}"))
-            .and_then(|()| link.npu.hands_lib()) {
-            Ok(lib) => (Some(hands::Worker::new(lib)?), None),
+            .and_then(|()| npu.link().npu.hands_lib()) {
+            Ok(lib) => (Some(hands::Worker::new(gpu, lib, npu.shared.link.clone())?), None),
             Err(e) => (None, Some(format!("{e:#}"))),
         };
         Ok(Enhance {
@@ -448,7 +479,7 @@ impl Enhance {
             pre: PreChain::new(gpu)?,
             post,
             svdlut,
-            npu: NpuWorker::new(link, gpu.buffer(FACE_LUMA_LEN, Mem::Readback)?, seg)?,
+            npu,
             npu_dir,
             face: FaceTracker::default(),
             tables: false,
@@ -474,6 +505,9 @@ impl Enhance {
             hands_error: (0, None),
             reactions_on: false,
             reactions_rate: 10,
+            hand_input: HandInput::new(gpu)?,
+            hand_tracker: crate::hands::Tracker::new(10)?,
+            hand_scalars: HandsScalars::default(),
         })
     }
 
@@ -527,6 +561,12 @@ impl Enhance {
         if let Some(hands) = &self.hands { hands.want(self.reactions_on); }
         let seg_on = self.bg.mode != BackgroundMode::Off && self.npu.has_seg();
         self.want_seg(seg_on);
+        self.hand_scalars = HandsScalars::default();
+        let hand_plan = if self.reactions_on && self.hands.is_some() {
+            self.hand_tracker.plan(ts_ns, Some(self.reactions_rate))?
+        } else { None };
+        let hand_ready = self.hands.as_ref().is_some_and(|h| h.ready());
+        let hand_work = hand_plan.filter(|_| hand_ready);
         // The prototype's `tracker.observe(faces_of(f))` before the stages run: this frame already uses the new boxes.
         self.face.tick(ts_ns, !self.npu.link().down);
         let detect = self.face.due();
@@ -562,9 +602,19 @@ impl Enhance {
             self.seg_ran && self.bg.timing == SegmentationTiming::Current && self.bg.rate == Segmentation::Full;
         let seg_input = self.seg_ran.then(|| self.npu.seg_input());
         let alpha = fresh.map(|_| self.npu.seg_alpha());
-        let work = SegWork { input: seg_input.as_deref(), mask: alpha.as_deref().map(|a| (a, self.masks.next())) };
+        let hand_buffers = hand_work.map(|_| self.hands.as_ref().unwrap().input());
+        let crops = hand_buffers.as_ref().map(|b| std::array::from_fn::<_, 2, _>(|i| HandCrop {
+            coeffs: hand_work.unwrap().crops[i].coeffs,
+            out: &b.crops[i],
+        }));
+        let hands = hand_work.map(|p| HandWork {
+            pass: &self.hand_input,
+            palm: p.search.then(|| &hand_buffers.as_ref().unwrap().palm),
+            crops: &crops.as_ref().unwrap()[..p.count],
+        });
+        let work = SegWork { input: seg_input.as_deref(), mask: alpha.as_deref().map(|a| (a, self.masks.next())), hands };
         let pre = pre.submit_b(gpu, work);
-        drop((seg_input, alpha));
+        drop((seg_input, alpha, hand_buffers));
         // Joined whatever submission B did: a face job never outlives its frame.
         let found = if face_early { self.npu.join_face() } else { Ok(None) };
         let pre = pre?;
@@ -612,6 +662,45 @@ impl Enhance {
                 }
             }
         }
+        if let Some(plan) = hand_plan {
+            // A sampled frame's hands follow its segmentation even with previous-mask timing. Keep the completed
+            // segmentation job for next frame's mask upload: waiting here does not consume or advance that mask.
+            if hand_work.is_some() && self.seg_pending { self.npu.wait_seg()?; }
+            let sample = if hand_work.is_some() {
+                self.seg_before = true;
+                self.hands.as_ref().unwrap().sample(plan)?.ok()
+            } else { None };
+            let mut faces = [[0.0; 4]; FACE_SLOTS];
+            let mut count = 0;
+            for slot in self.face.slots().iter().flatten() {
+                faces[count] = slot.rect().map(f64::from);
+                count += 1;
+            }
+            self.hand_scalars.sampled = hand_work.is_some();
+            self.hand_scalars.search = plan.search;
+            if let Some(s) = sample {
+                let mut palms = [crate::hands::Palm::default(); 2];
+                let mut n = 0;
+                for palm in s.palms.into_iter().flatten() { palms[n] = palm; n += 1; }
+                let observations = std::array::from_fn::<_, 2, _>(|i| (plan.crops[i].id, s.hands[i].as_ref()));
+                let empty = crate::hands::Hand { points: [[0.0; 3]; 21], presence: 0.0 };
+                let mut obs = [(0, &empty); 2];
+                let mut m = 0;
+                for (i, (id, hand)) in observations.iter().enumerate() {
+                    if let Some(hand) = hand {
+                        obs[m] = (*id, *hand); m += 1;
+                        self.hand_scalars.presence[i] = Some(hand.presence);
+                        self.hand_scalars.gesture[i] = crate::hands::gesture(&hand.points);
+                    }
+                }
+                self.hand_scalars.event = self.hand_tracker.update(ts_ns, &palms[..n], &obs[..m], &faces[..count], false)?;
+                self.hand_scalars.palm_ms = s.palm_ms;
+                self.hand_scalars.landmark_ms = s.landmark_ms;
+            } else {
+                self.hand_tracker.update(ts_ns, &[], &[], &faces[..count], true)?;
+            }
+        }
+        for (dst, src) in self.hand_scalars.tracks.iter_mut().zip(self.hand_tracker.tracks()) { *dst = Some(*src); }
         let background = handoff(&self.bg, &self.masks, frame, ts_ns, pre.flow);
         self.background = background.as_ref().map(|b| BackgroundScalars {
             fill: match b.fill {
@@ -875,7 +964,7 @@ struct NpuWorker {
 }
 
 struct NpuShared {
-    link: Mutex<NpuLink>,
+    link: Arc<Mutex<NpuLink>>,
     /// The face-detection input (`FACE_LUMA_LEN` bytes, host-readable): pre submission A writes it, a face job reads
     /// it.
     luma: Mutex<Buffer>,
@@ -990,7 +1079,7 @@ impl NpuWorker {
     fn new(link: NpuLink, luma: Buffer, seg: Option<SegShared>) -> Result<NpuWorker> {
         let has_seg = seg.is_some();
         let shared = Arc::new(NpuShared {
-            link: Mutex::new(link),
+            link: Arc::new(Mutex::new(link)),
             luma: Mutex::new(luma),
             job: Mutex::new(FaceJob::Idle),
             changed: Condvar::new(),
@@ -1087,6 +1176,13 @@ impl NpuWorker {
 
     /// Waits for the call `start_seg` started: its frame, and its wall ms or error (the segmentation thread logged
     /// the outage and reopens with backoff).
+    fn wait_seg(&self) -> Result<()> {
+        let seg = self.seg();
+        let (_state, wait) = seg.changed.wait_timeout_while(seg.state(), JOIN_TIMEOUT, |s| matches!(s.job, SegJob::Run { .. })).unwrap();
+        ensure!(!wait.timed_out(), "NPU segmentation did not return within {JOIN_TIMEOUT:?}");
+        Ok(())
+    }
+
     fn join_seg(&self) -> Result<(u64, Result<f32>)> {
         let seg = self.seg();
         let (mut state, wait) =

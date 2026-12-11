@@ -1,6 +1,7 @@
 //! `PreChain`: `AdaptiveDenoise` (bench/chains.py) per frame, plus the NPU inputs.
 
 use crate::calib::{Calib, HIST_BYTES, band_results};
+use crate::hands::HandWork;
 use crate::stages::{
     Analysis224, BandStats, Deblock, DenoiseParams, FaceLuma, Flow, FlowGate, FlowPyramid, FlowWarp, MctfClean,
     RGB224_BYTES, ScenePercentile, SegInput, Sigma,
@@ -39,6 +40,8 @@ pub struct SegWork<'b> {
     /// A mask the NPU returned for an earlier frame, host-written (`SEG_W * SEG_H` u8), and the R8u `SEG_W` x `SEG_H`
     /// image it is copied into, first thing in the submission.
     pub mask: Option<(&'b Buffer, &'b Image)>,
+    /// Hand inputs from this frame's pre output, only on sampled frames.
+    pub hands: Option<HandWork<'b>>,
 }
 
 /// A frame whose submission A has completed: [`PreA::submit_b`] runs the rest of it, on the same input (the MCTF
@@ -280,7 +283,7 @@ impl<'a> PreA<'a> {
             s.first = false;
             s.out_first = true;
             s.cur = p;
-            if seg.input.is_some() || seg.mask.is_some() {
+            if seg.input.is_some() || seg.mask.is_some() || seg.hands.is_some() {
                 let mut cmd = gpu.begin()?;
                 cmd.timestamp("start");
                 if let Some((alpha, mask)) = seg.mask {
@@ -290,6 +293,10 @@ impl<'a> PreA<'a> {
                 if let Some(out) = seg.input {
                     s.seg.record(&mut cmd, &s.blend[c], out)?;
                     cmd.timestamp("seg_input");
+                }
+                if let Some(h) = seg.hands {
+                    h.pass.record(&mut cmd, &s.blend[c], h.palm, h.crops)?;
+                    cmd.timestamp("hands_input");
                 }
                 s.ts[1] = Some(cmd.submit_wait()?);
             }
@@ -328,6 +335,10 @@ impl<'a> PreA<'a> {
         if let Some(out) = seg.input {
             s.seg.record(&mut cmd, &s.pre, out)?;
             cmd.timestamp("seg_input");
+        }
+        if let Some(h) = seg.hands {
+            h.pass.record(&mut cmd, &s.pre, h.palm, h.crops)?;
+            cmd.timestamp("hands_input");
         }
         s.ts[1] = Some(cmd.submit_wait()?);
         let sigma = s.read_scalar(SIGMA_PUBLISHED).0;

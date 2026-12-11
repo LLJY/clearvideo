@@ -1,14 +1,31 @@
 //! Optional hands context: its lifecycle and failures never change the resident or segmentation contexts.
 use super::*;
-use cv_npu::{Hands, HandsLib};
+use crate::hands::{Hand, Palm, SamplePlan, decode_landmarks, decode_palms, palm_coeffs};
+use cv_npu::{Hands, HandsLib, LandmarkOutput, PALM_ANCHORS, PALM_BOX_VALUES};
+use cv_pre::{HAND_INPUT_BYTES, PALM_INPUT_BYTES};
 
 pub(super) struct Worker {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
+pub(super) struct Inputs {
+    pub palm: Buffer,
+    pub crops: [Buffer; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Sample {
+    pub palms: [Option<Palm>; 2],
+    pub hands: [Option<Hand>; 2],
+    pub palm_ms: Option<f32>,
+    pub landmark_ms: [Option<f32>; 2],
+}
+
 struct Shared {
     lib: HandsLib,
+    link: Arc<Mutex<NpuLink>>,
+    input: Mutex<Inputs>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -19,15 +36,22 @@ struct State {
     attempts: u64,
     error: Option<String>,
     generation: u64,
+    job: Job,
     exit: bool,
 }
 
+enum Job { Idle, Run(SamplePlan), Done(Result<Sample>) }
+
 impl Worker {
-    pub fn new(lib: HandsLib) -> Result<Self> {
+    pub fn new(gpu: &Gpu, lib: HandsLib, link: Arc<Mutex<NpuLink>>) -> Result<Self> {
         let shared = Arc::new(Shared {
-            lib,
+            lib, link,
+            input: Mutex::new(Inputs {
+                palm: gpu.buffer(PALM_INPUT_BYTES, Mem::Readback)?,
+                crops: [gpu.buffer(HAND_INPUT_BYTES, Mem::Readback)?, gpu.buffer(HAND_INPUT_BYTES, Mem::Readback)?],
+            }),
             state: Mutex::new(State {
-                want: false, ready: false, attempts: 0, error: None, generation: 0, exit: false,
+                want: false, ready: false, attempts: 0, error: None, generation: 0, job: Job::Idle, exit: false,
             }),
             changed: Condvar::new(),
         });
@@ -38,8 +62,26 @@ impl Worker {
     }
 
     pub fn want(&self, want: bool) {
-        self.shared.state.lock().unwrap().want = want;
+        let mut s = self.shared.state.lock().unwrap();
+        if s.want != want {
+            s.want = want;
+            self.shared.changed.notify_all();
+        }
+    }
+
+    pub fn ready(&self) -> bool { self.shared.state.lock().unwrap().ready }
+    pub fn input(&self) -> MutexGuard<'_, Inputs> { self.shared.input.lock().unwrap() }
+
+    pub fn sample(&self, plan: SamplePlan) -> Result<Result<Sample>> {
+        let mut s = self.shared.state.lock().unwrap();
+        s.job = Job::Run(plan);
         self.shared.changed.notify_all();
+        let (mut s, wait) = self.shared.changed.wait_timeout_while(s, JOIN_TIMEOUT, |s| matches!(s.job, Job::Run(_))).unwrap();
+        ensure!(!wait.timed_out(), "NPU hands did not return within {JOIN_TIMEOUT:?}");
+        match std::mem::replace(&mut s.job, Job::Idle) {
+            Job::Done(result) => Ok(result),
+            _ => unreachable!("sample waits for its job"),
+        }
     }
 
     pub fn settle(&self) {
@@ -52,19 +94,18 @@ impl Worker {
 
     pub fn sync_error(&self, copy: &mut (u64, Option<String>)) {
         let s = self.shared.state.lock().unwrap();
-        if copy.0 != s.generation {
-            *copy = (s.generation, s.error.clone());
-        }
+        if copy.0 != s.generation { *copy = (s.generation, s.error.clone()); }
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.shared.state.lock().unwrap().exit = true;
+        let mut s = self.shared.state.lock().unwrap();
+        let running = matches!(s.job, Job::Run(_));
+        s.exit = true;
+        drop(s);
         self.shared.changed.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        if let Some(thread) = self.thread.take() && !running { let _ = thread.join(); }
     }
 }
 
@@ -72,9 +113,55 @@ impl Shared {
     fn serve(&self) {
         let mut handle: Option<Hands> = None;
         let (mut retry_at, mut backoff) = (Instant::now(), NPU_RETRY_FIRST);
+        let mut boxes = vec![0i16; PALM_BOX_VALUES];
+        let mut logits = [0i16; PALM_ANCHORS];
+        let mut fboxes = Box::new([[0f32; 18]; PALM_ANCHORS]);
+        let mut flogits = [0f32; PALM_ANCHORS];
+        let scales = self.lib.scales();
+        let mut raw = LandmarkOutput::default();
         let mut s = self.state.lock().unwrap();
         while !s.exit {
-            if s.want && handle.is_none() {
+            if let Job::Run(plan) = s.job {
+                drop(s);
+                let result = (|| -> Result<Sample> {
+                    let h = handle.as_mut().context("NPU hands has no open handle")?;
+                    let mut input = self.input.lock().unwrap();
+                    // One lock across the whole sample; no foreign dispatch can split its palm/crop sequence.
+                    let _link = self.link.lock().unwrap();
+                    let mut sample = Sample::default();
+                    if plan.search {
+                        let t = Instant::now();
+                        h.palm(input.palm.mapped(), &mut boxes, &mut logits)?;
+                        sample.palm_ms = Some(t.elapsed().as_secs_f32() * 1e3);
+                        for (dst, src) in fboxes.iter_mut().flatten().zip(&boxes) { *dst = f32::from(*src) * scales[0]; }
+                        for (dst, src) in flogits.iter_mut().zip(logits) { *dst = f32::from(src) * scales[1]; }
+                        sample.palms = decode_palms(&fboxes, &flogits, palm_coeffs(WIDTH, HEIGHT));
+                    }
+                    for (i, crop) in plan.crops().iter().enumerate() {
+                        let t = Instant::now();
+                        h.landmark(input.crops[i].mapped(), &mut raw)?;
+                        sample.landmark_ms[i] = Some(t.elapsed().as_secs_f32() * 1e3);
+                        sample.hands[i] = Some(decode_landmarks(&raw.points, raw.presence, crop.coeffs));
+                    }
+                    Ok(sample)
+                })();
+                if result.is_err() { handle = None; }
+                s = self.state.lock().unwrap();
+                match &result {
+                    Ok(_) => {
+                        if s.error.take().is_some() { s.generation += 1; }
+                        backoff = NPU_RETRY_FIRST;
+                    }
+                    Err(e) => {
+                        s.failed(e);
+                        retry_at = Instant::now() + backoff;
+                        backoff = (backoff * 2).min(NPU_RETRY_MAX);
+                    }
+                }
+                s.ready = handle.is_some();
+                s.job = Job::Done(result);
+                self.changed.notify_all();
+            } else if s.want && handle.is_none() {
                 let now = Instant::now();
                 if now < retry_at {
                     s = self.changed.wait_timeout(s, retry_at - now).unwrap().0;
@@ -87,8 +174,7 @@ impl Shared {
                 match opened {
                     Ok(h) => { handle = Some(h); s.ready = true; }
                     Err(e) => {
-                        s.error = Some(format!("{e:#}"));
-                        s.generation += 1;
+                        s.failed(&e);
                         retry_at = Instant::now() + backoff;
                         backoff = (backoff * 2).min(NPU_RETRY_MAX);
                     }
@@ -102,9 +188,15 @@ impl Shared {
                 if s.error.take().is_some() { s.generation += 1; }
                 (retry_at, backoff) = (Instant::now(), NPU_RETRY_FIRST);
                 if !s.want && !s.exit { s = self.changed.wait(s).unwrap(); }
-            } else {
-                s = self.changed.wait(s).unwrap();
-            }
+            } else { s = self.changed.wait(s).unwrap(); }
         }
+    }
+}
+
+impl State {
+    fn failed(&mut self, error: &anyhow::Error) {
+        if self.error.is_none() { eprintln!("clearvideo: {error:#}; reactions paused, retrying hands with backoff"); }
+        self.error = Some(format!("{error:#}"));
+        self.generation += 1;
     }
 }

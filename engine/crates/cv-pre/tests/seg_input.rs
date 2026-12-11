@@ -129,7 +129,7 @@ fn segmentation_work_leaves_the_pre_chain_output_unchanged() {
             *a = (k * 7 + i * 31) as u8;
         }
         let pre = seg.submit_a(&gpu, img, Some(&face)).unwrap();
-        let out = pre.submit_b(&gpu, SegWork { input: Some(&input), mask: Some((&alpha, &mask)) }).unwrap();
+        let out = pre.submit_b(&gpu, SegWork { input: Some(&input), mask: Some((&alpha, &mask)), hands: None }).unwrap();
         assert_eq!(out.flow.is_some(), i > 0, "frame {i}: the flow exists from the second frame on");
         let got = download_rgb(&gpu, out.image).unwrap();
         assert!(got == want, "frame {i}: segmentation work changed the pre-chain output");
