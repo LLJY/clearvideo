@@ -15,8 +15,8 @@ pkgdesc='Webcam enhancer for AMD Ryzen AI laptops: face lighting, denoising, bac
 arch=('x86_64')
 url='https://github.com/LLJY/clearvideo'
 # GPL-3.0-or-later: ClearVideo. Apache-2.0: the NPU build's copy of XRT, and its SVDLUT-derived weights. MIT: its
-# YuNet- and Longpipe-derived weights.
-license=('GPL-3.0-or-later' 'Apache-2.0' 'MIT')
+# YuNet- and Longpipe-derived weights. Apache-2.0: MediaPipe-derived hand weights. OFL-1.1: Noto Color Emoji glyphs.
+license=('GPL-3.0-or-later' 'Apache-2.0' 'MIT' 'OFL-1.1')
 depends=(
   'glibc'
   'gcc-libs'
@@ -40,7 +40,7 @@ depends=(
   'librsvg'             # rsvg-convert: SVG
 )
 optdepends=('v4l2loopback-dkms: the virtual camera, for kernels without v4l2loopback built in (CachyOS has it)')
-makedepends=('cargo' 'git' 'shaderc')   # shaderc: glslc compiles the compute shaders at build time
+makedepends=('cargo' 'git' 'shaderc' 'noto-fonts-emoji' 'python-pillow')   # shaderc: glslc; font/Pillow: reaction atlas
 install=clearvideo.install
 # The release profile already does thin LTO; one package, no -debug split. makepkg strips nothing, so the NPU build is
 # installed byte for byte as tested; package() strips the engine itself.
@@ -70,6 +70,7 @@ prepare() {
 }
 
 build() {
+  python3 "$(_tree)/engine/setup/emoji_atlas.py" "$srcdir/reactions.atlas"
   cd "$(_tree)/engine"
   export RUSTUP_TOOLCHAIN=stable
   # Package-private target dir: a checkout's engine/target is left alone.
@@ -83,6 +84,7 @@ build() {
 package() {
   cd "$(_tree)"
   install -Dm755 -s "$srcdir/target/release/clearvideo" "$pkgdir/usr/bin/clearvideo"
+  install -Dm644 "$srcdir/reactions.atlas" "$pkgdir/usr/share/clearvideo/reactions.atlas"
   install -Dm644 engine/setup/clearvideo.service "$pkgdir/usr/lib/systemd/user/clearvideo.service"
   install -Dm755 engine/setup/loopback/install.sh "$pkgdir/usr/bin/clearvideo-setup-camera"
 
