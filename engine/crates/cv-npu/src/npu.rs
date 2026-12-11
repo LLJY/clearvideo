@@ -35,6 +35,7 @@ use std::ptr::NonNull;
 use anyhow::{Context, Result, anyhow, bail};
 use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 
+use crate::hands::{HANDS_FILES, HandsFns, HandsLib};
 use crate::seg::{SEG_FILES, SegFns, SegLib};
 use crate::svdlut::FEATURES;
 
@@ -194,6 +195,7 @@ struct Shim {
     close: CloseFn,
     /// `cvv_seg_*`; None for a shim from before segmentation (background unavailable).
     seg: Option<SegFns>,
+    hands: Option<HandsFns>,
 }
 
 impl Shim {
@@ -218,6 +220,7 @@ impl Shim {
                 error: *library.get::<ErrorFn>(c"cvv_npu_error").context("the NPU shim lacks cvv_npu_error")?,
                 close: *library.get::<CloseFn>(c"cvv_npu_close").context("the NPU shim lacks cvv_npu_close")?,
                 seg: SegFns::resolve(&library),
+                hands: HandsFns::resolve(&library),
             })
         }
     }
@@ -311,6 +314,15 @@ impl Npu {
             bail!("the NPU build has no {missing} (rerun ./build-npu.sh)");
         }
         Ok(SegLib::new(fns, &self.dir, &self.dir_c))
+    }
+
+    /// Hand inference entry points on this pinned build, or the reason reactions are unavailable.
+    pub fn hands_lib(&self) -> Result<HandsLib> {
+        let fns = self.shim.hands.ok_or_else(|| anyhow!("the NPU shim has no hand design (rerun ./build-npu.sh)"))?;
+        if let Some(missing) = HANDS_FILES.iter().find(|f| !self.dir.join(f).is_file()) {
+            bail!("the NPU build has no {missing} (rerun ./build-npu.sh)");
+        }
+        Ok(HandsLib::new(fns, &self.dir, &self.dir_c))
     }
 
     /// ResNet-18 backbone of SVDLUT PPR10K-a on a 224×224 RGB u8 HWC image: the 512 features.
