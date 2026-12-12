@@ -328,6 +328,7 @@ impl Effects {
                 H::Rain => P::Rain,
                 H::Confetti => P::Confetti,
                 H::Hearts => P::Hearts,
+                H::Lasers => P::Lasers,
             };
             let mut seed = e.t ^ ((e.kind as u64) << 56);
             seed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);

@@ -154,10 +154,10 @@ void main() {
 #else
         o[j] = px16(vec3(y + 1.403 * cr, y - 0.714 * cr - 0.344 * cb, y + 1.773 * cb)).rgb;
 #endif
-#ifdef REACTIONS
-        o[j] = reaction_over(o[j], p + ivec2(j, 0));
-#endif
     }
+#ifdef REACTIONS
+    reaction_over(o, p);
+#endif
 
 #if defined(OUT_IMAGE)
     for (int j = 0; j < RUN; j++) imageStore(dst, p + ivec2(j, 0), vec4(o[j], 1.0));

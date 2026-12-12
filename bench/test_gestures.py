@@ -18,10 +18,11 @@ def hand(kind='thumbs_up', x=500):
     p[1:5, :2] = [[-60, 20], [-60, -20], [-60, -60], [-60, -100]]
     if kind == 'thumbs_down':
         p[1:5, 1] = [10, 50, 90, 130]
-    elif kind in ('peace', 'pointing', 'open', 'fist', 'heart'):
+    elif kind in ('peace', 'pointing', 'open', 'fist', 'heart', 'horns'):
         p[1:5, :2] = [[-60, 20], [-70, 0], [-40, 5], [-30, 20]]
-        if kind in ('peace', 'pointing', 'open'):
-            for m in ((5, 9) if kind == 'peace' else (5,) if kind == 'pointing' else (5, 9, 13, 17)):
+        fingers = {'peace': (5, 9), 'pointing': (5,), 'open': (5, 9, 13, 17), 'horns': (5, 17)}
+        if kind in fingers:
+            for m in fingers[kind]:
                 xx = p[m, 0]
                 p[m:m+4, :2] = [[xx, 0], [xx, -50], [xx, -85], [xx, -120]]
     if kind == 'heart':
@@ -80,10 +81,25 @@ def test_heart_and_near_misses():
     b.points[:, 0] = 1130-b.points[:, 0]
     assert g.heart(a.points, b.points)
     assert g.candidate([(1, a), (2, b)])[0][0] == 'hearts'
-    b.points[:, 0] += 50
+    for h in (a, b):
+        for i, m in enumerate((9, 13, 17), 1):
+            h.points[m+1:m+4] = h.points[6:9] - [0, 12*i, 0]
+    a.points[6, 1] = a.points[8, 1] - 6
+    b.points[:, 0] += 40
+    assert g.heart(a.points, b.points)
+    b.points[:, 0] += 10
     assert not g.heart(a.points, b.points)
     assert g.candidate([(1, a)]) is None
     assert not g.heart(hand().points, hand(x=900).points)
+
+
+def test_lasers_require_both_horns():
+    pair = [(1, hand('horns')), (2, hand('horns', 900))]
+    assert g.candidate(pair[:1]) is None
+    assert g.candidate(pair, [(600, 400, 200, 200)]) is None
+    trigger = g.Trigger(10)
+    events = [e for i in range(7) for e in trigger.observe(i*100_000_000, pair)]
+    assert [e.kind for e in events] == ['lasers']
 
 
 @pytest.mark.parametrize('rate', [5, 10, 15])

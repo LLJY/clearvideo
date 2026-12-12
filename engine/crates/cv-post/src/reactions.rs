@@ -30,6 +30,7 @@ pub enum ReactionKind {
     Balloons,
     Confetti,
     Hearts,
+    Lasers,
 }
 
 /// One effect's complete state; the caller advances source-time age, not the compositor's wall clock.
@@ -185,6 +186,15 @@ impl Reactions {
             let y1 = ((xy[1] + ry).ceil() as i32).clamp(0, 1079) as usize / TILE;
             for y in y0..=y1 {
                 for x in x0..=x1 {
+                    // A diagonal beam's bounding box can span most of the image. Reject tiles outside its strip.
+                    if size[1] > 512.0 && size[0] < 128.0 {
+                        let dx = (x * TILE + TILE / 2) as f32 - xy[0];
+                        let dy = (y * TILE + TILE / 2) as f32 - xy[1];
+                        let pad = (direction[0].abs() + direction[1].abs()) * (TILE / 2) as f32;
+                        if (dx * direction[0] + dy * direction[1]).abs() > size[0] * 0.5 + pad + 1.0 {
+                            continue;
+                        }
+                    }
                     let bin = SPRITES_END + (y * COLS + x) * BIN_WORDS;
                     let n = word(data, bin) as usize;
                     put(data, bin + 1 + n, count as u32);
@@ -200,91 +210,152 @@ impl Reactions {
             }
             let fade = smooth(t / 0.18) * smooth((REACTION_DURATION_S - t) / 0.65);
             let [ax, ay] = r.anchor_px;
+            let axis = [1.0, 0.0];
+            let rotation = |angle: f32| [angle.cos(), angle.sin()];
+            let side = if ax < 960.0 { -1.0 } else { 1.0 };
+            let pop = smooth(t / 0.32) * (1.0 + 0.09 * (1.0 - smooth((t - 0.32) / 0.18)));
             match r.kind {
                 ReactionKind::ThumbsUp | ReactionKind::ThumbsDown => {
-                    let e = smooth(t / 0.35);
-                    let size = 144.0 * (0.65 + 0.35 * e);
-                    let pos = [ax, ay - 42.0 - 110.0 * t];
-                    emit(
-                        [pos[0] + 3.0, pos[1] + 7.0],
-                        [size + 10.0; 2],
-                        [0.04, 0.06, 0.12],
-                        fade * 0.23,
-                        4,
-                        [1.0, 0.0],
-                    );
-                    emit(pos, [size; 2], [0.92, 0.96, 1.0], fade * 0.92, 4, [1.0, 0.0]);
-                    emit(
-                        pos,
-                        [size * 0.82; 2],
-                        [1.0; 3],
-                        fade,
-                        u32::from(r.kind == ReactionKind::ThumbsDown),
-                        [1.0, 0.0],
-                    );
+                    // The small trailing bubbles inflate first, then the main bubble settles beside the face.
+                    let x = (ax + side * 188.0).clamp(150.0, 1770.0);
+                    let y = (ay - 245.0).clamp(164.0, 750.0) - 28.0 * t;
+                    for (offset, size, delay) in [(132.0, 31.0, 0.0), (99.0, 60.0, 0.07)] {
+                        emit(
+                            [x - side * offset, y + offset],
+                            [size; 2],
+                            [1.0; 3],
+                            fade * smooth((t - delay) / 0.13),
+                            4,
+                            axis,
+                        );
+                    }
+                    let size = 252.0 * pop;
+                    emit([x, y], [size; 2], [1.0; 3], fade, 4, axis);
+                    emit([x, y], [size * 0.55; 2], [1.0; 3], fade, u32::from(r.kind == ReactionKind::ThumbsDown), axis);
                 }
-                ReactionKind::Balloons | ReactionKind::Hearts => {
-                    for i in 0..18 {
+                ReactionKind::Hearts => {
+                    for i in 0..24 {
                         let q = |c| random(r.seed, i, c);
-                        let size = 62.0 + 58.0 * q(2);
-                        let x = 80.0 + 1760.0 * q(0) + (q(3) - 0.5) * 70.0 * t;
-                        let y = 1210.0 + 220.0 * q(1) - (440.0 + 130.0 * q(4)) * t;
+                        let dt = t - i as f32 * 0.055;
+                        if dt <= 0.0 {
+                            continue;
+                        }
+                        let spread = 2.0 * q(0) - 1.0;
+                        let size = (48.0 + 131.0 * q(1)) * smooth(dt / 0.23);
+                        let x = ax + spread * (68.0 + 355.0 * dt) + 30.0 * (dt * 4.0 + q(2) * 6.0).sin();
+                        let y = ay - (270.0 + 225.0 * q(3)) * dt;
                         emit(
                             [x, y],
                             [size; 2],
                             [1.0; 3],
-                            fade,
-                            if r.kind == ReactionKind::Balloons { 2 } else { 3 },
-                            [1.0, 0.0],
+                            fade * smooth((1.65 - dt) / 0.48),
+                            3,
+                            rotation(spread * 0.34),
                         );
                     }
                 }
-                ReactionKind::Confetti | ReactionKind::Rain => {
+                ReactionKind::Balloons => {
+                    // Far to near: apparent size, parallax and velocity follow the same depth.
+                    for i in 0..18 {
+                        let q = |c| random(r.seed, i, c);
+                        let depth = i as f32 / 17.0;
+                        let width = 86.0 + 204.0 * depth * depth;
+                        let phase = t * (2.1 + q(3)) + q(1) * 6.0;
+                        let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+                        let x = 960.0 + side * (312.0 + 544.0 * q(0)) + phase.sin() * (24.0 + 54.0 * depth);
+                        let y = 1080.0 + 1.1 * width + 578.0 * q(2) - (585.0 + 408.0 * depth) * t;
+                        emit(
+                            [x, y],
+                            [width, 2.2 * width],
+                            COLORS[(i as usize + i as usize / 6) % 6],
+                            fade * (0.78 + 0.22 * depth),
+                            2,
+                            rotation(phase.cos() * 0.19),
+                        );
+                    }
+                }
+                ReactionKind::Confetti => {
                     for i in 0..64 {
                         let q = |c| random(r.seed, i, c);
-                        let x = 1920.0 * q(0) + (q(2) - 0.5) * 160.0 * t;
-                        let y = -180.0 - 900.0 * q(1) + (580.0 + 220.0 * q(3)) * t;
-                        if r.kind == ReactionKind::Rain {
-                            emit([x, y], [2.5, 28.0 + q(4) * 18.0], [0.48, 0.72, 1.0], fade * 0.65, 5, [0.98, 0.2]);
-                        } else {
-                            let a = (q(4) * 2.0 - 1.0) * 0.9;
-                            // Rational unit-circle parametrisation: deterministic rotation without trig.
-                            let d = 1.0 + a * a;
+                        let a = q(1) * 6.0 + t * (3.0 + q(2) * 6.0);
+                        let x = 1920.0 * q(0) + 72.0 * (t * 3.0 + q(1) * 6.0).sin();
+                        let y = -960.0 * q(3) + (590.0 + 270.0 * q(4)) * t;
+                        let tilt = a.cos().abs();
+                        emit(
+                            [x, y],
+                            [2.0 + 14.0 * tilt, 16.0 + 21.0 * q(5)],
+                            COLORS[i as usize % 6],
+                            fade * (0.6 + 0.4 * tilt),
+                            5,
+                            rotation(a),
+                        );
+                    }
+                }
+                ReactionKind::Rain => {
+                    let cx = ax.clamp(440.0, 1480.0);
+                    for i in 0..56 {
+                        let q = |c| random(r.seed, i, c);
+                        let y = 157.0 + (q(0) * 940.0 + t * (850.0 + 430.0 * q(1))) % 940.0;
+                        emit(
+                            [cx + 770.0 * (q(2) - 0.5), y],
+                            [3.0, 24.0 + 42.0 * q(3)],
+                            [0.67, 0.82, 1.0],
+                            fade * smooth((t - 0.16) / 0.38) * 0.8,
+                            5,
+                            [0.999, 0.045],
+                        );
+                    }
+                    for (dx, y, radius) in [
+                        (-310.0, 132.0, 98.0),
+                        (303.0, 128.0, 103.0),
+                        (-180.0, 107.0, 146.0),
+                        (170.0, 112.0, 139.0),
+                        (0.0, 87.0, 183.0),
+                    ] {
+                        emit(
+                            [cx + dx * pop, y],
+                            [2.3 * radius * pop, 1.6 * radius * pop],
+                            [0.37, 0.42, 0.51],
+                            fade,
+                            7,
+                            axis,
+                        );
+                    }
+                }
+                ReactionKind::Fireworks | ReactionKind::Lasers => {
+                    emit([960.0, 540.0], [1920.0, 1080.0], [0.025, 0.018, 0.09], fade * 0.65, 8, axis);
+                    if r.kind == ReactionKind::Lasers {
+                        for i in 0..14 {
+                            let sign = if i % 2 == 0 { -1.0 } else { 1.0 };
+                            let angle = sign * (0.18 + (i / 2) as f32 * 0.16 + 0.29 * (t * 3.0 + sign).sin());
+                            let dir = rotation(angle);
+                            let pos = [960.0 + sign * 245.0 + dir[1] * 630.0, 780.0 - dir[0] * 630.0];
+                            let color = if i % 4 < 2 { [1.0, 0.03, 0.12] } else { [1.0, 0.07, 0.48] };
+                            emit(pos, [74.0, 1260.0], color, fade * 0.32, 6, dir);
+                            emit(pos, [5.0, 1260.0], color, fade, 5, dir);
+                            emit(pos, [1.6, 1260.0], [1.0, 0.89, 0.84], fade, 5, dir);
+                        }
+                    } else {
+                        for i in 0..60 {
+                            let q = |c| random(r.seed, i, c);
+                            let burst = i / 20;
+                            let dt = t - burst as f32 * 0.44;
+                            if dt <= 0.0 {
+                                continue;
+                            }
+                            let [dx, dy] = rotation((i as f32 + q(0) * 0.52) * std::f32::consts::TAU / 20.0);
+                            let travel = (465.0 + 255.0 * q(1)) * dt / (1.0 + 0.95 * dt);
+                            let cx = [414.0, 1480.0, 860.0][burst as usize];
+                            let cy = [347.0, 425.0, 135.0][burst as usize];
                             emit(
-                                [x, y],
-                                [9.0, 18.0],
-                                COLORS[(i as usize + r.seed as usize % 6) % 6],
-                                fade,
-                                5,
-                                [(1.0 - a * a) / d, 2.0 * a / d],
+                                [cx + dx * travel, cy + dy * travel + 99.0 * dt * dt],
+                                [12.0, 146.0 / (1.0 + dt)],
+                                COLORS[burst as usize],
+                                fade * smooth((1.69 - dt) / 0.71),
+                                9,
+                                [dy, -dx],
                             );
                         }
-                    }
-                }
-                ReactionKind::Fireworks => {
-                    for i in 0..64 {
-                        let q = |c| random(r.seed, i, c);
-                        let burst = i / 16;
-                        let dt = t - burst as f32 * 0.16;
-                        if dt < 0.0 {
-                            continue;
-                        }
-                        let a = q(0) * 2.0 - 1.0;
-                        let d = 1.0 + a * a;
-                        let dx = (1.0 - a * a) / d * if i % 2 == 0 { 1.0 } else { -1.0 };
-                        let dy = 2.0 * a / d;
-                        let speed = 150.0 + 220.0 * q(1);
-                        let travel = speed * dt / (1.0 + 0.7 * dt);
-                        let center =
-                            [ax + (burst as f32 - 1.5) * 180.0, ay.min(660.0) - 220.0 - (burst % 2) as f32 * 150.0];
-                        emit(
-                            [center[0] + dx * travel, center[1] + dy * travel + 65.0 * dt * dt],
-                            [7.0, 15.0],
-                            COLORS[burst as usize % 6],
-                            fade * smooth((2.1 - dt) / 0.8),
-                            6,
-                            [dy, -dx],
-                        );
                     }
                 }
             }

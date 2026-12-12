@@ -168,10 +168,11 @@ fn reaction_frames_do_not_allocate() {
         ReactionKind::Balloons,
         ReactionKind::Confetti,
         ReactionKind::Hearts,
+        ReactionKind::Lasers,
     ];
     let mut frame = |i: usize| {
         let effects = [Reaction {
-            kind: kinds[i % 7],
+            kind: kinds[i % kinds.len()],
             anchor_px: [960.0 + i as f32, 740.0],
             age_s: 0.5 + (i % 12) as f32 * 0.1,
             seed: i as u32,

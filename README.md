@@ -87,10 +87,11 @@ gestures, the midpoint between the two palms is used instead.
 | Thumbs up, one hand | 👍 bubble rising from the hand |
 | Thumbs down, one hand | 👎 bubble |
 | Thumbs up, both hands | Fireworks |
-| Thumbs down, both hands | Rain |
+| Thumbs down, both hands | Storm cloud and rain |
 | Peace, one hand | Balloons |
 | Peace, both hands | Confetti |
-| Heart (both hands) | Hearts |
+| Heart (curve both hands, index tips together above the thumbs) | Floating hearts |
+| Rock on (index and pinky extended on both hands) | Laser beams |
 
 **Detection rate** offers **5 Hz (less power)**, **10 Hz** (default) and **15 Hz (most responsive)**.
 If Reactions is greyed out, its menu says why; Off is always available.

@@ -464,6 +464,7 @@ fn hands(w: &mut impl Write, h: &crate::pipeline::HandsScalars) -> io::Result<()
                     crate::hands::Gesture::ThumbsUp => "thumbs_up",
                     crate::hands::Gesture::ThumbsDown => "thumbs_down",
                     crate::hands::Gesture::Peace => "peace",
+                    crate::hands::Gesture::Horns => "horns",
                 }
             )?,
             None => w.write_all(b"null")?,

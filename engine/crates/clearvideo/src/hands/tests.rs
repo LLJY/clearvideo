@@ -13,10 +13,11 @@ fn hand(kind: &str, x: f64) -> Hand {
         for (v, y) in thumb.iter_mut().zip([10.0, 50.0, 90.0, 130.0]) {
             v[1] = y;
         }
-    } else if ["peace", "pointing", "open", "fist", "heart"].contains(&kind) {
+    } else if ["peace", "pointing", "open", "fist", "heart", "horns"].contains(&kind) {
         thumb = [[-60.0, 20.0], [-70.0, 0.0], [-40.0, 5.0], [-30.0, 20.0]];
         let fingers: &[usize] = match kind {
             "peace" => &[5, 9],
+            "horns" => &[5, 17],
             "pointing" => &[5],
             "open" => &[5, 9, 13, 17],
             _ => &[],
@@ -103,13 +104,39 @@ fn two_hands_and_heart_near_misses() {
     a.points[4] = [a.points[2][0] + 1.0, a.points[2][1] + 1.0, 0.0];
     assert!(!heart(&a.points, &b.points));
     a = hand("heart", 500.0);
+    for hand in [&mut a, &mut b] {
+        for (i, m) in [9, 13, 17].into_iter().enumerate() {
+            for j in 1..=3 {
+                hand.points[m + j] = hand.points[5 + j];
+                hand.points[m + j][1] -= 12.0 * (i + 1) as f64;
+            }
+        }
+    }
+    a.points[6][1] = a.points[8][1] - 6.0;
     for p in &mut b.points {
-        p[0] += 50.0;
+        p[0] += 40.0;
+    }
+    assert!(heart(&a.points, &b.points));
+    for p in &mut b.points {
+        p[0] += 10.0;
     }
     assert!(!heart(&a.points, &b.points));
     assert!(candidate(&[(1, &a)], &[]).is_none());
     assert!(!heart(&hand("thumbs_up", 500.0).points, &hand("thumbs_up", 900.0).points));
 }
+#[test]
+fn lasers_require_both_horns() {
+    let a = hand("horns", 500.0);
+    let b = hand("horns", 900.0);
+    let pair = [(1, &a), (2, &b)];
+    assert!(candidate(&pair[..1], &[]).is_none());
+    assert!(candidate(&pair, &[[600.0, 400.0, 200.0, 200.0]]).is_none());
+    let mut trigger = Trigger::new(10).unwrap();
+    let events: Vec<_> = (0..7).filter_map(|i| observe(&mut trigger, i * 100_000_000, &pair)).collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, ReactionKind::Lasers);
+}
+
 #[test]
 fn hold_and_cooldown_at_each_rate() {
     for rate in [5, 10, 15] {

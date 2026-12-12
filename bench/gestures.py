@@ -85,10 +85,13 @@ fingers curled, thumb tip-IP vertical displacement >=.2s, tip-MCP >=.6s
 vertically, and |dx| <=.5*|dy| (reject sideways/curled thumb). Peace: index
 and middle straight, ring/pinky curled, tips separated >=.35s and <=1.8s;
 thumb must not be straight. No rule for open palm, fist or pointing.
-Heart: TWO hands, middle/ring/pinky curled, thumb MCP-tip >=.35s and its IP
+Horns: index and pinky extended, tips >=.35s apart, middle/ring curled.
+Only a pair triggers lasers. The thumb may be tucked or extended.
+Heart: TWO hands. The outer fingers can follow the arch or tuck in.
+The inner outline requires thumb MCP-tip >=.35s and its IP
 joint cosine >=.75 (the MCP may bend to form the bottom V); index PIP is
->=.1s above its tip (bent lobe), tip >=.35s above thumb tip; paired index tips
-and thumb tips each <=.35*mean(s) apart, wrists >=.6*mean(s) apart and on
+>=.04s above its tip (bent lobe), tip >=.35s above thumb tip; paired index tips
+and thumb tips each <=.45*mean(s) apart, wrists >=.6*mean(s) apart and on
 opposite outer sides of the joined tips. Thus one-hand hearts cannot vote.
 Palm centre = mean(wrist, index/middle/ring/pinky MCP). Single-hand candidates
 are excluded iff that centre is inside a latest YuNet [x,y,w,h] face box
@@ -344,6 +347,8 @@ def gesture(points):
         dx, dy = p[4, :2]-p[2, :2]
         if abs(dy) >= .6*s and abs(dx) <= .5*abs(dy) and abs(p[4, 1]-p[3, 1]) >= .2*s:
             return 'thumbs_up' if dy < 0 else 'thumbs_down'
+    if extended[0] and curled[1] and curled[2] and extended[3] and np.linalg.norm(p[8, :2]-p[20, :2]) >= .35*s:
+        return 'horns'
     gap = np.linalg.norm(p[8, :2]-p[12, :2])
     if extended[0] and extended[1] and curled[2] and curled[3] and not thumb and .35*s <= gap <= 1.8*s:
         return 'peace'
@@ -351,18 +356,17 @@ def gesture(points):
 
 
 def heart_lobe(p):
-    _, curl, _ = finger_states(p)
     s = palm_size(p)
     thumb = (np.linalg.norm(p[4, :2]-p[2, :2]) >= .35*s and
              _cos(p[3, :2]-p[2, :2], p[4, :2]-p[3, :2]) >= .75)
-    return bool(all(curl[1:]) and thumb and p[8, 1]-p[6, 1] >= .1*s and p[4, 1]-p[8, 1] >= .35*s)
+    return bool(thumb and p[8, 1]-p[6, 1] >= .04*s and p[4, 1]-p[8, 1] >= .35*s)
 
 
 def heart(a, b):
     s = (palm_size(a)+palm_size(b))/2
     if s < 8 or not all(heart_lobe(p) for p in (a, b)):
         return False
-    if np.linalg.norm(a[8, :2]-b[8, :2]) > .35*s or np.linalg.norm(a[4, :2]-b[4, :2]) > .35*s:
+    if np.linalg.norm(a[8, :2]-b[8, :2]) > .45*s or np.linalg.norm(a[4, :2]-b[4, :2]) > .45*s:
         return False
     left, right = sorted((a, b), key=lambda p: p[0, 0])
     joined = (a[8, 0]+b[8, 0]+a[4, 0]+b[4, 0])/4
@@ -392,7 +396,7 @@ def candidate(hands, faces=()):
     if len(eligible) == 2:
         classes = [gesture(h.points) for _, h in eligible]
         kind = 'hearts' if heart(*(h.points for _, h in eligible)) else (
-            {'peace': 'confetti', 'thumbs_up': 'fireworks', 'thumbs_down': 'rain'}.get(classes[0])
+            {'peace': 'confetti', 'thumbs_up': 'fireworks', 'thumbs_down': 'rain', 'horns': 'lasers'}.get(classes[0])
             if classes[0] == classes[1] else None)
         anchor = np.mean([palm_center(h) for _, h in eligible], axis=0)
         if kind and not face_contains(anchor, faces):
@@ -400,7 +404,7 @@ def candidate(hands, faces=()):
     for ident, hand in eligible:
         cls = gesture(hand.points)
         anchor = palm_center(hand)
-        if cls and not face_contains(anchor, faces):
+        if cls and cls != 'horns' and not face_contains(anchor, faces):
             kind = {'peace': 'balloons', 'thumbs_up': 'thumbs_up', 'thumbs_down': 'thumbs_down'}[cls]
             return (kind, (ident,)), anchor
     return None
@@ -445,7 +449,7 @@ class Trigger:
             kind, ids = self.pending
             surviving = [observed[i] for i in ids if i in observed]
             expected = {'thumbs_up': 'thumbs_up', 'fireworks': 'thumbs_up', 'thumbs_down': 'thumbs_down',
-                        'rain': 'thumbs_down', 'balloons': 'peace', 'confetti': 'peace'}
+                        'rain': 'thumbs_down', 'balloons': 'peace', 'confetti': 'peace', 'lasers': 'horns'}
             changed = any(not heart_lobe(h.points) if kind == 'hearts' else gesture(h.points) != expected[kind]
                           for h in surviving)
             if changed:

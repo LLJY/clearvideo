@@ -195,6 +195,7 @@ pub enum Gesture {
     ThumbsUp,
     ThumbsDown,
     Peace,
+    Horns,
 }
 pub fn gesture(p: &Points) -> Option<Gesture> {
     let s = palm_size(p);
@@ -208,21 +209,23 @@ pub fn gesture(p: &Points) -> Option<Gesture> {
             return Some(if dy < 0.0 { Gesture::ThumbsUp } else { Gesture::ThumbsDown });
         }
     }
+    if e[0] && c[1] && c[2] && e[3] && distance(p[8], p[20]) >= 0.35 * s {
+        return Some(Gesture::Horns);
+    }
     let gap = distance(p[8], p[12]);
     (e[0] && e[1] && c[2] && c[3] && !thumb && gap >= 0.35 * s && gap <= 1.8 * s).then_some(Gesture::Peace)
 }
 pub fn heart_lobe(p: &Points) -> bool {
-    let (_, curl, _) = finger_states(p);
+    // The other fingers may follow the arch or tuck into the palm. Only the inner outline matters.
     let s = palm_size(p);
-    curl[1..].iter().all(|v| *v)
-        && distance(p[4], p[2]) >= 0.35 * s
+    distance(p[4], p[2]) >= 0.35 * s
         && cosine(sub(xy(p[3]), xy(p[2])), sub(xy(p[4]), xy(p[3]))) >= 0.75
-        && p[8][1] - p[6][1] >= 0.1 * s
+        && p[8][1] - p[6][1] >= 0.04 * s
         && p[4][1] - p[8][1] >= 0.35 * s
 }
 pub fn heart(a: &Points, b: &Points) -> bool {
     let s = (palm_size(a) + palm_size(b)) / 2.0;
-    if s < 8.0 || !heart_lobe(a) || !heart_lobe(b) || distance(a[8], b[8]) > 0.35 * s || distance(a[4], b[4]) > 0.35 * s
+    if s < 8.0 || !heart_lobe(a) || !heart_lobe(b) || distance(a[8], b[8]) > 0.45 * s || distance(a[4], b[4]) > 0.45 * s
     {
         return false;
     }
@@ -251,6 +254,7 @@ pub enum ReactionKind {
     Rain,
     Confetti,
     Hearts,
+    Lasers,
 }
 impl ReactionKind {
     pub fn name(self) -> &'static str {
@@ -262,6 +266,7 @@ impl ReactionKind {
             Self::Rain => "rain",
             Self::Confetti => "confetti",
             Self::Hearts => "hearts",
+            Self::Lasers => "lasers",
         }
     }
     fn expected(self) -> Option<Gesture> {
@@ -270,6 +275,7 @@ impl ReactionKind {
             Self::ThumbsDown | Self::Rain => Some(Gesture::ThumbsDown),
             Self::Balloons | Self::Confetti => Some(Gesture::Peace),
             Self::Hearts => None,
+            Self::Lasers => Some(Gesture::Horns),
         }
     }
 }
@@ -317,6 +323,7 @@ pub fn candidate(hands: &[Observation<'_>], faces: &[[f64; 4]]) -> Option<(HoldK
                 Gesture::ThumbsUp => ReactionKind::Fireworks,
                 Gesture::ThumbsDown => ReactionKind::Rain,
                 Gesture::Peace => ReactionKind::Confetti,
+                Gesture::Horns => ReactionKind::Lasers,
             })
         } else {
             None
@@ -332,6 +339,7 @@ pub fn candidate(hands: &[Observation<'_>], faces: &[[f64; 4]]) -> Option<(HoldK
                 Gesture::ThumbsUp => ReactionKind::ThumbsUp,
                 Gesture::ThumbsDown => ReactionKind::ThumbsDown,
                 Gesture::Peace => ReactionKind::Balloons,
+                Gesture::Horns => continue,
             };
             return Some((HoldKey { kind, ids: [id, 0], count: 1 }, anchor));
         }

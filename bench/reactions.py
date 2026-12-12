@@ -8,14 +8,13 @@ particle order, is back-to-front. Geometry is CPU-side in both implementations;
 64px tile binning is only an optimization and does not change the blend order.
 
 Sprites carry centre, size, sRGB color, opacity, unit rotation and primitive ID.
-IDs 0..3 bilinearly sample the CVRA premultiplied sRGB atlas (thumbs up/down,
-balloon, heart). Pixel centres are +0.5. Rotate pixel-centre minus sprite-centre
+IDs 0, 1, 3 bilinearly sample the CVRA premultiplied sRGB atlas (thumbs up/down,
+heart). Pixel centres are +0.5. Rotate pixel-centre minus sprite-centre
 by the inverse rotation; outside half-size contributes nothing. Map local to
 atlas cell coordinates (local/size+.5)*128-.5; four texels clamped to that cell,
 interpolate horizontally then vertically (explicit fp32, no hardware sampler).
-4 is a bubble with coverage clip((1-length(local/halfsize))*min(halfsize),0,1).
-5 is a rectangle with coverage clip(min(halfsize-abs(local)),0,1).
-6 is a spark with coverage max(1-dot(local/halfsize,local/halfsize),0)^2.
+Thumb glyphs supply a white silhouette. ID 2 shades a tapered balloon in camera space.
+4 glass bubble, 5 rectangle, 6 glow, 7 cloud lobe, 8 vignette, 9 firework trail.
 Procedural alpha = coverage*opacity; premultiplied RGB = color*alpha.
 For glyphs, multiply premultiplied RGBA by opacity. Over in sRGB:
     out = layer.rgb + base*(1-layer.a)
@@ -41,7 +40,7 @@ W, H = 1920, 1080
 F = np.float32
 COLORS = np.array([[1, .23, .37], [1, .72, .12], [.24, .78, 1],
                    [.66, .35, 1], [.24, 1, .60], [1, .46, .84]], np.float32)
-KINDS = ("thumbs_up", "thumbs_down", "fireworks", "rain", "balloons", "confetti", "hearts")
+KINDS = ("thumbs_up", "thumbs_down", "fireworks", "rain", "balloons", "confetti", "hearts", "lasers")
 
 
 def random(seed, i, channel):
@@ -81,47 +80,75 @@ def sprites(effects):
         if not 0 <= t < F(2.5):
             continue
         fade = smooth(t / F(.18)) * smooth((F(2.5) - t) / F(.65))
-        if kind in ("thumbs_up", "thumbs_down"):
-            size = F(144) * (F(.65) + F(.35) * smooth(t / F(.35)))
-            pos = np.array([ax, ay - F(42) - F(110) * t], np.float32)
-            emit(pos + np.array([3, 7], np.float32), [size + F(10)] * 2, [.04, .06, .12], fade * F(.23), 4)
-            emit(pos, [size] * 2, [.92, .96, 1], fade * F(.92), 4)
-            emit(pos, [size * F(.82)] * 2, [1] * 3, fade, int(kind == "thumbs_down"))
-        elif kind in ("balloons", "hearts"):
-            for i in range(18):
-                q = lambda c: random(seed, i, c)
-                size = F(62) + F(58) * q(2)
-                x = F(80) + F(1760) * q(0) + (q(3) - F(.5)) * F(70) * t
-                y = F(1210) + F(220) * q(1) - (F(440) + F(130) * q(4)) * t
-                emit([x, y], [size] * 2, [1] * 3, fade, 2 if kind == "balloons" else 3)
-        elif kind in ("confetti", "rain"):
-            for i in range(64):
-                q = lambda c: random(seed, i, c)
-                x = F(1920) * q(0) + (q(2) - F(.5)) * F(160) * t
-                y = -F(180) - F(900) * q(1) + (F(580) + F(220) * q(3)) * t
-                if kind == "rain":
-                    emit([x, y], [2.5, F(28) + q(4) * F(18)], [.48, .72, 1], fade * F(.65), 5, [.98, .2])
-                else:
-                    a = (q(4) * F(2) - F(1)) * F(.9)
-                    d = F(1) + a * a
-                    emit([x, y], [9, 18], COLORS[(i + seed % 6) % 6], fade, 5,
-                         [(F(1) - a * a) / d, F(2) * a / d])
-        else:
-            for i in range(64):
-                q = lambda c: random(seed, i, c)
-                burst = i // 16
-                dt = t - F(burst) * F(.16)
-                if dt < 0:
+        pop = smooth(t/.32) * (1 + .09 * (1-smooth((t-.32)/.18)))
+        def rotation(a):
+            return [np.cos(a), np.sin(a)]
+        def q(c):
+            return random(seed, i, c)
+        if kind in ('thumbs_up', 'thumbs_down'):
+            side = -1 if ax < 960 else 1
+            x = np.clip(ax + side*188, 150, 1770)
+            y = np.clip(ay - 245, 164, 750) - 28*t
+            for offset, size, delay in [(132,31,0), (99,60,.07)]:
+                emit([x-side*offset, y+offset], [size]*2, [1]*3, fade*smooth((t-delay)/.13), 4)
+            size = 252*pop
+            emit([x,y], [size]*2, [1]*3, fade, 4)
+            emit([x,y], [size*.55]*2, [1]*3, fade, int(kind == 'thumbs_down'))
+        elif kind == 'hearts':
+            for i in range(24):
+                dt = t - F(i)*F(.055)
+                if dt <= 0:
                     continue
-                a = q(0) * F(2) - F(1)
-                d = F(1) + a * a
-                dx = (F(1) - a * a) / d * F(1 if i % 2 == 0 else -1)
-                dy = F(2) * a / d
-                travel = (F(150) + F(220) * q(1)) * dt / (F(1) + F(.7) * dt)
-                cx = ax + (F(burst) - F(1.5)) * F(180)
-                cy = min(ay, F(660)) - F(220) - F(burst % 2) * F(150)
-                emit([cx + dx * travel, cy + dy * travel + F(65) * dt * dt], [7, 15], COLORS[burst % 6],
-                     fade * smooth((F(2.1) - dt) / F(.8)), 6, [dy, -dx])
+                spread = 2*q(0)-1
+                size = (48+131*q(1))*smooth(dt/.23)
+                x = ax + spread*(68+355*dt) + 30*np.sin(dt*4+q(2)*6)
+                y = ay - (270+225*q(3))*dt
+                emit([x,y], [size]*2, [1]*3, fade*smooth((1.65-dt)/.48), 3, rotation(spread*.34))
+        elif kind == 'balloons':
+            for i in range(18):
+                depth = F(i)/17
+                width = 86+204*depth*depth
+                phase = t*(2.1+q(3))+q(1)*6
+                x = 960 + (-1 if i%2 == 0 else 1)*(312+544*q(0)) + np.sin(phase)*(24+54*depth)
+                y = 1080+1.1*width+578*q(2)-(585+408*depth)*t
+                emit([x,y], [width,2.2*width], COLORS[(i+i//6)%6], fade*(.78+.22*depth), 2, rotation(np.cos(phase)*.19))
+        elif kind == 'confetti':
+            for i in range(64):
+                a = q(1)*6 + t*(3+q(2)*6)
+                x = 1920*q(0) + 72*np.sin(t*3+q(1)*6)
+                y = -960*q(3) + (590+270*q(4))*t
+                tilt = abs(np.cos(a))
+                emit([x,y], [2+14*tilt, 16+21*q(5)], COLORS[i%6], fade*(.6+.4*tilt), 5, rotation(a))
+        elif kind == 'rain':
+            cx = np.clip(ax, 440, 1480)
+            for i in range(56):
+                y = 157+(q(0)*940+t*(850+430*q(1)))%940
+                emit([cx+770*(q(2)-.5), y], [3,24+42*q(3)], [.67,.82,1], fade*smooth((t-.16)/.38)*.8, 5, [.999,.045])
+            for dx,y,radius in [(-310,132,98),(303,128,103),(-180,107,146),(170,112,139),(0,87,183)]:
+                emit([cx+dx*pop,y], [2.3*radius*pop,1.6*radius*pop], [.37,.42,.51], fade, 7)
+        else:
+            emit([960,540], [1920,1080], [.025,.018,.09], fade*.65, 8)
+            if kind == 'lasers':
+                for i in range(14):
+                    sign = -1 if i%2 == 0 else 1
+                    angle = sign*(.18+F(i//2)*.16+.29*np.sin(t*3+sign))
+                    direction = rotation(angle)
+                    pos = [960+sign*245+direction[1]*630,780-direction[0]*630]
+                    color = [1,.03,.12] if i%4 < 2 else [1,.07,.48]
+                    emit(pos, [74,1260], color, fade*.32, 6, direction)
+                    emit(pos, [5,1260], color, fade, 5, direction)
+                    emit(pos, [1.6,1260], [1,.89,.84], fade, 5, direction)
+            else:
+                for i in range(60):
+                    burst = i//20
+                    dt = t-F(burst)*.44
+                    if dt <= 0:
+                        continue
+                    dx,dy = rotation((F(i)+q(0)*.52)*F(2*np.pi)/20)
+                    travel = (465+255*q(1))*dt/(1+.95*dt)
+                    cx,cy = [(414,347),(1480,425),(860,135)][burst]
+                    emit([cx+dx*travel,cy+dy*travel+99*dt*dt], [12,146/(1+dt)], COLORS[burst],
+                         fade*smooth((1.69-dt)/.71), 9, [dy,-dx])
     return result
 
 
@@ -163,7 +190,32 @@ def composite(base, effects, atlas):
         u = x * direction[0] + y * direction[1]
         v = -x * direction[1] + y * direction[0]
         inside = (abs(u) <= size[0] * F(.5)) & (abs(v) <= size[1] * F(.5))
-        if kind < 4:
+        if kind == 2:
+            width = size[0]
+            px, py = u/width, v/width
+            dy = np.maximum(py-.08, 0)
+            bend = dy*(.26-.61*dy+.38*dy*dy-direction[1]*dy)
+            thread = np.clip(1.25-abs(px-bend)*width, 0, 1)*(1-smooth((dy-.76)/.26))
+            knot = np.clip((.012+.54*dy-abs(px))*width+.5, 0, 1)*np.clip((.067-dy)*width, 0, 1)
+            alpha = thread*.74*(1-knot)
+            tail = alpha[..., None]+knot[..., None]*color*.64
+            ny = (py+.50)/.58
+            nx = px/(.465-.083*ny)
+            z2 = 1-nx*nx-ny*ny
+            z = np.sqrt(np.maximum(0, z2))
+            a = nx*direction[0]-ny*direction[1]
+            b = nx*direction[1]+ny*direction[0]
+            key = np.maximum(0, .68*z-.42*a-.60*b)
+            rim = (1-z)**2
+            gloss = .77*np.maximum(0, 1-((a+.43+.42*(b+.49))*7)**2-((b+.49)*3.8)**2)
+            gloss += .32*smooth((a-.77)/.19)*(1-b*b)
+            skin = color*(.43+.51*key+.17*z+.23*rim)[..., None]+(.14*rim+.13*key*key)[..., None]
+            lit = np.minimum(skin, 1)*(1-gloss[..., None])+gloss[..., None]
+            body = np.clip(z2*width*.23, 0, 1)*(.83+.15*z)
+            layer = np.empty((*body.shape, 4), np.float32)
+            layer[..., :3] = np.where((dy>0)[..., None], tail, lit*body[..., None])*opacity
+            layer[..., 3] = np.where(dy>0, alpha+knot, body)*opacity
+        elif kind < 4:
             sx = (u / size[0] + F(.5)) * F(128) - F(.5)
             sy = (v / size[1] + F(.5)) * F(128) - F(.5)
             ix, iy = np.floor(sx).astype(int), np.floor(sy).astype(int)
@@ -176,10 +228,26 @@ def composite(base, effects, atlas):
             top = a + fx * (b - a)
             bottom = c + fx * (d - c)
             layer = (top + fy * (bottom - top)) * opacity
+            if kind < 2:
+                layer[..., :3] = layer[..., 3:]
         else:
-            if kind == 4:
+            if kind in (4, 7, 8, 9):
                 qx, qy = u / (size[0] * F(.5)), v / (size[1] * F(.5))
-                coverage = np.clip((F(1) - np.sqrt(qx * qx + qy * qy)) * min(size * F(.5)), 0, 1)
+                r = np.sqrt(qx*qx + qy*qy)
+                if kind == 4:
+                    rim = smooth((r-.86)/.14)
+                    glint = np.maximum(0, 1-np.sqrt(((qx+.32)*2.1)**2 + ((qy+.70)*7)**2))
+                    base_color = np.array([.18,.21,.27], np.float32)
+                    color = base_color + (1-base_color)*(.47*rim+.45*glint)[..., None]
+                    coverage = np.clip((1-r)*size[0]*.5, 0, 1)*(.63+.28*rim)
+                elif kind == 7:
+                    coverage = 1-smooth((r-.77)/.23)
+                    color = color + (.12-.18*qy-.12*r)[..., None]
+                elif kind == 8:
+                    coverage = .27+.73*smooth((r-.12)/.79)
+                else:
+                    coverage = (1-abs(qx))*(1-abs(qy))
+                    color = color + (1-color)*(coverage**2)[..., None]
             elif kind == 6:
                 qx, qy = u / (size[0] * F(.5)), v / (size[1] * F(.5))
                 coverage = np.maximum(F(1) - (qx * qx + qy * qy), F(0))

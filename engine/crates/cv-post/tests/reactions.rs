@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-const KINDS: [(ReactionKind, &str); 7] = [
+const KINDS: [(ReactionKind, &str); 8] = [
     (ReactionKind::ThumbsUp, "thumbs_up"),
     (ReactionKind::ThumbsDown, "thumbs_down"),
     (ReactionKind::Fireworks, "fireworks"),
@@ -20,6 +20,7 @@ const KINDS: [(ReactionKind, &str); 7] = [
     (ReactionKind::Balloons, "balloons"),
     (ReactionKind::Confetti, "confetti"),
     (ReactionKind::Hearts, "hearts"),
+    (ReactionKind::Lasers, "lasers"),
 ];
 
 struct Scratch(PathBuf);
