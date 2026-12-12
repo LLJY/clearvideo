@@ -26,7 +26,7 @@ about 6 % of one CPU core. Everything stays on your machine.
 ## Install
 
 ```sh
-sudo pacman -U https://github.com/LLJY/clearvideo/releases/download/v1.0.0/clearvideo-1.0.0-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/LLJY/clearvideo/releases/download/v1.1.0/clearvideo-1.1.0-1-x86_64.pkg.tar.zst
 sudo clearvideo-setup-camera               # the virtual camera, once
 systemctl --user enable --now clearvideo
 ```
@@ -168,6 +168,7 @@ Framework Laptop 13, Ryzen AI 9 HX 370, live call, background off:
 | Processing time per frame (median) | 17.9 ms |
 | Webcam-to-app latency (median) | 42 ms |
 | Background blur | +5–6 ms per frame at Full quality, +2–3 ms at Light |
+| Reactions | no measurable cost with no hand in view; about +0.6 ms per frame (median) while a hand is up, at 10 Hz |
 | CPU while streaming | about 6 % of one core |
 | Idle | 0 % CPU, about 150 MB RAM |
 | Face brightness in a lights-off room (0–255) | 99, vs 31 from the bare webcam |

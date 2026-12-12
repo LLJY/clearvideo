@@ -29,7 +29,7 @@ Longpipe person matting (https://github.com/sb2702/longpipe, weights https://hug
 MIT License, Copyright (c) 2026 Sam Bhattacharyya
   - npu/ runs an integer version of its medium landscape network (medium_matting_landscape.onnx, weights release
     v0.0.5) for background blur and replacement. The NPU calibration (clearvideo-npu-calibration.tar.gz, release
-    v1.0.0; longpipe_q.npz) and the package's NPU build hold its weights quantized, derived from that model;
+    v1.1.0; longpipe_q.npz) and the package's NPU build hold its weights quantized, derived from that model;
     npu/longpipe.py and bench/seg_eval.py read the ONNX model.
     Its weights licence (https://github.com/sb2702/longpipe/blob/main/WEIGHTS_LICENSE) is reproduced below.
 

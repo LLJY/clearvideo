@@ -137,13 +137,15 @@ for cmd in g++ sha256sum curl tar; do
     command -v "$cmd" &>/dev/null || { echo "Missing build command: $cmd" >&2; exit 1; }
 done
 
-# The integer calibration (`npu/oracle.py calibrate`, `npu/longpipe.py calibrate`, written to $WORK/<net>_q.npz) needs
-# recorded takes. Without a local one, use the published calibration: the same files this project's NPU builds use,
-# with NOTICE.txt and the licence texts of the three source models.
-CALIB_URL=https://github.com/LLJY/clearvideo/releases/download/v1.0.0/clearvideo-npu-calibration.tar.gz
-CALIB_SHA256=4d7f5a49db65884778b1d3fa9b1f9c614c0b549f14ecbcb9a10169dd8ff3e15a
+# The integer calibration (`npu/oracle.py calibrate`, `npu/longpipe.py calibrate`, `npu/hands.py calibrate`, written to
+# $WORK/<net>_q.npz) needs recorded takes. Without a local one, use the published calibration: the same files this
+# project's NPU builds use, with NOTICE.txt and the licence texts of the source models.
+CALIB_URL=https://github.com/LLJY/clearvideo/releases/download/v1.1.0/clearvideo-npu-calibration.tar.gz
+CALIB_SHA256=8648dd8256e6f5289ab084f2cc7530f0942bbe50da3566aad6ad9ce5b9d781be
 calib_missing=()
-for f in resnet18_q.npz yunet640x640_q.npz longpipe_q.npz; do [[ -f "$WORK/$f" ]] || calib_missing+=("$f"); done
+for f in resnet18_q.npz yunet640x640_q.npz longpipe_q.npz hands_palm_q.npz hands_landmark_q.npz; do
+    [[ -f "$WORK/$f" ]] || calib_missing+=("$f")
+done
 if (( ${#calib_missing[@]} )); then
     echo "Fetching the published NPU calibration ($CALIB_URL) for ${calib_missing[*]}"
     mkdir -p "$WORK"
@@ -153,9 +155,6 @@ if (( ${#calib_missing[@]} )); then
     tar -xzf "$calib_tmp" -C "$WORK" "${calib_missing[@]}"
     rm -f "$calib_tmp"
 fi
-for f in hands_palm_q.npz hands_landmark_q.npz; do
-    [[ -f "$WORK/$f" ]] || { echo "Missing $WORK/$f; run npu/hands.py calibrate on the local hand calibration set." >&2; exit 1; }
-done
 [[ -e /dev/accel/accel0 ]] || echo "warning: no NPU device node (/dev/accel/accel0); building anyway" >&2
 
 mkdir -p "$WORK" "$PARENT"
