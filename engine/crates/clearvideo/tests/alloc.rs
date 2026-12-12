@@ -8,7 +8,7 @@
 
 use clearvideo::clip;
 use clearvideo::face::FACE_EVERY;
-use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Segmentation, SegmentationTiming};
+use clearvideo::look::{BackgroundMode, CVBG_H, CVBG_W, Look, Reactions, Segmentation, SegmentationTiming};
 use clearvideo::offline::Offline;
 use clearvideo::state::BackgroundState;
 use clearvideo::stats::{FrameRecord, Recorder};
@@ -30,6 +30,7 @@ thread_local! {
 static FACE_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 /// Allocations on the segmentation thread (`cv-seg`), which runs the segmentation calls.
 static SEG_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+static HAND_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -48,6 +49,8 @@ fn count() {
         FACE_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     } else if name.starts_with(b"cv-seg\0") {
         SEG_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    } else if name.starts_with(b"cv-hands\0") {
+        HAND_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -304,6 +307,58 @@ fn multi_face_frames_do_not_allocate() {
     std::fs::remove_file(&stats_path).unwrap();
     assert_eq!(stats.lines().count(), total, "a stats line per frame");
     println!("longest stats line {} bytes", stats.lines().map(str::len).max().unwrap());
+}
+
+/// Real gestures cover both sampled and unsampled frames while an effect is active, including palm reacquisition.
+#[test]
+fn reactions_frames_do_not_allocate() {
+    let _serial = one_at_a_time();
+    let path =
+        PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".local/share/clearvideo/clips/gestures.mjpeg");
+    let data = std::fs::read(path).expect("gesture take");
+    let packets = split_mjpeg(&data).unwrap();
+    let gpu = Gpu::new().unwrap();
+    let mut off = Offline::new(&gpu, true).unwrap();
+    off.pipeline_mut().set_look(&Look { reactions: Reactions::On, ..Look::default() });
+    off.pipeline_mut().settle();
+    assert_eq!(off.pipeline_mut().reactions_state(), BackgroundState::Available);
+    let mut json = Vec::with_capacity(16384);
+    let mut totals = [0usize; 4];
+    let mut allocations = [0u64; 3];
+    for (i, jpeg) in packets.iter().enumerate() {
+        json.clear();
+        let before = [
+            ALLOCATIONS.with(Cell::get),
+            FACE_ALLOCATIONS.load(Ordering::Relaxed),
+            HAND_ALLOCATIONS.load(Ordering::Relaxed),
+        ];
+        off.frame(&gpu, i, jpeg, &mut sink(), &mut json).unwrap();
+        let after = [
+            ALLOCATIONS.with(Cell::get),
+            FACE_ALLOCATIONS.load(Ordering::Relaxed),
+            HAND_ALLOCATIONS.load(Ordering::Relaxed),
+        ];
+        if i < 3 {
+            continue;
+        }
+        for j in 0..3 {
+            allocations[j] += after[j] - before[j];
+        }
+        let h = off.pipeline().scalars().unwrap().hands.unwrap();
+        totals[usize::from(h.sampled)] += 1;
+        if h.active > 0 {
+            totals[2 + usize::from(h.sampled)] += 1;
+        }
+    }
+    println!(
+        "reactions allocations main/face/hands {allocations:?}; unsampled/sampled/active-unsampled/active-sampled {totals:?}"
+    );
+    assert_eq!(allocations, [0; 3]);
+    assert!(totals.iter().all(|&n| n > 0), "must cover each hand/effect path");
+    off.pipeline_mut().set_look(&Look::default());
+    assert_eq!(off.pipeline_mut().reactions_state(), BackgroundState::Available);
+    off.frame(&gpu, packets.len(), packets[0], &mut sink(), &mut sink()).unwrap();
+    assert!(off.pipeline().scalars().unwrap().hands.is_none());
 }
 
 /// Runs `n` frames of the concatenated `takes` from `*index`.

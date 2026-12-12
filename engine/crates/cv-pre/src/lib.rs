@@ -19,7 +19,7 @@ mod shaders {
 
 pub use calib::{BandResult, Calib, D_BINS, DY_BINS, HIST_BYTES, HIST_E, HIST_RANGE, MIN_FLAT, band_results};
 pub use chain::{PreA, PreChain, PreOut, SegWork};
-pub use hands::{HAND_INPUT_BYTES, HandCoeffs, HandCrop, HandInput, PALM_INPUT_BYTES, palm_coeffs};
+pub use hands::{HAND_INPUT_BYTES, HandCoeffs, HandCrop, HandInput, HandWork, PALM_INPUT_BYTES, palm_coeffs};
 pub use stages::{
     Analysis224, BandStats, Deblock, DenoiseParams, FACE_BYTES, FACE_H, FACE_W, FLOW_GATE_K, FLOW_GATE_SCALE, FaceLuma,
     Flow, FlowGate, FlowPyramid, FlowWarp, MctfClean, RGB224_BYTES, SEG_H, SEG_INPUT_BYTES, SEG_W, ScenePercentile,

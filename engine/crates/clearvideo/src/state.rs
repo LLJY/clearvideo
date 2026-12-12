@@ -119,6 +119,11 @@ impl StateFile {
         runtime_path("background")
     }
 
+    /// `$XDG_RUNTIME_DIR/clearvideo/reactions` (None without `XDG_RUNTIME_DIR`).
+    pub fn reactions_path() -> Option<PathBuf> {
+        runtime_path("reactions")
+    }
+
     pub fn new(path: Option<PathBuf>) -> StateFile {
         StateFile { path, last: None }
     }
@@ -263,33 +268,35 @@ mod tests {
     }
 
     #[test]
-    fn the_background_file_has_its_three_lines_and_is_written_on_change_only() {
-        let d = dir("background");
-        let path = d.join("background");
-        let mut s = StateFile::new(Some(path.clone()));
-        for (state, line) in [
-            (BackgroundState::Available, "available\n"),
-            (
-                BackgroundState::Error("NPU segmentation open failed:\nbusy"),
-                "error NPU segmentation open failed: busy\n",
-            ),
-            (BackgroundState::Available, "available\n"),
-            (
-                BackgroundState::Unavailable("the NPU build has no seg/longpipe.xclbin"),
-                "unavailable the NPU build has no seg/longpipe.xclbin\n",
-            ),
-        ] {
-            s.set(state);
-            assert_eq!(read(&path), line);
-            let inode = fs::metadata(&path).unwrap().ino();
-            s.set(state);
-            assert_eq!(fs::metadata(&path).unwrap().ino(), inode, "{state:?} rewritten");
+    fn capability_files_have_three_lines_and_are_written_on_change_only() {
+        for name in ["background", "reactions"] {
+            let d = dir(name);
+            let path = d.join(name);
+            let mut s = StateFile::new(Some(path.clone()));
+            for (state, line) in [
+                (BackgroundState::Available, "available\n"),
+                (
+                    BackgroundState::Error("NPU segmentation open failed:\nbusy"),
+                    "error NPU segmentation open failed: busy\n",
+                ),
+                (BackgroundState::Available, "available\n"),
+                (
+                    BackgroundState::Unavailable("the NPU build has no seg/longpipe.xclbin"),
+                    "unavailable the NPU build has no seg/longpipe.xclbin\n",
+                ),
+            ] {
+                s.set(state);
+                assert_eq!(read(&path), line);
+                let inode = fs::metadata(&path).unwrap().ino();
+                s.set(state);
+                assert_eq!(fs::metadata(&path).unwrap().ino(), inode, "{state:?} rewritten");
+            }
+            // A message that only shares a prefix with the last line is a change.
+            s.set(BackgroundState::Unavailable("the NPU build"));
+            assert_eq!(read(&path), "unavailable the NPU build\n");
+            s.remove();
+            assert!(!path.exists());
+            fs::remove_dir_all(d).unwrap();
         }
-        // A message that only shares a prefix with the last line is a change.
-        s.set(BackgroundState::Unavailable("the NPU build"));
-        assert_eq!(read(&path), "unavailable the NPU build\n");
-        s.remove();
-        assert!(!path.exists());
-        fs::remove_dir_all(d).unwrap();
     }
 }

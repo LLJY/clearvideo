@@ -16,9 +16,18 @@ pub fn palm_coeffs(width: u32, height: u32) -> HandCoeffs {
     [[q(s), 0, q((f64::from(width) - 192.0 * s) / 2.0)], [0, q(s), q((f64::from(height) - 192.0 * s) / 2.0)]]
 }
 
+#[derive(Clone, Copy)]
 pub struct HandCrop<'a> {
     pub coeffs: HandCoeffs,
     pub out: &'a Buffer,
+}
+
+/// Optional sampled-frame work recorded beside the other NPU inputs.
+#[derive(Clone, Copy)]
+pub struct HandWork<'a> {
+    pub pass: &'a HandInput,
+    pub palm: Option<&'a Buffer>,
+    pub crops: &'a [HandCrop<'a>],
 }
 
 pub struct HandInput {
