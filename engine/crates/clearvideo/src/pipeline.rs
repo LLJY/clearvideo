@@ -259,8 +259,10 @@ impl Pipeline {
             }
             e.reactions_on = look.reactions == Reactions::On;
             e.reactions_rate = look.reactions_rate.hz();
-            if let Some(hands) = &e.hands {
-                hands.want(e.reactions_on);
+            if !e.reactions_on
+                && let Some(hands) = &e.hands
+            {
+                hands.want(false);
             }
         }
     }

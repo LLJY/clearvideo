@@ -359,6 +359,50 @@ mod tests {
     use super::*;
     use crate::hands::{Reaction, ReactionKind};
 
+    #[test]
+    fn look_reload_does_not_open_hands_outside_a_session() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let data = std::fs::read(home.join(".cache/clearvideo/golden/20261206-143831/20261206-143831.mjpeg")).unwrap();
+        let packets = cv_gpu::split_mjpeg(&data).unwrap();
+        let gpu = Gpu::new().unwrap();
+        let mut pipe = Pipeline::new(&gpu, true).unwrap();
+        let look = Look { reactions: Reactions::On, ..Look::default() };
+        pipe.set_look(&look);
+        {
+            let worker = pipe.enhance.as_ref().unwrap().hands.as_ref().expect("staged hands and atlas");
+            let state = worker.shared.state.lock().unwrap();
+            assert!(!state.want && !state.ready, "startup look must leave the hands context closed");
+            assert_eq!(state.attempts, 0, "startup look must not attempt an open");
+        }
+        let mut rgb = cv_gpu::Rgb8Out::new(&gpu, WIDTH, HEIGHT).unwrap();
+        pipe.process(&gpu, packets[0], 0, PackOut::Rgb8(&mut rgb)).unwrap();
+        let attempts = {
+            let worker = pipe.enhance.as_ref().unwrap().hands.as_ref().unwrap();
+            let state = worker.shared.state.lock().unwrap();
+            assert!(state.want, "the first frame must request hands activation");
+            let (state, wait) = worker.shared.changed.wait_timeout_while(state, JOIN_TIMEOUT, |s| !s.ready).unwrap();
+            assert!(!wait.timed_out(), "first-frame activation must open hands");
+            assert!(state.attempts > 0);
+            state.attempts
+        };
+        pipe.end_session();
+        pipe.set_look(&look);
+        {
+            let worker = pipe.enhance.as_ref().unwrap().hands.as_ref().unwrap();
+            let state = worker.shared.state.lock().unwrap();
+            assert!(!state.want, "idle SIGHUP must not reactivate hands");
+            let (state, _) =
+                worker.shared.changed.wait_timeout_while(state, Duration::from_secs(1), |s| s.ready).unwrap();
+            assert!(!state.ready && !state.want, "the ended session must leave hands closed");
+            assert_eq!(state.attempts, attempts, "idle SIGHUP must not reopen hands");
+        }
+        pipe.set_look(&look);
+        let worker = pipe.enhance.as_ref().unwrap().hands.as_ref().unwrap();
+        let state = worker.shared.state.lock().unwrap();
+        assert!(!state.want && !state.ready, "further idle reloads must keep hands closed");
+        assert_eq!(state.attempts, attempts);
+    }
+
     /// Run under quiet.sh and the hardware lock: bounded unpaced offline replays at every supported rate.
     #[test]
     #[ignore = "serial hardware timing gate"]
