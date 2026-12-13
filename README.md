@@ -4,6 +4,10 @@
 blockiness, corrects colour, and can blur or replace your background. It shows up as a camera called **ClearVideo**
 in Zoom, Google Meet, Teams, Discord, OBS, Firefox and Chrome.
 
+| Webcam only | ClearVideo on |
+|:---:|:---:|
+| [![Face in shadow against a bright wall](screenshots/chain_off.jpg)](screenshots/chain_off.jpg) | [![ClearVideo brightens the face and tones down the wall](screenshots/chain_on.jpg)](screenshots/chain_on.jpg) |
+
 The neural networks run on the Ryzen AI NPU and the image processing runs on the Radeon iGPU, so a 1080p30 call uses
 about 6 % of one CPU core. Everything stays on your machine.
 
@@ -11,6 +15,7 @@ about 6 % of one CPU core. Everything stays on your machine.
 - **Noise reduction:** removes dark-room grain without leaving ghost trails when you move.
 - **Colour:** a portrait-retouching model (SVDLUT) adjusts tone and colour every frame.
 - **Background:** blur your room, or replace it with a picture.
+- **[macOS-style reactions](#macos-style-reactions):** trigger animated effects with hand gestures.
 - **Tray app:** change all of it live.
 - **Off when unused:** the webcam (and its LED) is on only while an app is using ClearVideo.
 
@@ -61,6 +66,10 @@ while you are on a call:
 
 ### Background
 
+<p align="center">
+  <a href="screenshots/bg_blur.jpg"><img src="screenshots/bg_blur.jpg" width="640" alt="Background blur keeps the person in focus and softens the room behind them"></a>
+</p>
+
 | Menu | Choices (default in bold) |
 |---|---|
 | Mode | **Off** · Blur · Image |
@@ -76,9 +85,14 @@ while you are on a call:
   cropped to fill the frame. HDR pictures are not supported. If a picture can't be loaded, ClearVideo blurs instead.
 - If Background is greyed out, the menu says why (see [Troubleshooting](#troubleshooting)).
 
-### Reactions
+### macOS-style reactions
 
 Turn **Reactions → On** in the tray to add animated effects to your video. Reactions are **Off** by default.
+
+| Thumbs up | Two thumbs up | Two thumbs down |
+|:---:|:---:|:---:|
+| [![Thumbs-up bubble](screenshots/reaction.jpg)](screenshots/reaction.jpg) | [![Fireworks above the speaker](screenshots/reaction_fireworks.jpg)](screenshots/reaction_fireworks.jpg) | [![Storm cloud and falling rain](screenshots/reaction_thunderstorms.jpg)](screenshots/reaction_thunderstorms.jpg) |
+
 Hold a gesture for about half a second. A hand is ignored when its palm centre is inside the face box; for two-hand
 gestures, the midpoint between the two palms is used instead.
 
