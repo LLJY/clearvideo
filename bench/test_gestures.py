@@ -93,13 +93,43 @@ def test_heart_and_near_misses():
     assert not g.heart(hand().points, hand(x=900).points)
 
 
-def test_lasers_require_both_horns():
+@pytest.mark.parametrize('rate', [5, 10, 15])
+def test_lasers_require_both_horns(rate):
     pair = [(1, hand('horns')), (2, hand('horns', 900))]
     assert g.candidate(pair[:1]) is None
-    assert g.candidate(pair, [(600, 400, 200, 200)]) is None
-    trigger = g.Trigger(10)
-    events = [e for i in range(7) for e in trigger.observe(i*100_000_000, pair)]
+    faces = [(600, 400, 200, 200)]
+    assert g.candidate(pair, faces)[0] == ('lasers', (1, 2))
+    center = g.palm_center(pair[0][1])
+    assert g.candidate(pair, [[center[0]-1, center[1]-1, 2, 2]]) is None
+    trigger = g.Trigger(rate)
+    events = [e for i in range(rate+1) for e in trigger.observe(i*1_000_000_000//rate, pair, faces)]
     assert [e.kind for e in events] == ['lasers']
+
+
+@pytest.mark.parametrize('kind', ['peace', 'horns'])
+@pytest.mark.parametrize('mirror', [-1, 1])
+def test_relaxed_finger_bends_and_thumb_position(kind, mirror):
+    p = hand(kind).points
+    for m in ((5, 9) if kind == 'peace' else (5, 17)):
+        x, y = p[m, :2]
+        p[m+1:m+4, :2] = [[x, y-35], [x+25, y-58], [x+40, y-74]]
+    for m in ((13, 17) if kind == 'peace' else (9, 13)):
+        x, y = p[m, :2]
+        p[m+1:m+4, :2] = [[x, y-38], [x+16, y-70], [x+34, y-58]]
+    p[1:5] = hand().points[1:5]  # an extended thumb must not prevent peace/horns
+    p[:, 0] *= mirror
+    assert g.gesture(p) == kind
+
+
+@pytest.mark.parametrize('kind', ['thumbs_up', 'thumbs_down'])
+@pytest.mark.parametrize('mirror', [-1, 1])
+def test_tilted_thumb_with_a_bent_base(kind, mirror):
+    p = hand(kind).points
+    p[1:5, :2] = np.array([[-80, 55], [-60, 50], [-50, 75], [-25, 100]])+[500, 500]
+    if kind == 'thumbs_up':
+        p[1:5, 1] = 1100-p[1:5, 1]
+    p[:, 0] *= mirror
+    assert g.gesture(p) == kind
 
 
 @pytest.mark.parametrize('rate', [5, 10, 15])
@@ -139,7 +169,7 @@ def test_hold_clearing(rate, mode):
     assert not tr.observe(t+dt, hands)
 
 
-def test_face_center_midpoint_and_precedence():
+def test_face_exclusion_checks_hands_not_the_space_between_them():
     hands = [(1, hand()), (2, hand(x=900))]
     assert g.candidate(hands)[0][0] == 'fireworks'
     # A fingertip overlap is not a palm-centre overlap.
@@ -147,10 +177,10 @@ def test_face_center_midpoint_and_precedence():
     a, b = [g.palm_center(h) for _, h in hands]
     single_face = [[a[0]-1, a[1]-1, 2, 2]]
     assert g.candidate(hands[:1], single_face) is None
-    assert g.candidate(hands, single_face)[0][0] == 'fireworks'
+    assert g.candidate(hands, single_face)[0] == ('thumbs_up', (2,))
     midpoint = (a+b)/2
     mid_face = [[midpoint[0]-1, midpoint[1]-1, 2, 2]]
-    assert g.candidate(hands, mid_face)[0] == ('thumbs_up', (1,))
+    assert g.candidate(hands, mid_face)[0] == ('fireworks', (1, 2))
     assert g.candidate([(2, hand('peace')), (1, hand())])[0] == ('thumbs_up', (1,))
     assert g.face_contains(a, [[*a, 1, 1]])
     assert not g.face_contains(a+[1, 0], [[*a, 1, 1]])
@@ -255,7 +285,7 @@ def test_one_invalid_observation_pauses_hold(rate, count, gap):
     elif gap == 'low_presence':
         invalid, faces = [(1, g.Hand(hands[0][1].points, .1)), *hands[1:]], []
     else:
-        center = np.mean([g.palm_center(h) for _, h in hands], axis=0)
+        center = g.palm_center(hands[0][1])
         invalid, faces = hands, [[center[0]-1, center[1]-1, 2, 2]]
     assert not trigger.observe(times[2], invalid, faces)
     assert trigger.elapsed == before and trigger.misses == 1

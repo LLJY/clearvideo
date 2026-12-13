@@ -125,16 +125,67 @@ fn two_hands_and_heart_near_misses() {
     assert!(!heart(&hand("thumbs_up", 500.0).points, &hand("thumbs_up", 900.0).points));
 }
 #[test]
-fn lasers_require_both_horns() {
+fn lasers_require_both_horns_and_allow_hands_beside_the_face() {
     let a = hand("horns", 500.0);
     let b = hand("horns", 900.0);
     let pair = [(1, &a), (2, &b)];
+    let faces = [[600.0, 400.0, 200.0, 200.0]];
     assert!(candidate(&pair[..1], &[]).is_none());
-    assert!(candidate(&pair, &[[600.0, 400.0, 200.0, 200.0]]).is_none());
-    let mut trigger = Trigger::new(10).unwrap();
-    let events: Vec<_> = (0..7).filter_map(|i| observe(&mut trigger, i * 100_000_000, &pair)).collect();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].kind, ReactionKind::Lasers);
+    assert_eq!(candidate(&pair, &faces).unwrap().0.kind, ReactionKind::Lasers);
+    let c = palm_center(&a);
+    assert!(candidate(&pair, &[[c[0] - 1.0, c[1] - 1.0, 2.0, 2.0]]).is_none());
+    for rate in [5, 10, 15] {
+        let mut trigger = Trigger::new(rate).unwrap();
+        let events: Vec<_> = (0..=u64::from(rate))
+            .filter_map(|i| trigger.observe(i * 1_000_000_000 / u64::from(rate), &pair, &faces, true, None).unwrap())
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, ReactionKind::Lasers);
+    }
+}
+
+#[test]
+fn relaxed_finger_bends_and_thumb_position() {
+    for (kind, expected, extended, folded) in
+        [("peace", Gesture::Peace, [5, 9], [13, 17]), ("horns", Gesture::Horns, [5, 17], [9, 13])]
+    {
+        for mirror in [-1.0, 1.0] {
+            let mut p = hand(kind, 500.0).points;
+            for (fingers, joints) in [
+                (extended, [[0.0, -35.0], [25.0, -58.0], [40.0, -74.0]]),
+                (folded, [[0.0, -38.0], [16.0, -70.0], [34.0, -58.0]]),
+            ] {
+                for m in fingers {
+                    let [x, y, _] = p[m];
+                    for (j, [dx, dy]) in joints.into_iter().enumerate() {
+                        p[m + j + 1] = [x + dx, y + dy, 0.0];
+                    }
+                }
+            }
+            p[1..5].copy_from_slice(&hand("thumbs_up", 500.0).points[1..5]);
+            for point in &mut p {
+                point[0] *= mirror;
+            }
+            assert_eq!(gesture(&p), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn tilted_thumb_with_a_bent_base() {
+    for (kind, expected) in [("thumbs_up", Gesture::ThumbsUp), ("thumbs_down", Gesture::ThumbsDown)] {
+        for mirror in [-1.0, 1.0] {
+            let mut p = hand(kind, 500.0).points;
+            for (dst, [x, y]) in p[1..5].iter_mut().zip([[-80.0, 55.0], [-60.0, 50.0], [-50.0, 75.0], [-25.0, 100.0]]) {
+                *dst = [(x + 500.0) * mirror, if kind == "thumbs_up" { 600.0 - y } else { y + 500.0 }, 0.0];
+            }
+            for point in &mut p[5..] {
+                point[0] *= mirror;
+            }
+            p[0][0] *= mirror;
+            assert_eq!(gesture(&p), Some(expected));
+        }
+    }
 }
 
 #[test]
@@ -207,9 +258,7 @@ fn one_bad_participant_pauses_both_adjacent_intervals() {
                 assert!(observe(&mut tr, t(0), hands).is_none());
                 assert!(observe(&mut tr, t(1), hands).is_none());
                 let before = tr.elapsed;
-                let ac = palm_center(&a);
-                let bc = palm_center(&b);
-                let c = if count == 1 { ac } else { [(ac[0] + bc[0]) / 2.0, (ac[1] + bc[1]) / 2.0] };
+                let c = palm_center(&a);
                 let faces = [[c[0] - 1.0, c[1] - 1.0, 2.0, 2.0]];
                 assert!(
                     tr.observe(
@@ -311,7 +360,7 @@ fn rate_change_keeps_cooldown_and_expiry_is_strict() {
     assert!(tracker.tracks().is_empty());
 }
 #[test]
-fn face_suppression_uses_centres_midpoints_and_id_precedence() {
+fn face_suppression_checks_each_palm_and_keeps_id_precedence() {
     let a = hand("thumbs_up", 500.0);
     let b = hand("thumbs_up", 900.0);
     let hands = [(1, &a), (2, &b)];
@@ -321,10 +370,10 @@ fn face_suppression_uses_centres_midpoints_and_id_precedence() {
     let bc = palm_center(&b);
     let single = [[ac[0] - 1.0, ac[1] - 1.0, 2.0, 2.0]];
     assert!(candidate(&hands[..1], &single).is_none());
-    assert_eq!(candidate(&hands, &single).unwrap().0.kind, ReactionKind::Fireworks);
+    assert_eq!(candidate(&hands, &single).unwrap().0.ids, [2, 0]);
     let mid = [(ac[0] + bc[0]) / 2.0, (ac[1] + bc[1]) / 2.0];
     let faces = [[mid[0] - 1.0, mid[1] - 1.0, 2.0, 2.0]];
-    assert_eq!(candidate(&hands, &faces).unwrap().0.ids, [1, 0]);
+    assert_eq!(candidate(&hands, &faces).unwrap().0.kind, ReactionKind::Fireworks);
     assert!(face_contains(ac, &[[ac[0], ac[1], 1.0, 1.0]]));
     assert!(!face_contains([ac[0] + 1.0, ac[1]], &[[ac[0], ac[1], 1.0, 1.0]]));
     let peace = hand("peace", 900.0);

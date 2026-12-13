@@ -78,14 +78,15 @@ source time is rejected. A gap >1.5 sample periods clears pending holds.
 
 Rules (image XY, unmirrored; reflection invariant). Palm size s=|wrist-middle
 MCP|, >=8 px. A finger is straight if MCP/PIP/DIP and PIP/DIP/tip cosines
->=.8, tip is >=.25s farther from wrist than PIP, MCP-tip >=.65s. Curled:
-tip-wrist <= PIP-wrist+.1s AND MCP-tip <=.8s. Thumb straight: joints 1/2/3
-and 2/3/4 cosines >=.75, tip-MCP >=.6s. Thumbs up/down require all four
-fingers curled, thumb tip-IP vertical displacement >=.2s, tip-MCP >=.6s
-vertically, and |dx| <=.5*|dy| (reject sideways/curled thumb). Peace: index
-and middle straight, ring/pinky curled, tips separated >=.35s and <=1.8s;
-thumb must not be straight. No rule for open palm, fist or pointing.
-Horns: index and pinky extended, tips >=.35s apart, middle/ring curled.
+>=.65, tip is >=.12s farther from wrist than PIP, MCP-tip >=.5s. Curled:
+not extended AND (tip-wrist <= PIP-wrist+.2s OR MCP-tip <=.95s).
+Thumb extended: IP cosine >=.5, tip-MCP >=.45s; its base may bend.
+Thumbs up/down require >=3 fingers curled and none extended, thumb tip-IP
+vertical displacement >=.1s, tip-MCP >=.4s vertically, and |dx| <=|dy|
+(reject sideways/curled thumb). Peace: index and middle straight, ring/pinky
+curled, tips separated >=.2s and <=2.2s; thumb position is unrestricted.
+No rule for open palm, fist or pointing.
+Horns: index and pinky extended, tips >=.25s apart, middle/ring curled.
 Only a pair triggers lasers. The thumb may be tucked or extended.
 Heart: TWO hands. The outer fingers can follow the arch or tuck in.
 The inner outline requires thumb MCP-tip >=.35s and its IP
@@ -95,10 +96,10 @@ and thumb tips each <=.45*mean(s) apart, wrists >=.6*mean(s) apart and on
 opposite outer sides of the joined tips. Thus one-hand hearts cannot vote.
 Palm centre = mean(wrist, index/middle/ring/pinky MCP). Single-hand candidates
 are excluded iff that centre is inside a latest YuNet [x,y,w,h] face box
-(left/top inclusive, right/bottom exclusive). TWO-hand candidates test their
-midpoint only, not the individual centres. Precedence: heart, two peace, two
-up, two down, then single up/down/peace by lowest track id. The tested centre
-is also the event anchor.
+(left/top inclusive, right/bottom exclusive). TWO-hand candidates require both
+palm centres outside the face boxes, so hands may frame a face. Their midpoint
+is the event anchor, not a face-exclusion point. Precedence: heart, two peace,
+two up, two down, two horns, then single up/down/peace by lowest track id.
 One global hold key=(kind, participating ids): >=500 ms accumulated source
 time emits Reaction(kind,x,y,t), then global cooldown for 3 s. Time accrues
 only between consecutive valid observations of the same key. One missing,
@@ -331,9 +332,10 @@ def finger_states(p):
         dm = np.linalg.norm(p[m+3, :2]-p[m, :2])
         dt = np.linalg.norm(p[m+3, :2]-p[0, :2])
         dp = np.linalg.norm(p[m+1, :2]-p[0, :2])
-        extended.append(_straight(p, [m, m+1, m+2, m+3], .8) and dt >= dp+.25*s and dm >= .65*s)
-        curled.append(dt <= dp+.1*s and dm <= .8*s)
-    thumb = _straight(p, [1, 2, 3, 4], .75) and np.linalg.norm(p[4, :2]-p[2, :2]) >= .6*s
+        extended.append(_straight(p, [m, m+1, m+2, m+3], .65) and dt >= dp+.12*s and dm >= .5*s)
+        curled.append(not extended[-1] and (dt <= dp+.2*s or dm <= .95*s))
+    thumb = (_cos(p[3, :2]-p[2, :2], p[4, :2]-p[3, :2]) >= .5 and
+             np.linalg.norm(p[4, :2]-p[2, :2]) >= .45*s)
     return extended, curled, thumb
 
 
@@ -343,14 +345,14 @@ def gesture(points):
     if not np.isfinite(p).all() or s < 8:
         return None
     extended, curled, thumb = finger_states(p)
-    if all(curled) and thumb:
+    if sum(curled) >= 3 and not any(extended) and thumb:
         dx, dy = p[4, :2]-p[2, :2]
-        if abs(dy) >= .6*s and abs(dx) <= .5*abs(dy) and abs(p[4, 1]-p[3, 1]) >= .2*s:
+        if abs(dy) >= .4*s and abs(dx) <= abs(dy) and abs(p[4, 1]-p[3, 1]) >= .1*s:
             return 'thumbs_up' if dy < 0 else 'thumbs_down'
-    if extended[0] and curled[1] and curled[2] and extended[3] and np.linalg.norm(p[8, :2]-p[20, :2]) >= .35*s:
+    if extended[0] and curled[1] and curled[2] and extended[3] and np.linalg.norm(p[8, :2]-p[20, :2]) >= .25*s:
         return 'horns'
     gap = np.linalg.norm(p[8, :2]-p[12, :2])
-    if extended[0] and extended[1] and curled[2] and curled[3] and not thumb and .35*s <= gap <= 1.8*s:
+    if extended[0] and extended[1] and curled[2] and curled[3] and .2*s <= gap <= 2.2*s:
         return 'peace'
     return None
 
@@ -399,7 +401,7 @@ def candidate(hands, faces=()):
             {'peace': 'confetti', 'thumbs_up': 'fireworks', 'thumbs_down': 'rain', 'horns': 'lasers'}.get(classes[0])
             if classes[0] == classes[1] else None)
         anchor = np.mean([palm_center(h) for _, h in eligible], axis=0)
-        if kind and not face_contains(anchor, faces):
+        if kind and not any(face_contains(palm_center(h), faces) for _, h in eligible):
             return (kind, tuple(i for i, _ in eligible)), anchor
     for ident, hand in eligible:
         cls = gesture(hand.points)
@@ -456,7 +458,7 @@ class Trigger:
                 self.clear()
             elif len(surviving) != len(ids):
                 return self.pause()
-            elif face_contains(np.mean([palm_center(h) for h in surviving], axis=0), faces):
+            elif any(face_contains(palm_center(h), faces) for h in surviving):
                 return self.pause()
         c = candidate(list(observed.items()), faces)
         if c is None:

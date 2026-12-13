@@ -93,8 +93,8 @@ Turn **Reactions → On** in the tray to add animated effects to your video. Rea
 |:---:|:---:|:---:|
 | [![Thumbs-up bubble](screenshots/reaction.jpg)](screenshots/reaction.jpg) | [![Fireworks above the speaker](screenshots/reaction_fireworks.jpg)](screenshots/reaction_fireworks.jpg) | [![Storm cloud and falling rain](screenshots/reaction_thunderstorms.jpg)](screenshots/reaction_thunderstorms.jpg) |
 
-Hold a gesture for about half a second. A hand is ignored when its palm centre is inside the face box; for two-hand
-gestures, the midpoint between the two palms is used instead.
+Hold a gesture for about half a second. Fingers can bend slightly and thumbs can tilt up to 45°.
+A hand is ignored when its palm centre is inside a face box; two-hand gestures work on either side of your face.
 
 | Gesture | Effect |
 |---|---|

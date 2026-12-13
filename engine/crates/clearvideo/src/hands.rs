@@ -185,10 +185,12 @@ fn finger_states(p: &Points) -> ([bool; 4], [bool; 4], bool) {
         let dm = distance(p[m + 3], p[m]);
         let dt = distance(p[m + 3], p[0]);
         let dp = distance(p[m + 1], p[0]);
-        extended[i] = straight(p, m, 0.8) && dt >= dp + 0.25 * s && dm >= 0.65 * s;
-        curled[i] = dt <= dp + 0.1 * s && dm <= 0.8 * s;
+        extended[i] = straight(p, m, 0.65) && dt >= dp + 0.12 * s && dm >= 0.5 * s;
+        curled[i] = !extended[i] && (dt <= dp + 0.2 * s || dm <= 0.95 * s);
     }
-    (extended, curled, straight(p, 1, 0.75) && distance(p[4], p[2]) >= 0.6 * s)
+    // A thumbs-up/down grip bends the thumb at its base; only the IP needs to be extended.
+    let thumb = cosine(sub(xy(p[3]), xy(p[2])), sub(xy(p[4]), xy(p[3]))) >= 0.5 && distance(p[4], p[2]) >= 0.45 * s;
+    (extended, curled, thumb)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gesture {
@@ -203,17 +205,17 @@ pub fn gesture(p: &Points) -> Option<Gesture> {
         return None;
     }
     let (e, c, thumb) = finger_states(p);
-    if c.into_iter().all(|v| v) && thumb {
+    if c.into_iter().filter(|v| *v).count() >= 3 && !e.into_iter().any(|v| v) && thumb {
         let [dx, dy] = sub(xy(p[4]), xy(p[2]));
-        if dy.abs() >= 0.6 * s && dx.abs() <= 0.5 * dy.abs() && (p[4][1] - p[3][1]).abs() >= 0.2 * s {
+        if dy.abs() >= 0.4 * s && dx.abs() <= dy.abs() && (p[4][1] - p[3][1]).abs() >= 0.1 * s {
             return Some(if dy < 0.0 { Gesture::ThumbsUp } else { Gesture::ThumbsDown });
         }
     }
-    if e[0] && c[1] && c[2] && e[3] && distance(p[8], p[20]) >= 0.35 * s {
+    if e[0] && c[1] && c[2] && e[3] && distance(p[8], p[20]) >= 0.25 * s {
         return Some(Gesture::Horns);
     }
     let gap = distance(p[8], p[12]);
-    (e[0] && e[1] && c[2] && c[3] && !thumb && gap >= 0.35 * s && gap <= 1.8 * s).then_some(Gesture::Peace)
+    (e[0] && e[1] && c[2] && c[3] && gap >= 0.2 * s && gap <= 2.2 * s).then_some(Gesture::Peace)
 }
 pub fn heart_lobe(p: &Points) -> bool {
     // The other fingers may follow the arch or tuck into the palm. Only the inner outline matters.
@@ -328,7 +330,7 @@ pub fn candidate(hands: &[Observation<'_>], faces: &[[f64; 4]]) -> Option<(HoldK
         } else {
             None
         };
-        if let Some(kind) = kind.filter(|_| !face_contains(anchor, faces)) {
+        if let Some(kind) = kind.filter(|_| !face_contains(ac, faces) && !face_contains(bc, faces)) {
             return Some((HoldKey { kind, ids: [aid, bid], count: 2 }, anchor));
         }
     }
@@ -406,14 +408,12 @@ impl Trigger {
         }
         if let Some(key) = self.pending {
             let mut surviving = 0;
-            let mut center = [0.0; 2];
+            let mut face_excluded = false;
             let mut changed = false;
             for id in &key.ids[..key.count] {
                 if let Some((_, h)) = hands.iter().find(|(i, h)| i == id && h.valid()) {
                     surviving += 1;
-                    let p = palm_center(h);
-                    center[0] += p[0];
-                    center[1] += p[1];
+                    face_excluded |= face_contains(palm_center(h), faces);
                     changed |= if key.kind == ReactionKind::Hearts {
                         !heart_lobe(&h.points)
                     } else {
@@ -423,7 +423,7 @@ impl Trigger {
             }
             if changed {
                 self.clear();
-            } else if surviving != key.count || face_contains(center.map(|v| v / surviving as f64), faces) {
+            } else if surviving != key.count || face_excluded {
                 return Ok(self.pause());
             }
         }
