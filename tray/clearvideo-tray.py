@@ -50,9 +50,11 @@ except (ValueError, ImportError):
     except (ValueError, ImportError):
         HAS_APPINDICATOR = False
 
-# cvbg.py: beside this script in a checkout; the package puts it in /usr/lib/clearvideo (no modules in /usr/bin).
+# cvbg.py: beside this script in a checkout; packages put it in /usr/lib/clearvideo, and a user install in
+# ~/.local/lib/clearvideo (no modules in bin).
 _HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(_HERE if (_HERE / "cvbg.py").is_file() else Path("/usr/lib/clearvideo")))
+_CANDS = (_HERE, Path("/usr/lib/clearvideo"), _HERE.parent / "lib/clearvideo")
+sys.path.insert(0, str(next((p for p in _CANDS if (p / "cvbg.py").is_file()), _CANDS[1])))
 import cvbg  # noqa: E402
 
 

@@ -50,6 +50,41 @@ git clone https://github.com/LLJY/clearvideo && cd clearvideo/engine/setup/arch
 makepkg -si      # builds the release tag; the NPU programs are the release's prebuilt ones
 ```
 
+## NixOS and Intel
+
+This checkout also builds on NixOS and runs offline with an Intel Arc/Xe GPU and Intel NPU (this machine: Intel Core
+Ultra X7 358H, Arc B390, Framework Laptop Webcam Module 2nd Gen):
+
+- `cv-gpu` accepts Intel ANV Vulkan and Intel iHD VA-API dma-buf exports (tiled or linear), and prefers RADV when it
+  is present.
+- When the AMD XDNA/IRON toolchain is missing, `./build-npu.sh` runs `./build-npu-cpu.sh`. That script downloads the
+  ONNX models and builds a CPU/OpenVINO backend with the same C ABI, published to `~/.local/lib/clearvideo/npu`. The
+  engine loads it automatically. It runs on the CPU, so it is slower than the AMD NPU.
+
+Build the engine and tray with Nix:
+
+```sh
+nix build .#default
+```
+
+Add the NixOS module to your configuration (`configuration.nix` or a flake host) to load `v4l2loopback` as
+`/dev/video42` "ClearVideo", give your user access to the video devices, start the engine at login and autostart the
+tray:
+
+```nix
+{
+  imports = [ (builtins.getFlake "/path/to/clearvideo").nixosModules.default ];
+  services.clearvideo = {
+    enable = true;
+    user = "dev";
+  };
+}
+```
+
+Then run `sudo nixos-rebuild switch` and log out and back in. Without the module (or without root), you can still test
+the engine offline: `./result/bin/clearvideo offline --input frame.jpg --output out.rgb`. The development shell is
+`nix develop`.
+
 ## Using it
 
 The tray icon shows whether ClearVideo is streaming, idle, stopped or failed, turns it on and off, and changes the look

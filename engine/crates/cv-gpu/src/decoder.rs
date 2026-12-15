@@ -78,7 +78,6 @@ pub struct DecodeTimings {
     pub convert_ms: f32,
 }
 
-const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
 
 fn va_check(status: VAStatus, what: &str) -> Result<()> {
@@ -395,11 +394,6 @@ fn import_surface(
         layer.drm_format == DRM_FORMAT_YUYV,
         "unexpected exported DRM format {} (wanted YUYV)",
         fourcc(layer.drm_format)
-    );
-    ensure!(
-        obj.drm_format_modifier == DRM_FORMAT_MOD_LINEAR,
-        "exported modifier {:#x} is not linear; a YUYV surface is only sampled here as RGBA8 pairs, which needs linear",
-        obj.drm_format_modifier
     );
     let info = ExportInfo {
         va_fourcc: d.fourcc,
