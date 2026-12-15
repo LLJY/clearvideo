@@ -15,6 +15,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed={}", dir.display());
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=GLSLC");
 
     let mut sources: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
@@ -28,7 +29,8 @@ fn main() {
         println!("cargo:rerun-if-changed={}", src.display());
         let name = src.file_stem().unwrap().to_str().unwrap();
         let spv = out.join(format!("{name}.spv"));
-        let status = Command::new("glslc")
+        let glslc = std::env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
+        let status = Command::new(&glslc)
             .args(["-fshader-stage=compute", "--target-env=vulkan1.3", "-O", "-I"])
             .arg(&dir)
             .arg(src)

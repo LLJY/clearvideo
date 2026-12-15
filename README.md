@@ -50,6 +50,51 @@ git clone https://github.com/LLJY/clearvideo && cd clearvideo/engine/setup/arch
 makepkg -si      # builds the release tag; the NPU programs are the release's prebuilt ones
 ```
 
+## NixOS and Intel
+
+This checkout also builds on NixOS and runs offline with an Intel Arc/Xe GPU and Intel NPU (this machine: Intel Core
+Ultra X7 358H, Arc B390, Framework Laptop Webcam Module 2nd Gen):
+
+- `cv-gpu` accepts Intel ANV Vulkan and Intel iHD VA-API dma-buf exports (tiled or linear), and prefers RADV when it
+  is present.
+- When the AMD XDNA/IRON toolchain is missing, `./build-npu.sh` runs `./build-npu-cpu.sh`. That script downloads the
+  ONNX models and builds an OpenVINO backend with the same C ABI, published to `~/.local/lib/clearvideo/npu`. The
+  engine loads it automatically.
+- The backend runs the models on the Intel NPU ("Intel(R) AI Boost") when OpenVINO finds one. On NixOS it needs
+  `level-zero`, `intel-npu-driver` and `openvino-intel-npu-compiler`; the build script gets them from nixpkgs and
+  copies them into the install directory. On other systems it looks in `/usr/lib`, `/usr/lib64` and `/usr/local/lib`,
+  or in `$CLEARVIDEO_NPU_LIBS` (a colon-separated list of directories).
+- `seg/rvm_static.onnx` is the fixed-shape RVM model the NPU compiler needs; `npu/export_rvm_static.py` makes it.
+  The shim falls back to the CPU for any model the NPU cannot compile.
+- Device choice: `CLEARVIDEO_OV_DEVICE` sets every model (`AUTO` by default: NPU when present).
+  `CLEARVIDEO_OV_BACKBONE_DEVICE`, `CLEARVIDEO_OV_FACE_DEVICE`, `CLEARVIDEO_OV_SEG_DEVICE` and
+  `CLEARVIDEO_OV_HANDS_DEVICE` set one model group. Segmentation stays on the CPU by default because the NPU is
+  slower for it. Compiled models are cached in `~/.cache/clearvideo/ov-cache` (`CLEARVIDEO_OV_CACHE` moves it).
+
+Build the engine and tray with Nix:
+
+```sh
+nix build .#default
+```
+
+Add the NixOS module to your configuration (`configuration.nix` or a flake host) to load `v4l2loopback` as
+`/dev/video42` "ClearVideo", give your user access to the video devices, start the engine at login and autostart the
+tray:
+
+```nix
+{
+  imports = [ (builtins.getFlake "/path/to/clearvideo").nixosModules.default ];
+  services.clearvideo = {
+    enable = true;
+    user = "dev";
+  };
+}
+```
+
+Then run `sudo nixos-rebuild switch` and log out and back in. Without the module (or without root), you can still test
+the engine offline: `./result/bin/clearvideo offline --input frame.jpg --output out.rgb`. The development shell is
+`nix develop`.
+
 ## Using it
 
 The tray icon shows whether ClearVideo is streaming, idle, stopped or failed, turns it on and off, and changes the look

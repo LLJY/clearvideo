@@ -1,4 +1,4 @@
-//! Vulkan base for ClearVideo: an ash device on RADV with one compute queue, resources, compute dispatch with
+//! Vulkan base for ClearVideo: an ash device on RADV or Intel ANV with one compute queue, resources, compute dispatch with
 //! a full compute->compute barrier after every dispatch, timestamp queries, the MJPEG `Decoder`, and the
 //! `YuyvOut` / `Rgb8Out` output converters (and `PackOut`, for a last pass that packs the frame itself).
 //!

@@ -127,10 +127,9 @@ for lib in "$XRT_CORE"/common/libxrt_coreutil.so.2 "$XRT_CORE"/pcie/linux/libxrt
     [[ -e "$lib" ]] || missing+=("$lib")
 done
 if (( ${#missing[@]} )); then
-    printf 'ClearVoice NPU toolchain missing:\n' >&2
-    printf '  %s\n' "${missing[@]}" >&2
-    printf 'Build it with ../clearvoice/build-npu.sh, then rerun this script.\n' >&2
-    exit 1
+    printf 'AMD XDNA NPU toolchain (ClearVoice XRT/IRON) missing; building the OpenVINO backend instead.\n' >&2
+    printf '  missing: %s\n' "${missing[@]}" >&2
+    exec "$SCRIPT_DIR/build-npu-cpu.sh" "$@"
 fi
 [[ -x "$VENV_PY" ]] || { echo "Missing the ClearVideo venv ($VENV_PY: torch, numpy) for npu/export_heads.py" >&2; exit 1; }
 for cmd in g++ sha256sum curl tar; do

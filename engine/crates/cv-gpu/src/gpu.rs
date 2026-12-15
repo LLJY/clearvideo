@@ -158,7 +158,7 @@ impl Drop for Dev {
     }
 }
 
-/// Vulkan device on RADV with one compute queue.
+/// Vulkan device (RADV preferred, Intel ANV or another hardware device otherwise) with one compute queue.
 #[derive(Clone)]
 pub struct Gpu {
     pub(crate) dev: Arc<Dev>,
@@ -191,15 +191,23 @@ impl Gpu {
     fn with_instance(entry: Entry, instance: Instance) -> Result<Gpu> {
         // SAFETY: valid instance.
         let phys_devices = unsafe { instance.enumerate_physical_devices() }?;
-        let radv = |pd: vk::PhysicalDevice| {
+        // Prefer RADV (the original target); on other machines take Intel ANV or any hardware device.
+        let driver = |pd: vk::PhysicalDevice| {
             let mut p12 = vk::PhysicalDeviceVulkan12Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p12);
             // SAFETY: valid physical device.
             unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
-            p12.driver_id == vk::DriverId::MESA_RADV
+            p12.driver_id
         };
-        let phys =
-            *phys_devices.iter().find(|&&pd| radv(pd)).context("no RADV Vulkan device (AMD Radeon on Mesa) found")?;
+        let hardware = |id: vk::DriverId| id != vk::DriverId::MESA_LLVMPIPE;
+        let pick = phys_devices
+            .iter()
+            .copied()
+            .find(|&pd| driver(pd) == vk::DriverId::MESA_RADV)
+            .or_else(|| phys_devices.iter().copied().find(|&pd| driver(pd) == vk::DriverId::INTEL_OPEN_SOURCE_MESA))
+            .or_else(|| phys_devices.iter().copied().find(|&pd| hardware(driver(pd))))
+            .or_else(|| phys_devices.first().copied());
+        let phys = pick.context("no Vulkan device with a compute queue found")?;
 
         // SAFETY: valid physical device.
         let (props, exts, qprops, mem_props) = unsafe {

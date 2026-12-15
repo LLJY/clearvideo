@@ -15,6 +15,7 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed={}", dir.display());
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=GLSLC");
 
     let mut sources: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
@@ -28,7 +29,8 @@ fn main() {
         println!("cargo:rerun-if-changed={}", src.display());
         let name = src.file_stem().unwrap().to_str().unwrap();
         let spv = out.join(format!("{name}.spv"));
-        let status = Command::new("glslc")
+        let glslc = std::env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
+        let status = Command::new(&glslc)
             .args(["-fshader-stage=compute", "--target-env=vulkan1.3", "-O", "-I"])
             .arg(&dir)
             .arg(src)
@@ -46,4 +48,20 @@ fn main() {
         .unwrap();
     }
     std::fs::write(out.join("shaders.rs"), module).unwrap();
+
+    // libva is linked by name in src/va.rs. On NixOS it lives in a store path that is not in
+    // the compiler's default search path, so ask pkg-config (when present) for -L and -l flags.
+    for pkg in ["libva", "libva-drm"] {
+        let Ok(output) = Command::new("pkg-config").args(["--libs", pkg]).output() else { continue };
+        if !output.status.success() {
+            continue;
+        }
+        for arg in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+            if let Some(dir) = arg.strip_prefix("-L") {
+                println!("cargo:rustc-link-search=native={dir}");
+            } else if let Some(lib) = arg.strip_prefix("-l") {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+        }
+    }
 }
