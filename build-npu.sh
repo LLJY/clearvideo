@@ -127,7 +127,7 @@ for lib in "$XRT_CORE"/common/libxrt_coreutil.so.2 "$XRT_CORE"/pcie/linux/libxrt
     [[ -e "$lib" ]] || missing+=("$lib")
 done
 if (( ${#missing[@]} )); then
-    printf 'AMD XDNA NPU toolchain (ClearVoice XRT/IRON) missing; building the CPU/OpenVINO backend instead.\n' >&2
+    printf 'AMD XDNA NPU toolchain (ClearVoice XRT/IRON) missing; building the OpenVINO backend instead.\n' >&2
     printf '  missing: %s\n' "${missing[@]}" >&2
     exec "$SCRIPT_DIR/build-npu-cpu.sh" "$@"
 fi

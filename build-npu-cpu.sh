@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Build and install ClearVideo's CPU/OpenVINO backend, for machines without the AMD XDNA2 NPU / IRON toolchain
+# Build and install ClearVideo's OpenVINO backend, for machines without the AMD XDNA2 NPU / IRON toolchain
 # (build-npu.sh runs this automatically when that toolchain is missing).
 #
 # It publishes the same versioned install layout as build-npu.sh, so cv-npu opens it unchanged:
 #   libcv_video_npu.so (dlopened shim, OpenVINO C API) + lib/ (OpenVINO runtime and plugins)
 #   svdlut_heads.bin, resnet18_svdlut.onnx, yunet.onnx
-#   seg/longpipe.xclbin, seg/longpipe.weights (presence markers), seg/rvm.onnx
+#   seg/longpipe.xclbin, seg/longpipe.weights (presence markers), seg/rvm.onnx, seg/rvm_static.onnx
 #   hands/hands.xclbin, hands/hands.weights, hands/hands-heads.bin (presence markers),
 #   hands/palm.onnx, hands/handpose.onnx
+#
+# Intel NPU. When the Level Zero loader, the Intel NPU driver and the OpenVINO NPU compiler are found (nixpkgs
+# level-zero, intel-npu-driver and openvino-intel-npu-compiler on NixOS; $CLEARVIDEO_NPU_LIBS overrides the search),
+# they are copied into lib/ and the shim runs the models on the NPU. seg/rvm_static.onnx is the fixed-shape RVM
+# model the NPU compiler needs; the shim falls back to the CPU for any model the NPU cannot compile.
 #
 #   ./build-npu-cpu.sh              build, publish ~/.local/lib/clearvideo/npu-<id>/ and switch the symlink
 #   ./build-npu-cpu.sh --stage      publish the version directory only; prints its name
@@ -28,7 +33,7 @@ MODELS="$CACHE/models"
 HANDS_MODELS="$MODELS/hands"
 WEIGHTS="$CACHE/weights/svdlut"
 
-usage() { sed -n '12,15s/^# \{0,3\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '17,20s/^# \{0,3\}//p' "$0" >&2; exit 2; }
 
 LOCK="$PARENT/.$(basename "$INSTALL_DIR").lock"
 lock_install() {
@@ -52,7 +57,7 @@ activate() {
     ln -sfn "$(basename "$1")" "$INSTALL_DIR.link"
     mv -T "$INSTALL_DIR.link" "$INSTALL_DIR"
     sync
-    echo "Installed ClearVideo CPU backend: $INSTALL_DIR -> $(basename "$1")"
+    echo "Installed ClearVideo OpenVINO backend: $INSTALL_DIR -> $(basename "$1")"
 }
 
 gc() {
@@ -103,9 +108,9 @@ export LD_LIBRARY_PATH="$LIBSTD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$CACHE" "$MODELS" "$HANDS_MODELS" "$WEIGHTS" "$WORK"
 
 # --- Python environment: OpenVINO runtime and the ONNX/PyTorch export tools ---------------------------------------
-if ! "$VENV/bin/python" -c 'import openvino, numpy, torch, torchvision, onnx, onnxscript' 2>/dev/null; then
+if ! "$VENV/bin/python" -c 'import openvino, numpy, torch, torchvision, onnx, onnxscript, onnxsim' 2>/dev/null; then
     [[ -x "$VENV/bin/python" ]] || uv venv --python 3 "$VENV" >/dev/null
-    uv pip install --python "$VENV/bin/python" openvino numpy onnx onnxscript >/dev/null
+    uv pip install --python "$VENV/bin/python" openvino numpy onnx onnxscript onnxsim >/dev/null
     uv pip install --python "$VENV/bin/python" torch torchvision --index-url https://download.pytorch.org/whl/cpu >/dev/null
 fi
 PY="$VENV/bin/python"
@@ -164,6 +169,8 @@ mkdir -p "$STAGE/seg" "$STAGE/hands"
 printf 'cpu backend marker\n' > "$STAGE/seg/longpipe.xclbin"
 printf 'cpu backend marker\n' > "$STAGE/seg/longpipe.weights"
 cp "$MODELS/rvm_mobilenetv3_fp32.onnx" "$STAGE/seg/rvm.onnx"
+# The NPU compiler needs static shapes; the dynamic model keeps its shape math in an input tensor.
+"$PY" "$SCRIPT_DIR/npu/export_rvm_static.py" --in "$MODELS/rvm_mobilenetv3_fp32.onnx" --out "$STAGE/seg/rvm_static.onnx"
 printf 'cpu backend marker\n' > "$STAGE/hands/hands.xclbin"
 printf 'cpu backend marker\n' > "$STAGE/hands/hands.weights"
 printf 'cpu backend marker\n' > "$STAGE/hands/hands-heads.bin"
@@ -173,6 +180,52 @@ cp "$HANDS_MODELS/handpose_estimation_mediapipe_2023feb.onnx" "$STAGE/hands/hand
 # --- 3. OpenVINO runtime beside the shim ---------------------------------------------------------------------------
 mkdir -p "$STAGE/lib"
 cp -a "$LIBS"/. "$STAGE/lib/"
+
+# --- 3b. Intel NPU runtime: Level Zero loader, NPU driver, NPU compiler ----------------------------------------------
+# The OpenVINO NPU plugin loads these by name from its own directory (RPATH $ORIGIN), so copy them beside it. The shim
+# names the driver by absolute path (ZE_ENABLE_ALT_DRIVERS), which the loader cannot find on its own on NixOS.
+npu_lib_dirs() {
+    if [[ -n "${CLEARVIDEO_NPU_LIBS:-}" ]]; then
+        tr ':' '\n' <<<"$CLEARVIDEO_NPU_LIBS"
+        return
+    fi
+    if command -v nix &>/dev/null; then
+        nix build --no-link --print-out-paths \
+            nixpkgs#level-zero nixpkgs#intel-npu-driver nixpkgs#openvino-intel-npu-compiler 2>/dev/null \
+            | sed 's|$|/lib|'
+        return
+    fi
+    printf '%s\n' /usr/lib /usr/lib64 /usr/local/lib
+}
+shopt -s nullglob
+NPU_LIBS=()
+while IFS= read -r dir; do
+    [[ -d "$dir" ]] || continue
+    # The versioned files and their .so.N symlinks must both be copied, or the loader finds a broken link.
+    for f in "$dir"/libze_loader.so* "$dir"/libze_intel_npu.so* \
+        "$dir"/libopenvino_intel_npu_compiler*.so "$dir"/libopenvino_intel_npu_vm_runtime.so*; do
+        NPU_LIBS+=("$f")
+    done
+done < <(npu_lib_dirs)
+shopt -u nullglob
+if [[ ${#NPU_LIBS[@]} -gt 0 ]]; then
+    for f in "${NPU_LIBS[@]}"; do cp -a "$f" "$STAGE/lib/"; done
+    # Keep the compiler independent of the store it came from, when patchelf is available.
+    PATCHELF="${PATCHELF:-$(command -v patchelf || true)}"
+    if [[ -z "$PATCHELF" ]] && command -v nix &>/dev/null; then
+        PATCHELF="$(nix build --no-link --print-out-paths nixpkgs#patchelf 2>/dev/null)/bin/patchelf"
+    fi
+    if [[ -x "$PATCHELF" ]]; then
+        for f in "$STAGE"/lib/libopenvino_intel_npu_compiler*.so "$STAGE"/lib/libopenvino_intel_npu_vm_runtime.so; do
+            [[ -e "$f" ]] || continue
+            chmod u+w "$f"
+            "$PATCHELF" --set-rpath "\$ORIGIN:$LIBSTD" "$f"
+        done
+    fi
+    echo "Intel NPU runtime: ${#NPU_LIBS[@]} libraries copied into lib/"
+else
+    echo "Intel NPU runtime not found; the models run on the CPU (set CLEARVIDEO_NPU_LIBS to the directory)" >&2
+fi
 # shellcheck disable=SC2016  # $ORIGIN is the dynamic linker's, not the shell's
 g++ -O2 -std=c++17 -shared -fPIC -fvisibility=hidden -Wall -Wextra \
     -I"$SCRIPT_DIR/npu/host" -isystem "$INC" \

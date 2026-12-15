@@ -1,15 +1,26 @@
-/* cv_video_npu_cpu.cpp -- CPU/OpenVINO backend with the same C ABI as cv_video_npu.cpp.
+/* cv_video_npu_cpu.cpp -- OpenVINO backend with the same C ABI as cv_video_npu.cpp.
  *
  * Used on machines without AMD XDNA (Ryzen AI). The engine opens this shim exactly like the XDNA one and gets the
  * same layout of results, computed from the ONNX models in the install directory:
  *   resnet18_svdlut.onnx   SVDLUT ResNet-18 backbone (512 features)
  *   yunet.onnx             YuNet face detector (logit/regression heads packed as int16)
- *   seg/rvm.onnx           RVM person segmentation (512x320 alpha, recurrent state per handle)
+ *   seg/rvm_static.onnx    RVM person segmentation at fixed 512x320 (recurrent state per handle); the dynamic
+ *                          seg/rvm.onnx is used when the static model is absent
  *   hands/palm.onnx        MediaPipe palm detector
  *   hands/handpose.onnx    MediaPipe hand landmarks
  *
  * Results are functionally equivalent to the integer NPU build, not bit-exact with its quantized oracle.
- * The device is selected with CLEARVIDEO_OV_DEVICE (default CPU).
+ *
+ * Devices. Each model runs on the Intel NPU when OpenVINO finds one, else on the CPU:
+ *   CLEARVIDEO_OV_DEVICE              every model (AUTO, the default, picks NPU when present)
+ *   CLEARVIDEO_OV_BACKBONE_DEVICE     resnet18_svdlut.onnx
+ *   CLEARVIDEO_OV_FACE_DEVICE         yunet.onnx
+ *   CLEARVIDEO_OV_SEG_DEVICE          seg/rvm_static.onnx (CPU by default: the NPU is slower for this model)
+ *   CLEARVIDEO_OV_HANDS_DEVICE        hands/palm.onnx and hands/handpose.onnx
+ * A model that does not compile on the requested device falls back to the CPU with a message on stderr.
+ *
+ * On NixOS the Level Zero loader and the Intel NPU driver live in separate store paths; build-npu-cpu.sh copies
+ * them beside the OpenVINO plugins, and this shim points the loader at the driver (ZE_ENABLE_ALT_DRIVERS).
  */
 #include "cv_video_npu.h"
 
@@ -21,6 +32,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -46,14 +59,87 @@ void set_err(char* err, size_t err_len, const std::string& msg) {
     std::snprintf(err, err_len, "%s", msg.c_str());
 }
 
-const char* device_name() {
-    const char* d = std::getenv("CLEARVIDEO_OV_DEVICE");
-    return (d && *d) ? d : "CPU";
+// The directory this shim was loaded from, so the NPU driver beside it can be named by absolute path.
+std::string shim_dir() {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(&shim_dir), &info) == 0 || !info.dli_fname)
+        return {};
+    std::string path = info.dli_fname;
+    size_t slash = path.rfind('/');
+    return slash == std::string::npos ? std::string(".") : path.substr(0, slash);
+}
+
+bool file_exists(const std::string& path) {
+    std::ifstream f(path);
+    return f.good();
+}
+
+// The Intel NPU plugin loads the Level Zero loader, which loads a driver by name. On NixOS the driver sits in its
+// own store path, so name it by absolute path when it was copied beside the plugins.
+void prepare_npu() {
+    if (std::getenv("ZE_ENABLE_ALT_DRIVERS"))
+        return;
+    std::string dir = shim_dir();
+    if (dir.empty())
+        return;
+    std::string driver = dir + "/lib/libze_intel_npu.so.1";
+    if (file_exists(driver))
+        setenv("ZE_ENABLE_ALT_DRIVERS", driver.c_str(), 1);
+}
+
+// Compiled models are cached, so the NPU does not recompile them at every start (about 3 s the first time).
+std::string cache_dir() {
+    const char* d = std::getenv("CLEARVIDEO_OV_CACHE");
+    if (d && *d)
+        return d;
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    if (xdg && *xdg)
+        return std::string(xdg) + "/clearvideo/ov-cache";
+    const char* home = std::getenv("HOME");
+    if (!home || !*home)
+        return {};
+    return std::string(home) + "/.cache/clearvideo/ov-cache";
+}
+
+void enable_cache(ov_core_t* core) {
+    std::string dir = cache_dir();
+    if (dir.empty())
+        return;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec)
+        return;
+    ov_core_set_property(core, nullptr, "CACHE_DIR", dir.c_str(), nullptr);
+}
+
+bool has_npu(ov_core_t* core) {
+    ov_available_devices_t devices{nullptr, 0};
+    if (ov_core_get_available_devices(core, &devices) != 0)
+        return false;
+    bool found = false;
+    for (size_t i = 0; i < devices.size; i++) {
+        if (devices.devices[i] && std::strncmp(devices.devices[i], "NPU", 3) == 0)
+            found = true;
+    }
+    ov_available_devices_free(&devices);
+    return found;
+}
+
+// CLEARVIDEO_OV_<PART>_DEVICE, else CLEARVIDEO_OV_DEVICE, else AUTO (CPU for segmentation: the NPU is slower there).
+std::string requested_device(const char* part) {
+    std::string key = std::string("CLEARVIDEO_OV_") + part + "_DEVICE";
+    const char* d = std::getenv(key.c_str());
+    if (!d || !*d)
+        d = std::getenv("CLEARVIDEO_OV_DEVICE");
+    if (!d || !*d)
+        return std::strcmp(part, "SEG") == 0 ? "CPU" : "AUTO";
+    return d;
 }
 
 struct Model {
     ov_compiled_model_t* cm = nullptr;
     ov_infer_request_t* req = nullptr;
+    std::string device;
 
     Model() = default;
     Model(const Model&) = delete;
@@ -71,12 +157,25 @@ struct Model {
         }
     }
 
-    bool open(ov_core_t* core, const std::string& path, std::string& err) {
+    bool open(ov_core_t* core, const std::string& path, const char* part, std::string& err) {
         close();
-        if (ov_core_compile_model_from_file(core, path.c_str(), device_name(), 0, &cm) != 0) {
-            err = ov_error(("loading " + path).c_str());
-            return false;
+        std::string dev = requested_device(part);
+        if (dev == "AUTO" || dev == "auto")
+            dev = has_npu(core) ? "NPU" : "CPU";
+        if (ov_core_compile_model_from_file(core, path.c_str(), dev.c_str(), 0, &cm) != 0) {
+            std::string first = ov_error(("loading " + path + " on " + dev).c_str());
+            if (dev == "CPU") {
+                err = first;
+                return false;
+            }
+            std::fprintf(stderr, "clearvideo: %s; using the CPU\n", first.c_str());
+            if (ov_core_compile_model_from_file(core, path.c_str(), "CPU", 0, &cm) != 0) {
+                err = ov_error(("loading " + path + " on CPU").c_str());
+                return false;
+            }
+            dev = "CPU";
         }
+        device = dev;
         if (ov_compiled_model_create_infer_request(cm, &req) != 0) {
             err = ov_error("creating infer request");
             close();
@@ -230,9 +329,10 @@ struct Resident {
 struct SegHandle {
     ov_core_t* core = nullptr;
     Model model;
-    std::vector<float> src;  // 3 * 320 * 512, NCHW
+    bool static_model = false;  // seg/rvm_static.onnx: fixed shapes, no downsample_ratio input
+    std::vector<float> src;     // 3 * 320 * 512, NCHW
     std::vector<float> ratio{0.25f};
-    // Recurrent RVM states, copied from the last inference; initial shape 1x1x1x1 zeros.
+    // Recurrent RVM states, copied from the last inference; 1x1x1x1 zeros for the dynamic model.
     std::vector<float> state[4];
     std::vector<int64_t> state_dims[4];
     std::string err;
@@ -290,14 +390,16 @@ CVV_API void* cvv_npu_open(const char* dir, char* err, size_t err_len) CVV_NOEXC
         return nullptr;
     }
     std::string base = dir ? dir : "";
+    prepare_npu();
     if (ov_core_create(&h->core) != 0) {
         h->err = ov_error("creating OpenVINO core");
         set_err(err, err_len, h->err);
         delete h;
         return nullptr;
     }
-    if (!h->backbone.open(h->core, base + "/resnet18_svdlut.onnx", h->err) ||
-        !h->yunet.open(h->core, base + "/yunet.onnx", h->err)) {
+    enable_cache(h->core);
+    if (!h->backbone.open(h->core, base + "/resnet18_svdlut.onnx", "BACKBONE", h->err) ||
+        !h->yunet.open(h->core, base + "/yunet.onnx", "FACE", h->err)) {
         set_err(err, err_len, h->err);
         delete h;
         return nullptr;
@@ -309,6 +411,8 @@ CVV_API void* cvv_npu_open(const char* dir, char* err, size_t err_len) CVV_NOEXC
     }
     h->rgb224.assign(3 * 224 * 224, 0.0f);
     h->gray.assign(3 * 640 * 640, 0.0f);
+    std::fprintf(stderr, "clearvideo: backbone on %s, face on %s\n", h->backbone.device.c_str(),
+                 h->yunet.device.c_str());
     return h;
 }
 
@@ -418,22 +522,37 @@ CVV_API void* cvv_seg_open(const char* dir, char* err, size_t err_len) CVV_NOEXC
         return nullptr;
     }
     std::string base = dir ? dir : "";
+    prepare_npu();
     if (ov_core_create(&h->core) != 0) {
         h->err = ov_error("creating OpenVINO core");
         set_err(err, err_len, h->err);
         delete h;
         return nullptr;
     }
-    if (!h->model.open(h->core, base + "/seg/rvm.onnx", h->err)) {
+    enable_cache(h->core);
+    // The static model compiles on the Intel NPU; the dynamic one does not (its shape math reads an input).
+    h->static_model = file_exists(base + "/seg/rvm_static.onnx");
+    if (!h->model.open(h->core, base + (h->static_model ? "/seg/rvm_static.onnx" : "/seg/rvm.onnx"), "SEG",
+                       h->err)) {
         set_err(err, err_len, h->err);
         delete h;
         return nullptr;
     }
     h->src.assign(3 * 320 * 512, 0.0f);
-    for (int i = 0; i < 4; i++) {
-        h->state[i].assign(1, 0.0f);
-        h->state_dims[i] = {1, 1, 1, 1};
+    if (h->static_model) {
+        // RVM at 512x320 with downsample_ratio 0.25: working size 128x80, states at 1/2, 1/4, 1/8, 1/16.
+        static const int64_t dims[4][4] = {{1, 16, 40, 64}, {1, 20, 20, 32}, {1, 40, 10, 16}, {1, 64, 5, 8}};
+        for (int i = 0; i < 4; i++) {
+            h->state_dims[i] = {dims[i][0], dims[i][1], dims[i][2], dims[i][3]};
+            h->state[i].assign(static_cast<size_t>(dims[i][0] * dims[i][1] * dims[i][2] * dims[i][3]), 0.0f);
+        }
+    } else {
+        for (int i = 0; i < 4; i++) {
+            h->state[i].assign(1, 0.0f);
+            h->state_dims[i] = {1, 1, 1, 1};
+        }
     }
+    std::fprintf(stderr, "clearvideo: segmentation on %s\n", h->model.device.c_str());
     return h;
 }
 
@@ -452,10 +571,10 @@ CVV_API int cvv_seg(void* handle, const uint8_t* rgbx, size_t pitch, uint8_t* al
         if (!r[i].set(h->model, names[i], h->state[i].data(), {d[0], d[1], d[2], d[3]}, h->err))
             return -2;
     }
-    if (!ratio.set(h->model, "downsample_ratio", h->ratio.data(), {1}, h->err) ||
-        !infer(h->model, &src, 1, h->err)) {
+    if (!h->static_model && !ratio.set(h->model, "downsample_ratio", h->ratio.data(), {1}, h->err))
         return -2;
-    }
+    if (!infer(h->model, &src, 1, h->err))
+        return -2;
 
     OutputTensor pha;
     if (!pha.get(h->model, 1, 320 * 512, h->err))
@@ -508,20 +627,23 @@ CVV_API void* cvv_hands_open(const char* dir, char* err, size_t err_len) CVV_NOE
         return nullptr;
     }
     std::string base = dir ? dir : "";
+    prepare_npu();
     if (ov_core_create(&h->core) != 0) {
         h->err = ov_error("creating OpenVINO core");
         set_err(err, err_len, h->err);
         delete h;
         return nullptr;
     }
-    if (!h->palm.open(h->core, base + "/hands/palm.onnx", h->err) ||
-        !h->hand.open(h->core, base + "/hands/handpose.onnx", h->err)) {
+    enable_cache(h->core);
+    if (!h->palm.open(h->core, base + "/hands/palm.onnx", "HANDS", h->err) ||
+        !h->hand.open(h->core, base + "/hands/handpose.onnx", "HANDS", h->err)) {
         set_err(err, err_len, h->err);
         delete h;
         return nullptr;
     }
     h->palm_in.assign(192 * 192 * 3, 0.0f);
     h->hand_in.assign(224 * 224 * 3, 0.0f);
+    std::fprintf(stderr, "clearvideo: hands on %s\n", h->palm.device.c_str());
     return h;
 }
 
